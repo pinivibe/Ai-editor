@@ -141,12 +141,36 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
   return edits
 }
 
-/** Atomic write so a crash mid-save never corrupts the edit history. */
-async function writeAtomic(file: string, data: string): Promise<void> {
-  await fs.mkdir(path.dirname(file), { recursive: true })
-  const tmp = file + '.tmp-' + process.pid
-  await fs.writeFile(tmp, data, 'utf8')
-  await fs.rename(tmp, file)
+const writeChains = new Map<string, Promise<void>>()
+let tmpCounter = 0
+
+/**
+ * Atomic write so a crash mid-save never corrupts the edit history. Writes to the same file are
+ * queued so they land in order, and each uses its own temp name so they can never collide.
+ */
+export function writeAtomic(file: string, data: string): Promise<void> {
+  const key = path.resolve(file)
+  const prev = writeChains.get(key) ?? Promise.resolve()
+  const next = prev
+    .catch(() => undefined)
+    .then(async () => {
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      const tmp = `${file}.tmp-${process.pid}-${++tmpCounter}`
+      try {
+        await fs.writeFile(tmp, data, 'utf8')
+        await fs.rename(tmp, file)
+      } catch (err) {
+        await fs.rm(tmp, { force: true }).catch(() => undefined)
+        throw err
+      }
+    })
+  writeChains.set(key, next)
+  next
+    .finally(() => {
+      if (writeChains.get(key) === next) writeChains.delete(key)
+    })
+    .catch(() => undefined)
+  return next
 }
 
 export async function saveEdits(photoPath: string, edits: PhotoEdits): Promise<void> {

@@ -7,7 +7,7 @@ import {
   type PointEdit,
   type PreviewInfo
 } from '@shared/types'
-import type { PreviewLayer } from '@shared/preview'
+import { renderPreview, type PreviewLayer } from '@shared/preview'
 import { api, type AppSettings, type ExportStatus } from './api'
 import { Filmstrip } from './components/Filmstrip'
 import { Viewer } from './components/Viewer'
@@ -346,10 +346,30 @@ export default function App() {
       if (!e || !pin || !ctx) return
       try {
         const mask = masksByPath.current.get(path)?.get(pinId)
+        // Show Claude the photo as it currently looks (global sliders and the other pins applied),
+        // without this pin's own previous values, which are sent separately as numbers.
+        const W = ctx.canvas.width
+        const H = ctx.canvas.height
+        const layers: PreviewLayer[] = [{ adjustments: e.global }]
+        const raw = masksByPath.current.get(path)
+        for (const p of e.points) {
+          if (!p.enabled || p.id === pinId) continue
+          if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
+          else {
+            const m = raw?.get(p.id)
+            if (m) layers.push({ adjustments: p.adjustments, mask: featherMask(m, W, H, p.feather) })
+          }
+        }
+        const pixels = new Uint8ClampedArray(ctx.base.data)
+        renderPreview(pixels, layers)
+        const current = document.createElement('canvas')
+        current.width = W
+        current.height = H
+        current.getContext('2d')!.putImageData(new ImageData(pixels, W, H), 0, 0)
         const res = await api.interpret({
           photoPath: path,
-          previewJpeg: annotatedJpeg(ctx.canvas, pin.x, pin.y),
-          maskOverlayJpeg: mask ? maskOverlayJpeg(ctx.canvas, mask, ctx.canvas.width, ctx.canvas.height) : undefined,
+          previewJpeg: annotatedJpeg(current, pin.x, pin.y),
+          maskOverlayJpeg: mask ? maskOverlayJpeg(current, mask, W, H) : undefined,
           pin,
           global: e.global
         })

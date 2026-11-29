@@ -79,7 +79,7 @@ export class ClaudeInterpreter {
 
     const context = [
       `Pin position: x=${(pin.x * 100).toFixed(1)}%, y=${(pin.y * 100).toFixed(1)}% from the top-left.`,
-      `Current global sliders (already applied to the photo you see): ${JSON.stringify(req.global)}`,
+      `Current global sliders (already applied to the photo you see, along with any other pins; this pin's own previous values are not applied in the image): ${JSON.stringify(req.global)}`,
       pin.thread.length > 1 ? `Previous values for this pin (scope ${pin.scope}): ${JSON.stringify(pin.adjustments)}` : '',
       history ? `Conversation on this pin so far:\n${history}` : '',
       `Photographer's comment: "${latest}"`
