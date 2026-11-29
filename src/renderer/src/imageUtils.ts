@@ -1,4 +1,5 @@
 // Canvas helpers for masks and the images we send to Claude.
+import { blendFalloff } from '@shared/blend'
 
 export function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -74,51 +75,15 @@ export function featherMask(mask: Float32Array, w: number, h: number, featherFra
   return out
 }
 
-/**
- * Draw a mask so the edit blends into a wider area: full strength inside the selection, then a
- * smooth fade out over `blend` (fraction of the long edge), instead of stopping at the edge.
- * Done on the GPU: twice a wide blur added together (1 at the edge, fading outward), lightened
- * with a slightly softened copy of the selection itself.
- */
-function drawBlend(ctx: CanvasRenderingContext2D, src: CanvasImageSource, w: number, h: number, blend: number): void {
-  const long = Math.max(w, h)
-  ctx.fillStyle = '#000'
-  ctx.fillRect(0, 0, w, h)
-  const r = blend * long
-  if (r >= 0.5) {
-    ctx.globalCompositeOperation = 'lighter'
-    ctx.filter = `blur(${r.toFixed(1)}px)`
-    ctx.drawImage(src, 0, 0, w, h)
-    ctx.drawImage(src, 0, 0, w, h)
-  }
-  ctx.globalCompositeOperation = 'lighten'
-  ctx.filter = `blur(${Math.max(0.5, Math.min(r, 0.002 * long)).toFixed(1)}px)`
-  ctx.drawImage(src, 0, 0, w, h)
-  // The selection itself stays full strength, also where a blur would read past the image
-  // edge (transparent there) and weaken it at borders and corners.
-  ctx.filter = 'none'
-  ctx.drawImage(src, 0, 0, w, h)
-  ctx.globalCompositeOperation = 'source-over'
-}
-
-/** Mask with a soft fade into its surroundings (see drawBlend), same size. */
+/** Mask with a smooth fade into its surroundings (see shared/blend.ts), same size. */
 export function blendMask(mask: Float32Array, w: number, h: number, blend: number): Float32Array {
-  const src = maskToCanvas(mask, w, h)
-  const c = document.createElement('canvas')
-  c.width = w
-  c.height = h
-  const ctx = c.getContext('2d')!
-  drawBlend(ctx, src, w, h, blend)
-  const d = ctx.getImageData(0, 0, w, h).data
-  const out = new Float32Array(w * h)
-  for (let i = 0; i < out.length; i++) out[i] = d[i * 4] / 255
-  return out
+  return blendFalloff(mask, w, h, blend)
 }
 
 /**
- * Upscale a preview-resolution mask for the full-quality export. The blur is applied at the
- * target size so edges stay smooth instead of blocky. Photoshop resizes to the exact pixel
- * size of the raw render if it differs.
+ * Upscale a preview-resolution mask for the full-quality export, with its blend. The falloff
+ * is smooth, so it's computed at the mask's own size and scaled up with smoothing. Photoshop
+ * resizes to the exact pixel size of the raw render if it differs.
  */
 export async function exportMaskPng(maskPng: string, featherFrac: number, fullW: number, fullH: number): Promise<string> {
   const maxEdge = 8192
@@ -126,12 +91,17 @@ export async function exportMaskPng(maskPng: string, featherFrac: number, fullW:
   const w = Math.round(fullW * scale)
   const h = Math.round(fullH * scale)
   const img = await loadImage(maskPng)
+  const mw = img.naturalWidth
+  const mh = img.naturalHeight
+  const blended = blendMask(await pngToMask(maskPng, mw, mh), mw, mh, featherFrac)
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
   const ctx = c.getContext('2d')!
   ctx.imageSmoothingQuality = 'high'
-  drawBlend(ctx, img, w, h, featherFrac)
+  // A light blur at full size keeps the scaled-up selection edge from looking stepped.
+  ctx.filter = `blur(${Math.max(0.5, w / mw / 2).toFixed(1)}px)`
+  ctx.drawImage(maskToCanvas(blended, mw, mh), 0, 0, w, h)
   return c.toDataURL('image/png')
 }
 
