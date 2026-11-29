@@ -45,6 +45,22 @@ export default function App() {
   const [draft, setDraft] = useState<{ x: number; y: number; masking: boolean } | null>(null)
   const [showMask, setShowMask] = useState(false)
   const [showOriginal, setShowOriginal] = useState(false)
+  // Hide the pin bubbles to see the photo clean (H). Remembered between sessions.
+  const [hidePins, setHidePinsState] = useState(() => {
+    try {
+      return localStorage.getItem('hidePins') === '1'
+    } catch {
+      return false
+    }
+  })
+  const setHidePins = (v: boolean) => {
+    setHidePinsState(v)
+    try {
+      localStorage.setItem('hidePins', v ? '1' : '0')
+    } catch {
+      /* not remembered */
+    }
+  }
   const [showSettings, setShowSettings] = useState(false)
   const [connected, setConnected] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved')
@@ -650,6 +666,8 @@ export default function App() {
         deletePin(selectedId)
       } else if (e.key === '\\') {
         setShowOriginal(true)
+      } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        setHidePins(!hidePins)
       }
     }
     const onKeyUp = (e: KeyboardEvent) => {
@@ -747,6 +765,9 @@ export default function App() {
             >
               Hold for before
             </button>
+            <button className={hidePins ? 'active' : ''} onClick={() => setHidePins(!hidePins)} title="Hide the edit bubbles to see the photo clean (H)">
+              {hidePins ? 'Show pins' : 'Hide pins'}
+            </button>
             <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!ready}>
               {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
             </button>
@@ -790,13 +811,13 @@ export default function App() {
               rendered={rendered}
               original={loaded.canvas}
               showOriginal={showOriginal}
-              pins={edits.points}
+              pins={hidePins || showOriginal ? [] : edits.points}
               selectedId={selectedId}
               draft={draft}
               genUrls={edits.points
                 .filter((p) => p.enabled && p.gen?.status === 'ready' && p.gen.file && genUrls[p.gen.file])
                 .map((p) => lookedGen[p.gen!.file!] ?? genUrls[p.gen!.file!])}
-              overlayMask={showMask && selectedId ? featheredMasks.get(selectedId) ?? null : null}
+              overlayMask={showMask && selectedId && !hidePins && !showOriginal ? featheredMasks.get(selectedId) ?? null : null}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
                 setDraft(null)
