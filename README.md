@@ -1,0 +1,50 @@
+# AI Photo Editor
+
+A Windows photo editor where you click a spot on a photo, say what should change ("this sky is too bright", "warm up her face a little"), and AI applies it. It works like commenting on a Claude artifact, but for photos.
+
+**Quality comes first.** The AI never repaints your photo. Claude reads your comment and picks Lightroom-style slider values, and Adobe Camera Raw applies them to your original file at full resolution and 16 bits, using your own Photoshop. Every AI edit stays adjustable with sliders afterwards.
+
+## How it works
+
+1. **Load photos:** use *Open photos*, *Open folder*, drag files or a folder onto the window, or *Connect folder* to watch a folder so new photos show up on their own. RAW files (CR2, CR3, NEF, ARW, RAF, DNG, …), JPEG, and TIFF are supported.
+2. **Click and comment:** click anything on the photo. The app selects the object you clicked (Segment Anything 2.1, running locally), and you type what to change. Claude sets the sliders for that area, or for the whole photo if that's what you asked for.
+3. **Refine:** reply on the pin ("a bit less", "warmer too"), drag the sliders it set, change the feather, or toggle the edit on and off. The right panel also has global sliders.
+4. **Move on:** use ← → to go through the photos. Use `\` to toggle before and after.
+
+### Saving and output
+
+- **Autosave:** every change is saved the moment you make it. There's no save button.
+- **Originals are never modified.** Edit history is stored in `edited/.aiedit/` next to your photos.
+- **`edited` folder:** finished files are rendered into an `edited` folder next to the originals. By default this happens automatically when you move to another photo; there's also an *Export to edited* button. Output is a layered 16-bit PSD (each point edit is its own layer with an editable mask) plus a max-quality JPEG. You can switch formats, including TIFF, in Settings.
+- **Lightroom sync (optional, on by default):** for RAW files, whole-photo edits are merged into the `.xmp` sidecar so Lightroom Classic shows them (use *Metadata → Read Metadata from Files*). Your existing Lightroom settings are kept, and the original sidecar is backed up to `edited/.aiedit/` the first time.
+
+## Setup
+
+1. Install from the latest **Build Windows installer** run under the repository's *Actions* tab (download the `AI-Photo-Editor-Setup` artifact).
+2. Open the app, go to **Settings**, and paste your Anthropic API key (it's encrypted with your Windows account).
+3. In Settings, click **Test connection** under Photoshop. Photoshop needs to be installed. It will be opened in the background when rendering.
+4. Recommended: in Camera Raw's workflow options, set 16 bits/channel and your preferred color space.
+
+The segmentation model (about 50–90 MB) downloads from Hugging Face the first time you click on a photo and is cached after that. If it can't load, edits use a soft circle around your click instead.
+
+## Development
+
+```bash
+npm install
+npm run dev        # run the app with hot reload
+npm test           # unit tests (XMP writer, preview math, Photoshop script)
+npm run typecheck
+npm run dist:win   # build the Windows installer (run on Windows)
+```
+
+Layout:
+
+- `src/main/`: Electron main process: library and autosave (`library.ts`), Claude (`claude.ts`), Photoshop rendering (`photoshop.ts`), settings.
+- `src/shared/`: the edit model, Camera Raw XMP reading and writing, and preview math.
+- `src/renderer/`: React UI, on-screen preview worker, segmentation (`sam.ts`).
+
+## Limits in this version
+
+- The on-screen preview is a fast approximation on a 2048 px preview. The exported file is Adobe Camera Raw's real render.
+- Point edits are delivered as masked layers in the PSD and JPEG. Lightroom gets the whole-photo edits only, because Lightroom doesn't accept masks from outside apps.
+- Generative edits, like removing objects, aren't supported yet. The AI will say when a request needs one.
