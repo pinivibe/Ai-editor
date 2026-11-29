@@ -22,7 +22,7 @@ export interface StoredSettings {
 
 const DEFAULTS: StoredSettings = {
   model: DEFAULT_MODEL,
-  imageModel: 'gpt-image-2.5-sunburst',
+  imageModel: 'gpt-image-2.6-sunburst',
   autoExport: true,
   syncLightroom: true,
   formats: ['psd', 'jpeg']

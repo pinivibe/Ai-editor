@@ -4,6 +4,7 @@
 
 import type { PaintRequest, PaintResult } from '../shared/types'
 
+/** Defaults to OpenAI gpt-image-2.6-sunburst, top-ranked for image editing (late 2026). */
 export async function paintWithImageAi(req: PaintRequest, key: string | null, model: string): Promise<PaintResult> {
   if (!key) return { ok: false, error: 'Add your OpenAI API key in Settings to add or replace things realistically.' }
   try {
@@ -11,11 +12,12 @@ export async function paintWithImageAi(req: PaintRequest, key: string | null, mo
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: model || 'gpt-image-2.5-sunburst',
+        model: model || 'gpt-image-2.6-sunburst',
         images: [{ image_url: req.imagePng }],
         mask: { image_url: req.maskPng },
         prompt: req.prompt,
-        size: 'auto',
+        // Same size as the crop (sides are multiples of 16), so the result lines up exactly.
+        size: `${req.width}x${req.height}`,
         quality: 'high',
         output_format: 'png',
         n: 1

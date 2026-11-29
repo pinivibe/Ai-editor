@@ -182,6 +182,8 @@ export interface PaintRequest {
   /** PNG data URL, same size; transparent = area to paint, opaque = keep. */
   maskPng: string
   prompt: string
+  width: number
+  height: number
 }
 
 export interface PaintResult {

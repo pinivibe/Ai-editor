@@ -481,7 +481,7 @@ export default function App() {
           ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new.`
           : g.prompt || g.description
         const crop = await preparePaintCrop(info.url, area, W, H, effectiveGlobal(e))
-        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt })
+        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height })
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
         const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH)
         const file = await api.saveGenPng(path, pinId, png)
