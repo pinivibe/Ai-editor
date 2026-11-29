@@ -51,6 +51,7 @@ export function Viewer(props: Props) {
       tmp.width = rendered.width
       tmp.height = rendered.height
       tmp.getContext('2d')!.putImageData(rendered, 0, 0)
+      ctx.clearRect(0, 0, width, height)
       ctx.imageSmoothingQuality = 'high'
       ctx.drawImage(tmp, 0, 0, width, height)
     }

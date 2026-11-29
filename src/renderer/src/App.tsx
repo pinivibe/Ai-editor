@@ -324,15 +324,15 @@ export default function App() {
 
   // Worker pipeline: one job in flight, only the newest request waits behind it, and every
   // finished frame is shown (the old code dropped frames until the user stopped dragging).
-  const pending = useRef<{ pixels: Uint8ClampedArray; layers: PreviewLayer[]; w: number; h: number } | null>(null)
-  const busy = useRef<{ id: number; w: number; h: number } | null>(null)
+  const pending = useRef<{ pixels: Uint8ClampedArray; layers: PreviewLayer[]; w: number; h: number; path: string } | null>(null)
+  const busy = useRef<{ id: number; w: number; h: number; path: string } | null>(null)
   const pump = useCallback(() => {
     const w = worker.current
     if (!w || busy.current || !pending.current) return
     const job = pending.current
     pending.current = null
     const id = ++jobId.current
-    busy.current = { id, w: job.w, h: job.h }
+    busy.current = { id, w: job.w, h: job.h, path: job.path }
     w.postMessage({ id, pixels: job.pixels, layers: job.layers }, [job.pixels.buffer])
   }, [])
 
@@ -343,7 +343,8 @@ export default function App() {
       const b = busy.current
       if (!b || ev.data.id !== b.id) return
       busy.current = null
-      setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
+      // Drop frames that belong to a photo we've since navigated away from.
+      if (b.path === currentPath.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
       pump()
     }
     w.addEventListener('message', onMsg)
@@ -364,7 +365,7 @@ export default function App() {
       }
     }
     const base = useProxy ? proxy.base : loaded.base
-    pending.current = { pixels: new Uint8ClampedArray(base.data), layers, w: base.width, h: base.height }
+    pending.current = { pixels: new Uint8ClampedArray(base.data), layers, w: base.width, h: base.height, path: loaded.path }
     pump()
   }, [loaded, edits, featheredMasks, proxyMasks, proxy, quality, pump])
 
