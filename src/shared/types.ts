@@ -173,5 +173,5 @@ export interface Settings {
 }
 
 export const RAW_EXTENSIONS = ['dng', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'raf', 'orf', 'rw2', 'pef', 'srw', 'x3f', 'iiq', '3fr', 'erf', 'kdc', 'mrw', 'rwl']
-export const BITMAP_EXTENSIONS = ['jpg', 'jpeg', 'tif', 'tiff', 'png', 'heic', 'psd']
+export const BITMAP_EXTENSIONS = ['jpg', 'jpeg', 'tif', 'tiff', 'png', 'heic']
 export const SUPPORTED_EXTENSIONS = [...RAW_EXTENSIONS, ...BITMAP_EXTENSIONS]

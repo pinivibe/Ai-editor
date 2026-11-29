@@ -47,6 +47,7 @@ Layout:
 
 - The on-screen preview is a fast approximation on a 2048 px preview. The exported file is Adobe Camera Raw's real render.
 - Point edits are delivered as masked layers in the PSD and JPEG. Lightroom gets the whole-photo edits only, because Lightroom doesn't accept masks from outside apps.
+- PSD files can't be opened for editing, because Camera Raw doesn't process them. Use the raw, TIFF or JPEG.
 - Generative edits, like removing objects, aren't supported yet. The AI will say when a request needs one.
 - A rotated Lightroom crop isn't applied to exports (an unrotated crop is). The app shows a note when this happens.
 - On RAW photos, Camera Raw needs an absolute Tint once Temperature changes, and most raw files don't record Adobe's as-shot tint. If the photo was still on "As Shot", a warmth change starts Tint from 0, so set Tint by hand if the camera's tint was far off. If you already set a custom white balance in Lightroom, your tint is kept.

@@ -112,8 +112,17 @@ export async function getPreview(photoPath: string): Promise<Omit<PreviewInfo, '
       }
     }
     if (!extracted) {
-      // TIFF / PSD / HEIC without an embedded preview: let the browser try the file itself.
-      return { file: photoPath, width: fullWidth ?? 0, height: fullHeight ?? 0, fullWidth, fullHeight, asShotKelvin }
+      // JPEG/PNG load directly. Anything else (e.g. a TIFF without an embedded preview) is
+      // decoded to a JPEG preview, since the browser can't display it.
+      if (['jpg', 'jpeg', 'png'].includes(ext(photoPath))) {
+        return { file: photoPath, width: fullWidth ?? 0, height: fullHeight ?? 0, fullWidth, fullHeight, asShotKelvin }
+      }
+      const { default: sharp } = await import('sharp')
+      await sharp(photoPath, { limitInputPixels: false })
+        .rotate()
+        .resize(4096, 4096, { fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 92 })
+        .toFile(out)
     }
   }
   return { file: out, width: 0, height: 0, fullWidth, fullHeight, asShotKelvin }

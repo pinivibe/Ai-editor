@@ -140,8 +140,13 @@ export default function App() {
 
   // ---------- export to edited/ ----------
 
+  const exportSeq = useRef(new Map<string, number>())
   const exportPhoto = useCallback(
     async (path: string, quiet = false) => {
+      // Mask preparation is async: a newer export for the same photo must win even if this
+      // one finishes preparing later.
+      const seq = (exportSeq.current.get(path) ?? 0) + 1
+      exportSeq.current.set(path, seq)
       const e = editsByPath.current.get(path)
       const info = infoByPath.current.get(path)
       if (!e || !info) return
@@ -170,6 +175,7 @@ export default function App() {
         })
       }
       // Edits made while the masks were prepared stay dirty, so they get their own render.
+      if (exportSeq.current.get(path) !== seq) return
       if (editsByPath.current.get(path) === e) dirty.current.delete(path)
       await api.exportPhoto({ photoPath: path, edits: e, layers, asShotKelvin: info.asShotKelvin })
       if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
