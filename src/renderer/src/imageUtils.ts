@@ -94,8 +94,11 @@ function drawBlend(ctx: CanvasRenderingContext2D, src: CanvasImageSource, w: num
   ctx.globalCompositeOperation = 'lighten'
   ctx.filter = `blur(${Math.max(0.5, Math.min(r, 0.002 * long)).toFixed(1)}px)`
   ctx.drawImage(src, 0, 0, w, h)
-  ctx.globalCompositeOperation = 'source-over'
+  // The selection itself stays full strength, also where a blur would read past the image
+  // edge (transparent there) and weaken it at borders and corners.
   ctx.filter = 'none'
+  ctx.drawImage(src, 0, 0, w, h)
+  ctx.globalCompositeOperation = 'source-over'
 }
 
 /** Mask with a soft fade into its surroundings (see drawBlend), same size. */

@@ -179,9 +179,16 @@ export default function App() {
       const exportMasks = new Map<string, string>()
       for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
       const previewMasks = masksByPath.current.get(path)
+      // Overlaps are judged on the blended masks: two nearby selections whose fades meet need
+      // a combined layer there, as in the preview.
+      const blended = new Map<string, Float32Array>()
+      for (const p of pins) {
+        const m = previewMasks?.get(p.id)
+        if (m) blended.set(p.id, blendMask(m, info.workW, info.workH, p.feather))
+      }
       const overlaps = (a: string, b: string) => {
-        const ma = previewMasks?.get(a)
-        const mb = previewMasks?.get(b)
+        const ma = blended.get(a)
+        const mb = blended.get(b)
         return !!ma && !!mb && masksOverlap(ma, mb)
       }
       const label = (id: string) => {
