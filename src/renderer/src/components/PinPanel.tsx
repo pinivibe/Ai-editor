@@ -12,9 +12,12 @@ interface Props {
   onClose: () => void
   showMask: boolean
   onToggleMask: () => void
+  onRegenerate: () => void
 }
 
-export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, onClose, showMask, onToggleMask }: Props) {
+const GEN_LABEL = { remove: 'Removed by the image AI', paint: 'Painted by the image AI' } as const
+
+export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, onClose, showMask, onToggleMask, onRegenerate }: Props) {
   const [text, setText] = useState('')
   const send = () => {
     if (!text.trim() || pin.status === 'thinking') return
@@ -47,7 +50,26 @@ export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, on
         ))}
         {pin.status === 'thinking' && <div className="msg assistant thinking">Working on it…</div>}
         {pin.status === 'error' && <div className="msg error">{pin.error}</div>}
+        {pin.gen?.status === 'working' && (
+          <div className="msg assistant thinking">
+            {pin.gen.kind === 'remove' ? 'The image AI is removing it…' : 'The image AI is painting it…'}
+          </div>
+        )}
+        {pin.gen?.status === 'error' && <div className="msg error">{pin.gen.error}</div>}
       </div>
+
+      {pin.gen && pin.gen.status !== 'working' && (
+        <div className="gen-box">
+          <div className="gen-title">
+            {pin.gen.description} · <span className="muted">{GEN_LABEL[pin.gen.kind]}</span>
+          </div>
+          <div className="row">
+            <button className="ghost small" onClick={onRegenerate}>
+              {pin.gen.status === 'error' ? 'Try again' : 'Make another version'}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="reply">
         <textarea

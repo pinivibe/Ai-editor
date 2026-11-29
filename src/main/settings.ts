@@ -8,6 +8,9 @@ import { writeAtomic } from './library'
 
 export interface StoredSettings {
   apiKeyEnc?: string
+  /** OpenAI key for realistic adds/replacements (image model), encrypted like the Claude key. */
+  openaiKeyEnc?: string
+  imageModel: string
   model: string
   /** Render into `edited/` automatically when you move on from a photo you changed. */
   autoExport: boolean
@@ -19,6 +22,7 @@ export interface StoredSettings {
 
 const DEFAULTS: StoredSettings = {
   model: DEFAULT_MODEL,
+  imageModel: 'gpt-image-2.5-sunburst',
   autoExport: true,
   syncLightroom: true,
   formats: ['psd', 'jpeg']
@@ -47,21 +51,35 @@ export async function updateSettings(patch: Partial<StoredSettings>): Promise<St
   return snapshot
 }
 
-export async function setApiKey(key: string | null): Promise<void> {
-  if (!key) return void (await updateSettings({ apiKeyEnc: undefined }))
-  const enc = safeStorage.isEncryptionAvailable()
+const encrypt = (key: string): string =>
+  safeStorage.isEncryptionAvailable()
     ? safeStorage.encryptString(key.trim()).toString('base64')
     : 'plain:' + Buffer.from(key.trim()).toString('base64')
-  await updateSettings({ apiKeyEnc: enc })
-}
 
-export function getApiKey(): string | null {
-  const enc = loadSettings().apiKeyEnc
-  if (!enc) return process.env.ANTHROPIC_API_KEY ?? null
+const decrypt = (enc: string | undefined): string | null => {
+  if (!enc) return null
   try {
     if (enc.startsWith('plain:')) return Buffer.from(enc.slice(6), 'base64').toString('utf8')
     return safeStorage.decryptString(Buffer.from(enc, 'base64'))
   } catch {
     return null
   }
+}
+
+export async function setApiKey(key: string | null): Promise<void> {
+  await updateSettings({ apiKeyEnc: key ? encrypt(key) : undefined })
+}
+
+export function getApiKey(): string | null {
+  const enc = loadSettings().apiKeyEnc
+  return enc ? decrypt(enc) : (process.env.ANTHROPIC_API_KEY ?? null)
+}
+
+export async function setOpenAiKey(key: string | null): Promise<void> {
+  await updateSettings({ openaiKeyEnc: key ? encrypt(key) : undefined })
+}
+
+export function getOpenAiKey(): string | null {
+  const enc = loadSettings().openaiKeyEnc
+  return enc ? decrypt(enc) : (process.env.OPENAI_API_KEY ?? null)
 }

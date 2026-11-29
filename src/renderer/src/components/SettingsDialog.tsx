@@ -15,6 +15,7 @@ const FORMATS: Array<{ id: 'psd' | 'tiff' | 'jpeg'; label: string }> = [
 
 export function SettingsDialog({ settings, onChange, onClose }: Props) {
   const [key, setKey] = useState('')
+  const [oaKey, setOaKey] = useState('')
   const [ps, setPs] = useState<string | null>(null)
 
   const patch = async (p: Partial<AppSettings>) => onChange(await api.updateSettings(p))
@@ -55,6 +56,42 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
           <label className="field">
             Model
             <input value={settings.model} onChange={(e) => patch({ model: e.target.value })} />
+          </label>
+        </section>
+
+        <section>
+          <h3>Image AI (add, remove, replace)</h3>
+          <p className="muted">
+            Used when you ask to add, remove or replace something. Claude plans the change and the image AI paints just the area
+            around your pin; the rest of the photo is untouched. Each of these edits costs a few cents on your OpenAI account.
+          </p>
+          <p className="muted">{settings.hasOpenAiKey ? 'An OpenAI key is saved (encrypted with your Windows account).' : 'Paste an OpenAI API key (platform.openai.com).'}</p>
+          <div className="row">
+            <input
+              type="password"
+              placeholder={settings.hasOpenAiKey ? '••••••••  (enter a new key to replace)' : 'sk-...'}
+              value={oaKey}
+              onChange={(e) => setOaKey(e.target.value)}
+            />
+            <button
+              className="primary"
+              disabled={!oaKey.trim()}
+              onClick={async () => {
+                onChange(await api.setOpenAiKey(oaKey.trim()))
+                setOaKey('')
+              }}
+            >
+              Save key
+            </button>
+            {settings.hasOpenAiKey && (
+              <button className="ghost" onClick={async () => onChange(await api.setOpenAiKey(null))}>
+                Remove
+              </button>
+            )}
+          </div>
+          <label className="field">
+            Image model
+            <input value={settings.imageModel} onChange={(e) => patch({ imageModel: e.target.value })} />
           </label>
         </section>
 

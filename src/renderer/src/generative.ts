@@ -1,0 +1,169 @@
+// Making the "generative" part of a pin: preparing and compositing the crop an image model
+// paints. Every result is a full-frame transparent PNG at the photo's
+// full resolution, so it stacks as one layer over the Camera Raw render and leaves every pixel
+// outside its area untouched.
+
+import type { Adjustments } from '@shared/types'
+import { renderPreview } from '@shared/preview'
+import { featherMask, loadImage } from './imageUtils'
+
+/** Soft-edged round area centred on (x, y), `diameter` as a fraction of the long edge. */
+export function areaMask(w: number, h: number, x: number, y: number, diameter: number): Float32Array {
+  const out = new Float32Array(w * h)
+  const r = (diameter / 2) * Math.max(w, h)
+  const cx = x * w
+  const cy = y * h
+  const edge = Math.max(1, r * 0.15)
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      const d = Math.hypot(i - cx, j - cy)
+      out[j * w + i] = d <= r - edge ? 1 : d >= r ? 0 : (r - d) / edge
+    }
+  }
+  return out
+}
+
+/** Grow a mask by roughly `frac` of the long edge (so edges and shadows are included). */
+export function growMask(mask: Float32Array, w: number, h: number, frac: number): Float32Array {
+  const blurred = featherMask(mask, w, h, frac)
+  const out = new Float32Array(mask.length)
+  for (let i = 0; i < out.length; i++) out[i] = Math.max(mask[i], Math.min(1, blurred[i] * 4))
+  return out
+}
+
+export function maskBounds(mask: Float32Array, w: number, h: number, threshold = 0.1): { x0: number; y0: number; x1: number; y1: number } | null {
+  let x0 = w, y0 = h, x1 = -1, y1 = -1
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      if (mask[j * w + i] > threshold) {
+        if (i < x0) x0 = i
+        if (i > x1) x1 = i
+        if (j < y0) y0 = j
+        if (j > y1) y1 = j
+      }
+    }
+  }
+  return x1 < 0 ? null : { x0: x0 / w, y0: y0 / h, x1: (x1 + 1) / w, y1: (y1 + 1) / h }
+}
+
+export interface PaintCrop {
+  /** Crop in normalised photo coordinates. */
+  u0: number
+  v0: number
+  u1: number
+  v1: number
+  imagePng: string
+  maskPng: string
+  width: number
+  height: number
+}
+
+/**
+ * Cut a crop around the area (with context so the image model matches light and perspective),
+ * at up to 1536 px, with the global look applied so the patch matches the edited photo.
+ */
+export async function preparePaintCrop(
+  photoUrl: string,
+  mask: Float32Array,
+  mw: number,
+  mh: number,
+  global: Adjustments
+): Promise<PaintCrop> {
+  const b = maskBounds(mask, mw, mh)
+  if (!b) throw new Error('The selected area is empty.')
+  const src = await loadImage(photoUrl)
+  const sw = src.naturalWidth
+  const sh = src.naturalHeight
+  // Crop in source pixels: the area plus generous context, at least 30% of the long edge.
+  const bw = (b.x1 - b.x0) * sw
+  const bh = (b.y1 - b.y0) * sh
+  let side = Math.max(bw, bh) * 2.2
+  side = Math.max(side, 0.3 * Math.max(sw, sh))
+  let cw = Math.min(sw, Math.max(side, bw * 1.3))
+  let ch = Math.min(sh, Math.max(side, bh * 1.3))
+  // Keep the aspect within 1:3..3:1 for the image model.
+  if (cw / ch > 3) ch = Math.min(sh, cw / 3)
+  if (ch / cw > 3) cw = Math.min(sw, ch / 3)
+  const cx = ((b.x0 + b.x1) / 2) * sw
+  const cy = ((b.y0 + b.y1) / 2) * sh
+  const sx = Math.max(0, Math.min(sw - cw, cx - cw / 2))
+  const sy = Math.max(0, Math.min(sh - ch, cy - ch / 2))
+
+  const scale = Math.min(1, 1536 / Math.max(cw, ch))
+  const W = Math.max(256, Math.round((cw * scale) / 16) * 16)
+  const H = Math.max(256, Math.round((ch * scale) / 16) * 16)
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d')!
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(src, sx, sy, cw, ch, 0, 0, W, H)
+  const id = ctx.getImageData(0, 0, W, H)
+  renderPreview(id.data, [{ adjustments: global }])
+  ctx.putImageData(id, 0, 0)
+  const imagePng = c.toDataURL('image/png')
+
+  const u0 = sx / sw
+  const v0 = sy / sh
+  const u1 = (sx + cw) / sw
+  const v1 = (sy + ch) / sh
+  // Mask: transparent where the model should paint.
+  const m = document.createElement('canvas')
+  m.width = W
+  m.height = H
+  const mctx = m.getContext('2d')!
+  const md = mctx.createImageData(W, H)
+  for (let j = 0; j < H; j++) {
+    const my = Math.min(mh - 1, Math.floor((v0 + ((j + 0.5) / H) * (v1 - v0)) * mh))
+    for (let i = 0; i < W; i++) {
+      const mx = Math.min(mw - 1, Math.floor((u0 + ((i + 0.5) / W) * (u1 - u0)) * mw))
+      const o = (j * W + i) * 4
+      md.data[o] = md.data[o + 1] = md.data[o + 2] = 0
+      md.data[o + 3] = mask[my * mw + mx] > 0.5 ? 0 : 255
+    }
+  }
+  mctx.putImageData(md, 0, 0)
+  return { u0, v0, u1, v1, imagePng, maskPng: m.toDataURL('image/png'), width: W, height: H }
+}
+
+/** Place the model's painted crop on a transparent full frame, only inside the (feathered) area. */
+export async function compositePaint(
+  crop: PaintCrop,
+  paintedPng: string,
+  mask: Float32Array,
+  mw: number,
+  mh: number,
+  fullW: number,
+  fullH: number
+): Promise<string> {
+  const painted = await loadImage(paintedPng)
+  const px = Math.round(crop.u0 * fullW)
+  const py = Math.round(crop.v0 * fullH)
+  const pw = Math.max(1, Math.round((crop.u1 - crop.u0) * fullW))
+  const ph = Math.max(1, Math.round((crop.v1 - crop.v0) * fullH))
+  const patch = document.createElement('canvas')
+  patch.width = pw
+  patch.height = ph
+  const pctx = patch.getContext('2d')!
+  pctx.imageSmoothingQuality = 'high'
+  pctx.drawImage(painted, 0, 0, pw, ph)
+  // Keep only the area, with a soft edge.
+  const soft = featherMask(mask, mw, mh, 0.004)
+  const mc = document.createElement('canvas')
+  mc.width = mw
+  mc.height = mh
+  const mctx = mc.getContext('2d')!
+  const md = mctx.createImageData(mw, mh)
+  for (let i = 0; i < soft.length; i++) {
+    md.data[i * 4 + 3] = Math.round(Math.min(1, soft[i]) * 255)
+  }
+  mctx.putImageData(md, 0, 0)
+  pctx.globalCompositeOperation = 'destination-in'
+  pctx.imageSmoothingQuality = 'high'
+  pctx.drawImage(mc, crop.u0 * mw, crop.v0 * mh, (crop.u1 - crop.u0) * mw, (crop.v1 - crop.v0) * mh, 0, 0, pw, ph)
+  const full = document.createElement('canvas')
+  full.width = fullW
+  full.height = fullH
+  full.getContext('2d')!.drawImage(patch, px, py)
+  return full.toDataURL('image/png')
+}

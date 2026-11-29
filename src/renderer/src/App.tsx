@@ -8,12 +8,14 @@ import {
   type PreviewInfo
 } from '@shared/types'
 import { renderPreview, type PreviewLayer } from '@shared/preview'
+import { effectiveGlobal } from '@shared/xmp'
 import { api, type AppSettings, type ExportStatus } from './api'
 import { Filmstrip } from './components/Filmstrip'
 import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
+import { areaMask, compositePaint, growMask, preparePaintCrop } from './generative'
 import { annotatedJpeg, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
@@ -81,9 +83,11 @@ export default function App() {
       const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit/.test(l)) : undefined
       if (warn) flash(warn)
     })
+    const offUpd = api.onUpdateReady((u) => flash(`Version ${u.version} is downloaded. It installs automatically the next time you close the app.`))
     return () => {
       offLib()
       offExp()
+      offUpd()
       worker.current?.terminate()
     }
   }, [flash])
@@ -153,7 +157,7 @@ export default function App() {
       if (!e || !info) return
       const fullW = info.fullWidth ?? info.workW
       const fullH = info.fullHeight ?? info.workH
-      const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng)
+      const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng && Object.values(p.adjustments).some((v) => v))
       const exportMasks = new Map<string, string>()
       for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
       const previewMasks = masksByPath.current.get(path)
@@ -178,7 +182,11 @@ export default function App() {
       // Edits made while the masks were prepared stay dirty, so they get their own render.
       if (exportSeq.current.get(path) !== seq) return
       if (editsByPath.current.get(path) === e) dirty.current.delete(path)
-      await api.exportPhoto({ photoPath: path, edits: e, layers, asShotKelvin: info.asShotKelvin })
+      const genLayers = e.points
+        .map((p, i) => ({ p, i }))
+        .filter(({ p }) => p.enabled && p.gen?.status === 'ready' && p.gen.file)
+        .map(({ p, i }) => ({ file: p.gen!.file!, name: `${i + 1}. ${p.gen!.description}`.slice(0, 60) }))
+      await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin })
       if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
     },
     [flash]
@@ -427,17 +435,17 @@ export default function App() {
           pin,
           global: e.global
         })
-        const note = res.needsGenerative
-          ? ' (This needs generative retouching, like removing or adding objects, which isn’t supported yet. I only made the tonal part of the change.)'
-          : ''
+        const gen = res.generative
         updatePin(path, pinId, (p) => ({
           ...p,
-          scope: res.scope,
+          scope: gen ? 'local' : res.scope,
           adjustments: res.adjustments,
           status: 'applied',
           error: undefined,
-          thread: [...p.thread, { role: 'assistant', text: res.explanation + note, at: now() }]
+          gen: gen ? { ...gen, status: 'working', file: p.gen?.file } : p.gen,
+          thread: [...p.thread, { role: 'assistant', text: res.explanation, at: now() }]
         }))
+        if (gen) await runGenerativeRef.current(path, pinId)
         // The photographer may have moved on while Claude was thinking: re-render that photo
         // so the edited folder includes this result.
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
@@ -448,6 +456,64 @@ export default function App() {
     },
     [loaded, updatePin]
   )
+
+  // ---------- generative changes (add / remove / replace) ----------
+
+  const runGenerative = useCallback(
+    async (path: string, pinId: string) => {
+      const e = editsByPath.current.get(path)
+      const pin = e?.points.find((p) => p.id === pinId)
+      const info = infoByPath.current.get(path)
+      const mask = masksByPath.current.get(path)?.get(pinId)
+      if (!e || !pin?.gen || !info) return
+      const g = pin.gen
+      const W = info.workW
+      const H = info.workH
+      const fullW = info.fullWidth ?? W
+      const fullH = info.fullHeight ?? H
+      try {
+        const removing = g.kind === 'remove'
+        if (removing && !mask) throw new Error('This pin has no selection to remove.')
+        // Removals grow the selection a little so edges and shadows go too.
+        const area =
+          !removing && (g.target === 'area' || !mask) ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15) : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+        const prompt = removing
+          ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new.`
+          : g.prompt || g.description
+        const crop = await preparePaintCrop(info.url, area, W, H, effectiveGlobal(e))
+        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt })
+        if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
+        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH)
+        const file = await api.saveGenPng(path, pinId, png)
+        updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, error: undefined } } : p))
+        if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
+      } catch (err) {
+        const msg = String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, '')
+        updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'error', error: msg } } : p))
+      }
+    },
+    [updatePin]
+  )
+  // Viewable URLs for generated layers of the current photo.
+  const [genUrls, setGenUrls] = useState<Record<string, string>>({})
+  useEffect(() => {
+    if (!loaded || !edits) return
+    for (const p of edits.points) {
+      const f = p.gen?.status === 'ready' ? p.gen.file : undefined
+      if (f && !genUrls[f]) {
+        api.genUrl(loaded.path, f).then((u) => u && setGenUrls((m) => ({ ...m, [f]: u })))
+      }
+    }
+  }, [loaded, edits, genUrls])
+
+  const runGenerativeRef = useRef(runGenerative)
+  runGenerativeRef.current = runGenerative
+
+  const regenerate = (pinId: string) => {
+    if (!loaded) return
+    updatePin(loaded.path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'working', error: undefined } } : p))
+    runGenerative(loaded.path, pinId)
+  }
 
   const onSubmitDraft = async (text: string) => {
     if (!loaded || !draft) return
@@ -508,11 +574,21 @@ export default function App() {
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
         deletePin(selectedId)
       } else if (e.key === '\\') {
-        setShowOriginal((v) => !v)
+        setShowOriginal(true)
       }
     }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === '\\') setShowOriginal(false)
+    }
+    const onBlur = () => setShowOriginal(false)
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
   })
 
   // Before the window closes: write any pending autosaves, queue final renders, then close.
@@ -587,8 +663,14 @@ export default function App() {
             <span className={`save-state ${saveState}`}>
               {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
             </span>
-            <button className={showOriginal ? 'active' : ''} onClick={() => setShowOriginal((v) => !v)} title="Before / after (\\)">
-              Before/After
+            <button
+              className={showOriginal ? 'active' : ''}
+              onPointerDown={() => setShowOriginal(true)}
+              onPointerUp={() => setShowOriginal(false)}
+              onPointerLeave={() => setShowOriginal(false)}
+              title="Hold to see the original (or hold \\)"
+            >
+              Hold for before
             </button>
             <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!ready}>
               {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
@@ -636,6 +718,7 @@ export default function App() {
               pins={edits.points}
               selectedId={selectedId}
               draft={draft}
+              genUrls={edits.points.filter((p) => p.enabled && p.gen?.status === 'ready' && p.gen.file && genUrls[p.gen.file]).map((p) => genUrls[p.gen!.file!])}
               overlayMask={showMask && selectedId ? featheredMasks.get(selectedId) ?? null : null}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
@@ -671,6 +754,7 @@ export default function App() {
               onDelete={() => deletePin(selectedPin.id)}
               onClose={() => setSelectedId(null)}
               showMask={showMask}
+              onRegenerate={() => regenerate(selectedPin.id)}
               onToggleMask={() => setShowMask((v) => !v)}
             />
           ) : (

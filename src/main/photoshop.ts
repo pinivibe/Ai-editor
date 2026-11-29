@@ -36,6 +36,8 @@ export interface JsxJob {
   crop?: JsxCrop
   warnings?: string[]
   layers: JsxLayer[]
+  /** Generated content: full-res transparent PNGs stacked on top. */
+  genLayers?: Array<{ file: string; name: string }>
   outBase: string
   formats: Array<'psd' | 'tiff' | 'jpeg'>
   resultFile: string
@@ -81,12 +83,8 @@ async function prepareVariant(original: string, dir: string, settings: Record<st
   return copy
 }
 
-/** ExtendScript (ES3) run inside Photoshop. The job is embedded as a JS object literal. */
-export function buildJsx(job: JsxJob): string {
-  return `#target photoshop
-var JOB = ${JSON.stringify(job)};
-var log = [];
-var outFiles = [];
+/** Shared ExtendScript helpers. Expects JOB (with resultFile), log and outFiles. */
+const JSX_HELPERS = `
 function writeResult(ok, err) {
   var f = new File(JOB.resultFile);
   f.encoding = 'UTF-8';
@@ -111,7 +109,8 @@ function openRaw(path) {
   }
   return doc;
 }
-function addMaskFromFile(doc, maskPath) {
+/** Load a grayscale mask file as the active selection (white = selected). Returns the temp channel. */
+function loadSelectionFromFile(doc, maskPath) {
   var maskDoc = app.open(new File(maskPath));
   if (maskDoc.mode != DocumentMode.GRAYSCALE) maskDoc.changeMode(ChangeMode.GRAYSCALE);
   if (maskDoc.width.as('px') != doc.width.as('px') || maskDoc.height.as('px') != doc.height.as('px')) {
@@ -128,6 +127,10 @@ function addMaskFromFile(doc, maskPath) {
   doc.selection.deselect();
   doc.activeChannels = doc.componentChannels;
   doc.selection.load(ch, SelectionType.REPLACE);
+  return ch;
+}
+function addMaskFromFile(doc, maskPath) {
+  var ch = loadSelectionFromFile(doc, maskPath);
   // Add a layer mask that reveals the selection (Action Manager: Make > Mask > Reveal Selection).
   var desc = new ActionDescriptor();
   desc.putClass(charIDToTypeID('Nw  '), charIDToTypeID('Chnl'));
@@ -139,6 +142,15 @@ function addMaskFromFile(doc, maskPath) {
   doc.selection.deselect();
   ch.remove();
 }
+`
+
+/** ExtendScript (ES3) run inside Photoshop. The job is embedded as a JS object literal. */
+export function buildJsx(job: JsxJob): string {
+  return `#target photoshop
+var JOB = ${JSON.stringify(job)};
+var log = [];
+var outFiles = [];
+${JSX_HELPERS}
 try {
   app.displayDialogs = DialogModes.NO;
   var oldUnits = app.preferences.rulerUnits;
@@ -157,6 +169,19 @@ try {
     dup.name = L.name;
     addMaskFromFile(base, L.mask);
     log.push('Layer ' + L.name);
+  }
+  var gens = JOB.genLayers || [];
+  for (var g = 0; g < gens.length; g++) {
+    var G = gens[g];
+    var gd = app.open(new File(G.file));
+    if (gd.width.as('px') != base.width.as('px') || gd.height.as('px') != base.height.as('px')) {
+      gd.resizeImage(base.width, base.height, gd.resolution, ResampleMethod.BICUBIC);
+    }
+    var gl = gd.activeLayer.duplicate(base, ElementPlacement.PLACEATBEGINNING);
+    gd.close(SaveOptions.DONOTSAVECHANGES);
+    app.activeDocument = base;
+    gl.name = G.name;
+    log.push('Generated layer ' + G.name);
   }
   for (var w = 0; w < (JOB.warnings || []).length; w++) log.push(JOB.warnings[w]);
   if (JOB.crop) {
@@ -274,6 +299,7 @@ export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: num
       crop,
       warnings: warning ? [warning] : [],
       layers,
+      genLayers: (req.genLayers ?? []).filter((g) => existsSync(g.file)),
       outBase: path.join(req.outputDir, await outputName(req.photoPath)),
       formats: req.formats,
       resultFile: path.join(jobDir, 'result.json')

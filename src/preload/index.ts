@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { ExportRequest, ExportResult, InterpretRequest, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+import type { ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
   hasApiKey: boolean
+  hasOpenAiKey: boolean
   model: string
+  imageModel: string
   autoExport: boolean
   syncLightroom: boolean
   formats: Array<'psd' | 'tiff' | 'jpeg'>
@@ -25,7 +27,17 @@ const api = {
   saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
     ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
   interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
-  exportPhoto: (req: { photoPath: string; edits: PhotoEdits; layers: ExportRequest['layers']; asShotKelvin?: number }): Promise<boolean> =>
+  paint: (req: PaintRequest): Promise<PaintResult> => ipcRenderer.invoke('paint', req),
+  saveGenPng: (photoPath: string, pinId: string, dataUrl: string): Promise<string> => ipcRenderer.invoke('save-gen-png', photoPath, pinId, dataUrl),
+  setOpenAiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-openai-key', key),
+  genUrl: (photoPath: string, file: string): Promise<string | null> => ipcRenderer.invoke('gen-url', photoPath, file),
+  exportPhoto: (req: {
+    photoPath: string
+    edits: PhotoEdits
+    layers: ExportRequest['layers']
+    genLayers?: ExportRequest['genLayers']
+    asShotKelvin?: number
+  }): Promise<boolean> =>
     ipcRenderer.invoke('export', req),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('get-settings'),
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> => ipcRenderer.invoke('update-settings', patch),
@@ -48,6 +60,14 @@ const api = {
     ipcRenderer.on('prepare-close', h)
     return (): void => {
       ipcRenderer.removeListener('prepare-close', h)
+    }
+  },
+  appVersion: (): Promise<string> => ipcRenderer.invoke('app-version'),
+  onUpdateReady: (cb: (v: { version: string }) => void) => {
+    const h = (_e: unknown, v: { version: string }) => cb(v)
+    ipcRenderer.on('update-ready', h)
+    return (): void => {
+      ipcRenderer.removeListener('update-ready', h)
     }
   },
   onExportStatus: (cb: (s: ExportStatus) => void) => {

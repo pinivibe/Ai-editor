@@ -94,6 +94,33 @@ export interface PointEdit {
   enabled: boolean
   status: 'thinking' | 'applied' | 'error'
   error?: string
+  /** Adding or removing something (see GenerativeRequest). Stored as its own full-res layer. */
+  gen?: GenerativeEdit
+}
+
+/**
+ * Adding, removing or replacing something realistically. An image model paints a crop around
+ * the click; the result is composited back only inside the area, as its own full-res layer.
+ * - "remove": the selected thing is erased and filled with its surroundings.
+ * - "paint": something is added at the click, or the selected thing is replaced.
+ */
+export interface GenerativeRequest {
+  kind: 'remove' | 'paint'
+  /** Short description of the change, for layer names. */
+  description: string
+  /** "paint": what the image model should paint into the area, written for an image generator. */
+  prompt?: string
+  /** "paint": object = repaint the thing the click selected; area = a round area at the click. */
+  target?: 'object' | 'area'
+  /** "paint" with target "area": diameter of the area as a fraction of the long edge. */
+  size?: number
+}
+
+export interface GenerativeEdit extends GenerativeRequest {
+  status: 'working' | 'ready' | 'error'
+  /** Full-resolution PNG (transparent outside the change), saved in edited/.aiedit/gen. */
+  file?: string
+  error?: string
 }
 
 /** Everything we store about a photo's edits. Saved as `<photo>.aiedit.json` next to the photo. */
@@ -144,7 +171,26 @@ export interface InterpretResult {
   explanation: string
   /** True when the request cannot be done with tone/colour adjustments (e.g. "remove this person"). */
   needsGenerative: boolean
+  /** Set when the request needs generated content (adding, removing or replacing something). */
+  generative?: GenerativeRequest
 }
+
+/** A realistic add/replace done by an image model, on a crop around the click. */
+export interface PaintRequest {
+  /** PNG data URL of the crop (sides divisible by 16). */
+  imagePng: string
+  /** PNG data URL, same size; transparent = area to paint, opaque = keep. */
+  maskPng: string
+  prompt: string
+}
+
+export interface PaintResult {
+  ok: boolean
+  /** PNG data URL, same aspect as the crop. */
+  png?: string
+  error?: string
+}
+
 
 export interface ExportRequest {
   photoPath: string
@@ -156,6 +202,8 @@ export interface ExportRequest {
    * the global settings plus every listed pin's adjustments (see shared/layers.ts).
    */
   layers: Array<{ pinIds: string[]; maskPng: string; name: string }>
+  /** Generated content (full-res transparent PNGs), stacked on top in pin order. */
+  genLayers?: Array<{ file: string; name: string }>
 }
 
 export interface ExportResult {
@@ -167,6 +215,7 @@ export interface ExportResult {
 
 export interface Settings {
   hasApiKey: boolean
+  hasOpenAiKey: boolean
   model: string
   photoshopPath?: string
   exportDir?: string

@@ -1,14 +1,16 @@
 import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron'
+import electronUpdater from 'electron-updater'
 import type { FSWatcher } from 'node:fs'
 import path from 'node:path'
 import { existsSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { exiftool } from 'exiftool-vendored'
-import type { ExportRequest, InterpretRequest, PhotoEdits, Settings } from '../shared/types'
+import type { ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter } from './claude'
 import {
   editedDirFor,
+  genDirFor,
   getPreview,
   listPaths,
   loadEdits,
@@ -17,7 +19,9 @@ import {
   watchFolder
 } from './library'
 import { detectPhotoshop, renderWithPhotoshop } from './photoshop'
-import { getApiKey, loadSettings, setApiKey, updateSettings, type StoredSettings } from './settings'
+import { paintWithImageAi } from './imageAi'
+import { promises as fsp } from 'node:fs'
+import { getApiKey, getOpenAiKey, loadSettings, setApiKey, setOpenAiKey, updateSettings, type StoredSettings } from './settings'
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'aiphoto', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }
@@ -25,6 +29,7 @@ protocol.registerSchemesAsPrivileged([
 
 let win: BrowserWindow | null = null
 let watcher: FSWatcher | null = null
+const { autoUpdater } = electronUpdater
 const allowedFiles = new Set<string>()
 
 const interpreter = new ClaudeInterpreter(getApiKey, () => loadSettings().model)
@@ -76,9 +81,9 @@ function createWindow(): void {
 
 const send = (channel: string, payload: unknown) => win?.webContents.send(channel, payload)
 
-const publicSettings = (s: StoredSettings): Settings & Omit<StoredSettings, 'apiKeyEnc'> => {
-  const { apiKeyEnc: _drop, ...rest } = s
-  return { ...rest, hasApiKey: !!getApiKey() }
+const publicSettings = (s: StoredSettings = loadSettings()): Settings & Omit<StoredSettings, 'apiKeyEnc' | 'openaiKeyEnc'> => {
+  const { apiKeyEnc: _drop, openaiKeyEnc: _drop2, ...rest } = s
+  return { ...rest, hasApiKey: !!getApiKey(), hasOpenAiKey: !!getOpenAiKey() }
 }
 
 // ---------- render queue (one Photoshop job at a time) ----------
@@ -106,6 +111,25 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
       busy--
     }
   })
+}
+
+const genStem = (photoPath: string, pinId: string): string => `${path.basename(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
+
+/** Keep only the newest generated file for a pin. */
+async function pruneGen(photoPath: string, pinId: string, keep: string): Promise<void> {
+  const dir = genDirFor(photoPath)
+  const stem = genStem(photoPath, pinId)
+  for (const f of await fsp.readdir(dir).catch(() => [] as string[])) {
+    if (f.startsWith(stem + '-') && path.join(dir, f) !== keep) await fsp.rm(path.join(dir, f), { force: true }).catch(() => undefined)
+  }
+}
+
+const newGenFile = (photoPath: string, pinId: string): string =>
+  path.join(genDirFor(photoPath), `${genStem(photoPath, pinId)}-${Date.now()}.png`)
+
+const isInside = (file: string, dir: string): boolean => {
+  const rel = path.relative(path.resolve(dir), path.resolve(file))
+  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
 // ---------- IPC ----------
@@ -146,14 +170,48 @@ function registerIpc(): void {
     if (loadSettings().syncLightroom) await syncLightroomSidecar(photoPath, edits, asShotKelvin)
     return true
   })
-  ipcMain.handle('interpret', (_e, req: InterpretRequest) => interpreter.interpret(req))
+  // AI_EDITOR_FAKE=1 swaps both AIs for stand-ins, for automated tests without API keys.
+  const fake = process.env.AI_EDITOR_FAKE === '1'
+  ipcMain.handle('interpret', (_e, req: InterpretRequest) =>
+    fake
+      ? {
+          scope: 'local',
+          adjustments: {},
+          explanation: 'Test: painting a red disc.',
+          needsGenerative: true,
+          generative: { kind: 'paint', description: 'Red disc', prompt: 'a red disc', target: 'area', size: 0.2 }
+        }
+      : interpreter.interpret(req)
+  )
+  ipcMain.handle('paint', (_e, req: PaintRequest) =>
+    fake
+      ? { ok: true, png: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' }
+      : paintWithImageAi(req, getOpenAiKey(), loadSettings().imageModel)
+  )
+  ipcMain.handle('save-gen-png', async (_e, photoPath: string, pinId: string, dataUrl: string) => {
+    const file = newGenFile(photoPath, pinId)
+    await fsp.mkdir(path.dirname(file), { recursive: true })
+    await fsp.writeFile(file, Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ''), 'base64'))
+    await pruneGen(photoPath, pinId, file)
+    return file
+  })
+  ipcMain.handle('set-openai-key', async (_e, key: string | null) => {
+    await setOpenAiKey(key)
+    return publicSettings()
+  })
+  ipcMain.handle('gen-url', (_e, photoPath: string, file: string) => {
+    if (!isInside(file, genDirFor(photoPath)) || !existsSync(file)) return null
+    allowedFiles.add(path.resolve(file))
+    return 'aiphoto://file/' + encodeURIComponent(file)
+  })
   ipcMain.handle('export', (_e, req: Omit<ExportRequest, 'outputDir' | 'formats'> & { asShotKelvin?: number }) => {
-    enqueueExport({ ...req, outputDir: editedDirFor(req.photoPath), formats: loadSettings().formats })
+    const genLayers = (req.genLayers ?? []).filter((g) => isInside(g.file, genDirFor(req.photoPath)))
+    enqueueExport({ ...req, genLayers, outputDir: editedDirFor(req.photoPath), formats: loadSettings().formats })
     return true
   })
   ipcMain.handle('get-settings', () => publicSettings(loadSettings()))
   ipcMain.handle('update-settings', async (_e, patch: Partial<StoredSettings>) => {
-    const { apiKeyEnc: _ignored, ...safe } = patch
+    const { apiKeyEnc: _ignored, openaiKeyEnc: _ignored2, ...safe } = patch
     return publicSettings(await updateSettings(safe))
   })
   ipcMain.handle('set-api-key', async (_e, key: string | null) => {
@@ -165,8 +223,24 @@ function registerIpc(): void {
     process.argv.slice(app.isPackaged ? 1 : 2).filter((a) => !a.startsWith('-') && existsSync(a))
   )
   ipcMain.handle('detect-photoshop', () => detectPhotoshop())
+  ipcMain.handle('app-version', () => app.getVersion())
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
+}
+
+/**
+ * Updates come from this app's GitHub Releases. A new version downloads in the background and
+ * installs when the app closes (after edits are saved), so nothing is interrupted.
+ */
+function setupAutoUpdate(): void {
+  if (!app.isPackaged) return
+  autoUpdater.autoDownload = true
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.on('update-downloaded', (info) => send('update-ready', { version: info.version }))
+  autoUpdater.on('error', (e) => console.warn('Update check failed', e))
+  const check = () => autoUpdater.checkForUpdates().catch(() => undefined)
+  setTimeout(check, 5_000)
+  setInterval(check, 4 * 60 * 60_000)
 }
 
 app.whenReady().then(() => {
@@ -183,6 +257,7 @@ app.whenReady().then(() => {
   })
   registerIpc()
   createWindow()
+  setupAutoUpdate()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })

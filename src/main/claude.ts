@@ -34,7 +34,27 @@ const ResultSchema = z.object({
   explanation: z.string().describe('One or two short sentences to the photographer saying what you changed and why.'),
   needs_generative: z
     .boolean()
-    .describe('True only if the request cannot be done with tone/colour adjustments, e.g. removing or adding objects.')
+    .describe('True when the request adds, removes or replaces something in the photo (needs generated pixels).'),
+  generative: z
+    .object({
+      kind: z
+        .enum(['remove', 'paint'])
+        .describe('remove = erase the thing the click selected (filled from its surroundings); paint = realistic photographic add or replace done by an image model'),
+      description: z.string().describe('A few words naming the change, e.g. "Yellow sun sticker", "Removed bottle"'),
+      prompt: z
+        .string()
+        .describe(
+          'For kind "paint": what should appear in the painted area, written for a photorealistic image model, matching the photo\'s light, perspective, grain and focus, e.g. "a real glossy yellow sun-shaped vinyl sticker stuck flat on the weathered bark, soft overcast daylight, slight shadow at its edge". Empty string for "remove".'
+        ),
+      target: z
+        .enum(['object', 'area'])
+        .describe('For kind "paint": object = repaint the thing the click selected (replace it); area = a round area centred on the click (add something new there).'),
+      size: z
+        .number()
+        .describe('For "paint" with target "area": diameter of the area as a fraction of the photo\'s long edge, big enough for the new thing plus a little margin, typically 0.08-0.4. Otherwise 0.')
+    })
+    .nullable()
+    .describe('Required when needs_generative is true; null otherwise.')
 })
 
 const SYSTEM = `You are the retouching assistant inside a professional photo editor used by a working photographer.
@@ -44,10 +64,14 @@ You answer by choosing Adobe Camera Raw / Lightroom slider values. A raw engine 
 How to decide:
 - Look at the clicked point (marked with a red ring) and, when provided, the highlighted mask image showing the region that point selected.
 - Use scope "local" when the comment is about that thing ("this sky", "her face", "the shadows under the bridge"). Use "global" when it is about the whole photo ("make it warmer overall", "the whole image is too dark").
-- Be subtle and professional. Prefer small, natural moves; a photographer can always ask for more. Typical ranges: exposure 0.1-0.7, other sliders 5-35.
+- Make the change the photographer asked for clearly visible at a glance, while keeping it natural and professional. Match the strength of the words: "a touch" is small, "too dark" or "make it pop" is a clear move. Typical ranges: exposure 0.3-1.5 stops, other sliders 15-60. Combine sliders the way a retoucher would (e.g. brighter face = exposure + shadows + a little clarity).
 - Ranges: exposure -5..5; every other slider -100..100.
 - On follow-ups like "a bit less" or "more", return the full new values for this pin, adjusted from the previous values shown.
-- If the request needs generative edits (removing people, adding objects, replacing a sky), set needs_generative true, keep adjustments at 0 unless part of the request is tonal, and say so plainly.
+- If the request adds, removes or replaces something, set needs_generative true and fill in "generative". The change becomes its own layer at full resolution and touches nothing outside its area.
+  - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
+  - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
+  - Keep adjustments at 0 unless part of the request is also tonal. The explanation says what you made.
+- On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
 - Keep the explanation short and concrete, like a colleague: "Pulled the sky down 0.6 stop and added a little dehaze so the clouds hold detail."`
 
 export class ClaudeInterpreter {
@@ -81,6 +105,9 @@ export class ClaudeInterpreter {
       `Pin position: x=${(pin.x * 100).toFixed(1)}%, y=${(pin.y * 100).toFixed(1)}% from the top-left.`,
       `Current global sliders (already applied to the photo you see, along with any other pins; this pin's own previous values are not applied in the image): ${JSON.stringify(req.global)}`,
       pin.thread.length > 1 ? `Previous values for this pin (scope ${pin.scope}): ${JSON.stringify(pin.adjustments)}` : '',
+      pin.gen
+        ? `Previous generative request for this pin: ${JSON.stringify({ kind: pin.gen.kind, description: pin.gen.description, prompt: pin.gen.prompt, target: pin.gen.target, size: pin.gen.size })}`
+        : '',
       history ? `Conversation on this pin so far:\n${history}` : '',
       `Photographer's comment: "${latest}"`
     ]
@@ -126,7 +153,17 @@ export class ClaudeInterpreter {
       scope: parsed.scope,
       adjustments,
       explanation: parsed.explanation,
-      needsGenerative: parsed.needs_generative
+      needsGenerative: parsed.needs_generative,
+      generative:
+        parsed.needs_generative && parsed.generative
+          ? {
+              kind: parsed.generative.kind,
+              description: parsed.generative.description.trim() || 'Generated',
+              prompt: parsed.generative.kind === 'paint' ? parsed.generative.prompt.trim() : undefined,
+              target: parsed.generative.kind === 'paint' ? parsed.generative.target : undefined,
+              size: Math.min(0.8, Math.max(0.02, parsed.generative.size || 0.15))
+            }
+          : undefined
     }
   }
 }

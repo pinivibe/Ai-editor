@@ -11,6 +11,8 @@ interface Props {
   selectedId: string | null
   draft: { x: number; y: number; masking: boolean } | null
   overlayMask: Float32Array | null
+  /** Generated layers (full-frame transparent images), drawn over the photo in pin order. */
+  genUrls: string[]
   onClickImage: (x: number, y: number) => void
   onSelectPin: (id: string) => void
   onSubmitDraft: (text: string) => void
@@ -99,6 +101,7 @@ export function Viewer(props: Props) {
     <div className="viewer" ref={wrapRef}>
       <div className="stage" style={{ width: box.w, height: box.h }} onClick={handleClick}>
         <canvas ref={canvasRef} width={width} height={height} className="photo-canvas" />
+        {!showOriginal && props.genUrls.map((u) => <img key={u} src={u} className="gen-layer" alt="" draggable={false} />)}
         <canvas ref={overlayRef} width={width} height={height} className="overlay-canvas" />
         {pins.map((p, i) => (
           <button

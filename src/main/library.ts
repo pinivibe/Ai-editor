@@ -27,6 +27,8 @@ export const isRaw = (p: string): boolean => RAW_EXTENSIONS.includes(ext(p))
 export const isSupported = (p: string): boolean => SUPPORTED_EXTENSIONS.includes(ext(p))
 
 export const editedDirFor = (photoPath: string): string => path.join(path.dirname(photoPath), EDITED_DIR)
+/** Where generated content (transparent full-res PNGs) for a photo is kept. */
+export const genDirFor = (photoPath: string): string => path.join(editedDirFor(photoPath), STATE_DIR, 'gen')
 const statePathFor = (photoPath: string): string =>
   path.join(editedDirFor(photoPath), STATE_DIR, path.basename(photoPath) + '.json')
 
