@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  DEFAULT_BLEND,
   emptyEdits,
   type AdjustmentKey,
   type Adjustments,
@@ -17,7 +18,7 @@ import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
 import { adjustGenImage, areaMask, compositePaint, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
-import { annotatedJpeg, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
+import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
 
@@ -45,6 +46,22 @@ export default function App() {
   const [draft, setDraft] = useState<{ x: number; y: number; masking: boolean } | null>(null)
   const [showMask, setShowMask] = useState(false)
   const [showOriginal, setShowOriginal] = useState(false)
+  // Hide the pin bubbles to see the photo clean (H). Remembered between sessions.
+  const [hidePins, setHidePinsState] = useState(() => {
+    try {
+      return localStorage.getItem('hidePins') === '1'
+    } catch {
+      return false
+    }
+  })
+  const setHidePins = (v: boolean) => {
+    setHidePinsState(v)
+    try {
+      localStorage.setItem('hidePins', v ? '1' : '0')
+    } catch {
+      /* not remembered */
+    }
+  }
   const [showSettings, setShowSettings] = useState(false)
   const [connected, setConnected] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved')
@@ -162,9 +179,16 @@ export default function App() {
       const exportMasks = new Map<string, string>()
       for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
       const previewMasks = masksByPath.current.get(path)
+      // Overlaps are judged on the blended masks: two nearby selections whose fades meet need
+      // a combined layer there, as in the preview.
+      const blended = new Map<string, Float32Array>()
+      for (const p of pins) {
+        const m = previewMasks?.get(p.id)
+        if (m) blended.set(p.id, blendMask(m, info.workW, info.workH, p.feather))
+      }
       const overlaps = (a: string, b: string) => {
-        const ma = previewMasks?.get(a)
-        const mb = previewMasks?.get(b)
+        const ma = blended.get(a)
+        const mb = blended.get(b)
         return !!ma && !!mb && masksOverlap(ma, mb)
       }
       const label = (id: string) => {
@@ -187,7 +211,7 @@ export default function App() {
       const genLayers = []
       const featherFor = (q: PointEdit) => {
         const m = previewMasks?.get(q.id)
-        return m ? featherMask(m, info.workW, info.workH, q.feather) : undefined
+        return m ? blendMask(m, info.workW, info.workH, q.feather) : undefined
       }
       for (const [i, p] of e.points.entries()) {
         if (!p.enabled || p.gen?.status !== 'ready' || !p.gen.file) continue
@@ -315,7 +339,7 @@ export default function App() {
     const raw = masksByPath.current.get(loaded.path)
     for (const p of edits.points) {
       const m = raw?.get(p.id)
-      if (m && p.scope === 'local') out.set(p.id, featherMask(m, loaded.canvas.width, loaded.canvas.height, p.feather))
+      if (m && p.scope === 'local') out.set(p.id, blendMask(m, loaded.canvas.width, loaded.canvas.height, p.feather))
     }
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -433,7 +457,7 @@ export default function App() {
           if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
           else {
             const m = raw?.get(p.id)
-            if (m) layers.push({ adjustments: p.adjustments, mask: featherMask(m, W, H, p.feather) })
+            if (m) layers.push({ adjustments: p.adjustments, mask: blendMask(m, W, H, p.feather) })
           }
         }
         const pixels = new Uint8ClampedArray(ctx.base.data)
@@ -510,7 +534,7 @@ export default function App() {
         const overlays: PaintOverlay[] = []
         const featherFor = (q: PointEdit) => {
           const m = raw?.get(q.id)
-          return m ? featherMask(m, W, H, q.feather) : undefined
+          return m ? blendMask(m, W, H, q.feather) : undefined
         }
         for (const p of e.points) {
           if (!p.enabled || p.id === pinId) continue
@@ -597,7 +621,7 @@ export default function App() {
     const id = uid()
     setDraft(null)
     const { mask, fallback } = (await draftMask.current) ?? { mask: radialMask(loaded.canvas.width, loaded.canvas.height, x, y), fallback: true }
-    if (fallback) flash('Couldn’t detect an object there, so the edit uses a soft circle around your click. Adjust Feather to taste.')
+    if (fallback) flash('Couldn’t detect an object there, so the edit uses a soft circle around your click. Adjust Blend to taste.')
     masksByPath.current.get(path)?.set(id, mask)
     const pin: PointEdit = {
       id,
@@ -607,7 +631,7 @@ export default function App() {
       thread: [{ role: 'user', text, at: now() }],
       adjustments: {},
       maskPng: maskToPng(mask, loaded.canvas.width, loaded.canvas.height),
-      feather: fallback ? 0.02 : 0.004,
+      feather: fallback ? DEFAULT_BLEND * 1.25 : DEFAULT_BLEND,
       enabled: true,
       status: 'thinking'
     }
@@ -650,6 +674,8 @@ export default function App() {
         deletePin(selectedId)
       } else if (e.key === '\\') {
         setShowOriginal(true)
+      } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        setHidePins(!hidePins)
       }
     }
     const onKeyUp = (e: KeyboardEvent) => {
@@ -747,6 +773,9 @@ export default function App() {
             >
               Hold for before
             </button>
+            <button className={hidePins ? 'active' : ''} onClick={() => setHidePins(!hidePins)} title="Hide the edit bubbles to see the photo clean (H)">
+              {hidePins ? 'Show pins' : 'Hide pins'}
+            </button>
             <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!ready}>
               {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
             </button>
@@ -790,13 +819,13 @@ export default function App() {
               rendered={rendered}
               original={loaded.canvas}
               showOriginal={showOriginal}
-              pins={edits.points}
+              pins={hidePins || showOriginal ? [] : edits.points}
               selectedId={selectedId}
               draft={draft}
               genUrls={edits.points
                 .filter((p) => p.enabled && p.gen?.status === 'ready' && p.gen.file && genUrls[p.gen.file])
                 .map((p) => lookedGen[p.gen!.file!] ?? genUrls[p.gen!.file!])}
-              overlayMask={showMask && selectedId ? featheredMasks.get(selectedId) ?? null : null}
+              overlayMask={showMask && selectedId && !hidePins && !showOriginal ? featheredMasks.get(selectedId) ?? null : null}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
                 setDraft(null)

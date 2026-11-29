@@ -1,4 +1,5 @@
 // Canvas helpers for masks and the images we send to Claude.
+import { blendFalloff } from '@shared/blend'
 
 export function loadImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -74,10 +75,15 @@ export function featherMask(mask: Float32Array, w: number, h: number, featherFra
   return out
 }
 
+/** Mask with a smooth fade into its surroundings (see shared/blend.ts), same size. */
+export function blendMask(mask: Float32Array, w: number, h: number, blend: number): Float32Array {
+  return blendFalloff(mask, w, h, blend)
+}
+
 /**
- * Upscale a preview-resolution mask for the full-quality export. The blur is applied at the
- * target size so edges stay smooth instead of blocky. Photoshop resizes to the exact pixel
- * size of the raw render if it differs.
+ * Upscale a preview-resolution mask for the full-quality export, with its blend. The falloff
+ * is smooth, so it's computed at the mask's own size and scaled up with smoothing. Photoshop
+ * resizes to the exact pixel size of the raw render if it differs.
  */
 export async function exportMaskPng(maskPng: string, featherFrac: number, fullW: number, fullH: number): Promise<string> {
   const maxEdge = 8192
@@ -85,14 +91,17 @@ export async function exportMaskPng(maskPng: string, featherFrac: number, fullW:
   const w = Math.round(fullW * scale)
   const h = Math.round(fullH * scale)
   const img = await loadImage(maskPng)
+  const mw = img.naturalWidth
+  const mh = img.naturalHeight
+  const blended = blendMask(await pngToMask(maskPng, mw, mh), mw, mh, featherFrac)
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
   const ctx = c.getContext('2d')!
   ctx.imageSmoothingQuality = 'high'
-  const radius = Math.max(1, featherFrac * Math.max(w, h))
-  ctx.filter = `blur(${radius.toFixed(1)}px)`
-  ctx.drawImage(img, 0, 0, w, h)
+  // A light blur at full size keeps the scaled-up selection edge from looking stepped.
+  ctx.filter = `blur(${Math.max(0.5, w / mw / 2).toFixed(1)}px)`
+  ctx.drawImage(maskToCanvas(blended, mw, mh), 0, 0, w, h)
   return c.toDataURL('image/png')
 }
 

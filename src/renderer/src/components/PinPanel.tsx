@@ -102,11 +102,11 @@ export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, on
         </div>
         {pin.scope === 'local' && (
           <label className="slider-row">
-            <span className="slider-label">Feather</span>
+            <span className="slider-label" title="How far the edit fades out into the area around it">Blend</span>
             <input
               type="range"
               min={0}
-              max={0.05}
+              max={0.15}
               step={0.001}
               value={pin.feather}
               onChange={(e) => onUpdate({ feather: Number(e.target.value) })}

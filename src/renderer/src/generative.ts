@@ -5,7 +5,7 @@
 
 import { ZERO_ADJUSTMENTS, type Adjustments, type PointEdit } from '@shared/types'
 import { renderPreview, type PreviewLayer } from '@shared/preview'
-import { featherMask, loadImage, resampleMask } from './imageUtils'
+import { blendMask, featherMask, loadImage, resampleMask } from './imageUtils'
 
 /** Soft-edged round area centred on (x, y), `diameter` as a fraction of the long edge. */
 export function areaMask(w: number, h: number, x: number, y: number, diameter: number): Float32Array {
@@ -169,6 +169,89 @@ export async function preparePaintCrop(
   return { u0, v0, u1, v1, imagePng, maskPng: m.toDataURL('image/png'), width: W, height: H }
 }
 
+/**
+ * Make the image AI's crop match the photo it was given, measured outside the area (where the
+ * two should be identical): per-channel brightness and contrast drift is undone, and if the
+ * photo is grainier than the painted result, matching grain is added. Without this a patch can
+ * be a little off in colour or too clean, so the worked-on area stays noticeable.
+ */
+export async function matchToPhoto(crop: PaintCrop, painted: HTMLImageElement, mask: Float32Array, mw: number, mh: number): Promise<HTMLCanvasElement> {
+  const W = crop.width
+  const H = crop.height
+  const draw = (img: CanvasImageSource, filter = 'none'): Uint8ClampedArray => {
+    const c = document.createElement('canvas')
+    c.width = W
+    c.height = H
+    const ctx = c.getContext('2d')!
+    ctx.imageSmoothingQuality = 'high'
+    ctx.filter = filter
+    ctx.drawImage(img, 0, 0, W, H)
+    return ctx.getImageData(0, 0, W, H).data
+  }
+  const orig = await loadImage(crop.imagePng)
+  const O = draw(orig)
+  const Ob = draw(orig, 'blur(1px)')
+  const P = draw(painted)
+  const Pb = draw(painted, 'blur(1px)')
+  // Outside = clearly outside the (grown) area, inside the crop.
+  const outside = new Uint8Array(W * H)
+  for (let j = 0; j < H; j++) {
+    const my = Math.min(mh - 1, Math.floor((crop.v0 + ((j + 0.5) / H) * (crop.v1 - crop.v0)) * mh))
+    for (let i = 0; i < W; i++) {
+      const mx = Math.min(mw - 1, Math.floor((crop.u0 + ((i + 0.5) / W) * (crop.u1 - crop.u0)) * mw))
+      outside[j * W + i] = mask[my * mw + mx] < 0.02 ? 1 : 0
+    }
+  }
+  const stats = (d: Uint8ClampedArray, ch: number) => {
+    let n = 0, sum = 0, sq = 0
+    for (let i = 0; i < outside.length; i++) {
+      if (!outside[i]) continue
+      const v = d[i * 4 + ch]
+      n++
+      sum += v
+      sq += v * v
+    }
+    const mean = n ? sum / n : 0
+    return { n, mean, std: n ? Math.sqrt(Math.max(0, sq / n - mean * mean)) : 0 }
+  }
+  const noise = (d: Uint8ClampedArray, b: Uint8ClampedArray) => {
+    let n = 0, sq = 0
+    for (let i = 0; i < outside.length; i++) {
+      if (!outside[i]) continue
+      const o = i * 4
+      const hf = (d[o] - b[o] + d[o + 1] - b[o + 1] + d[o + 2] - b[o + 2]) / 3
+      n++
+      sq += hf * hf
+    }
+    return n ? Math.sqrt(sq / n) : 0
+  }
+  const gain = [0, 0, 0]
+  const offset = [0, 0, 0]
+  let enough = true
+  for (let ch = 0; ch < 3; ch++) {
+    const so = stats(O, ch)
+    const sp = stats(P, ch)
+    if (so.n < W * H * 0.05) enough = false
+    gain[ch] = sp.std > 1 ? Math.min(1.25, Math.max(0.8, so.std / sp.std)) : 1
+    offset[ch] = so.mean - sp.mean * gain[ch]
+  }
+  const grain = enough ? Math.sqrt(Math.max(0, noise(O, Ob) ** 2 - noise(P, Pb) ** 2)) : 0
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d')!
+  const id = ctx.createImageData(W, H)
+  for (let i = 0; i < W * H; i++) {
+    const o = i * 4
+    // Box-Muller luminance grain.
+    const g = grain > 0.3 ? grain * Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random()) : 0
+    for (let ch = 0; ch < 3; ch++) id.data[o + ch] = enough ? P[o + ch] * gain[ch] + offset[ch] + g : P[o + ch] + g
+    id.data[o + 3] = 255
+  }
+  ctx.putImageData(id, 0, 0)
+  return c
+}
+
 /** Place the model's painted crop on a transparent full frame, only inside the (feathered) area. */
 export async function compositePaint(
   crop: PaintCrop,
@@ -179,7 +262,7 @@ export async function compositePaint(
   fullW: number,
   fullH: number
 ): Promise<string> {
-  const painted = await loadImage(paintedPng)
+  const painted = await matchToPhoto(crop, await loadImage(paintedPng), mask, mw, mh)
   const px = Math.round(crop.u0 * fullW)
   const py = Math.round(crop.v0 * fullH)
   const pw = Math.max(1, Math.round((crop.u1 - crop.u0) * fullW))
@@ -190,8 +273,9 @@ export async function compositePaint(
   const pctx = patch.getContext('2d')!
   pctx.imageSmoothingQuality = 'high'
   pctx.drawImage(painted, 0, 0, pw, ph)
-  // Keep only the area, with a soft edge.
-  const soft = featherMask(mask, mw, mh, 0.004)
+  // Keep the area, fading out into the image AI's version of the surroundings so the patch's
+  // light and colour melt into the photo instead of ending at a visible edge.
+  const soft = blendMask(mask, mw, mh, 0.02)
   const mc = document.createElement('canvas')
   mc.width = mw
   mc.height = mh
