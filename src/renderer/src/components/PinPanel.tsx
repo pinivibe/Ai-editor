@@ -20,7 +20,7 @@ const GEN_LABEL = { remove: 'Removed by the image AI', paint: 'Painted by the im
 export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, onClose, showMask, onToggleMask, onRegenerate }: Props) {
   const [text, setText] = useState('')
   const send = () => {
-    if (!text.trim() || pin.status === 'thinking') return
+    if (!text.trim() || pin.status === 'thinking' || pin.gen?.status === 'working') return
     onReply(text.trim())
     setText('')
   }
@@ -79,7 +79,7 @@ export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, on
           onChange={(e) => setText(e.target.value)}
           onKeyDown={onKey}
         />
-        <button className="primary" onClick={send} disabled={!text.trim() || pin.status === 'thinking'}>
+        <button className="primary" onClick={send} disabled={!text.trim() || pin.status === 'thinking' || pin.gen?.status === 'working'}>
           Send
         </button>
       </div>

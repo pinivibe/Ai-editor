@@ -3,7 +3,7 @@
 // full resolution, so it stacks as one layer over the Camera Raw render and leaves every pixel
 // outside its area untouched.
 
-import type { Adjustments } from '@shared/types'
+import { ZERO_ADJUSTMENTS, type Adjustments } from '@shared/types'
 import { renderPreview } from '@shared/preview'
 import { featherMask, loadImage } from './imageUtils'
 
@@ -166,4 +166,34 @@ export async function compositePaint(
   full.height = fullH
   full.getContext('2d')!.drawImage(patch, px, py)
   return full.toDataURL('image/png')
+}
+
+/** Slider differences between the current look and the one baked into a patch (null if none). */
+export function lookDelta(current: Adjustments, baked: Adjustments | undefined): Partial<Adjustments> | null {
+  const base = baked ?? ZERO_ADJUSTMENTS
+  const out: Partial<Adjustments> = {}
+  let any = false
+  for (const k of Object.keys(current) as Array<keyof Adjustments>) {
+    const d = (current[k] ?? 0) - (base[k] ?? 0)
+    if (Math.abs(d) > 1e-6) {
+      out[k] = d
+      any = true
+    }
+  }
+  return any ? out : null
+}
+
+/** Apply a slider difference to a transparent patch image (alpha kept), at the given size. */
+export async function adjustGenImage(url: string, delta: Partial<Adjustments>, w: number, h: number): Promise<string> {
+  const img = await loadImage(url)
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')!
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(img, 0, 0, w, h)
+  const id = ctx.getImageData(0, 0, w, h)
+  renderPreview(id.data, [{ adjustments: delta }])
+  ctx.putImageData(id, 0, 0)
+  return c.toDataURL('image/png')
 }

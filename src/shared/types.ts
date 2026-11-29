@@ -120,6 +120,8 @@ export interface GenerativeEdit extends GenerativeRequest {
   status: 'working' | 'ready' | 'error'
   /** Full-resolution PNG (transparent outside the change), saved in edited/.aiedit/gen. */
   file?: string
+  /** Whole-photo look (effective global sliders) baked into the painted patch. */
+  baked?: Adjustments
   error?: string
 }
 
