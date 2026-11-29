@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process'
 import { exiftool } from 'exiftool-vendored'
 import type { ExportRequest, ExportResult, PointEdit } from '../shared/types'
 import { buildXmp, effectiveGlobal, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
-import { isRaw, isSupported } from './library'
+import { embeddedXmp, isRaw, isSupported } from './library'
 
 interface JsxLayer {
   file: string
@@ -48,10 +48,10 @@ const lrSidecarFor = (p: string) => p.slice(0, -path.extname(p).length) + '.xmp'
 /** Read the photographer's Lightroom crop from the raw sidecar, if any. */
 export function readCrop(xml: string): { crop?: JsxCrop; warning?: string } {
   const num = (n: string) => {
-    const m = new RegExp(`crs:${n}="([^"]*)"`).exec(xml)
+    const m = new RegExp(`crs:${n}="([^"]*)"`).exec(xml) ?? new RegExp(`<crs:${n}>([^<]*)</crs:${n}>`).exec(xml)
     return m ? Number(m[1]) : undefined
   }
-  if (!/crs:HasCrop="True"/.test(xml)) return {}
+  if (!/crs:HasCrop="True"|<crs:HasCrop>True<\/crs:HasCrop>/.test(xml)) return {}
   const crop = { top: num('CropTop') ?? 0, left: num('CropLeft') ?? 0, bottom: num('CropBottom') ?? 1, right: num('CropRight') ?? 1 }
   if (Math.abs(num('CropAngle') ?? 0) > 0.01) {
     return { warning: 'Your Lightroom crop is rotated, so the export is left uncropped. Crop it in Photoshop or Lightroom.' }
@@ -266,7 +266,9 @@ export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: num
 
     await fs.mkdir(req.outputDir, { recursive: true })
     const lrSidecar = lrSidecarFor(req.photoPath)
-    const { crop, warning } = raw && existsSync(lrSidecar) ? readCrop(await fs.readFile(lrSidecar, 'utf8')) : {}
+    // Raw crops live in the Lightroom sidecar; DNG, JPEG and TIFF keep them inside the file.
+    const settingsXml = raw && ext(req.photoPath) !== 'dng' ? (existsSync(lrSidecar) ? await fs.readFile(lrSidecar, 'utf8') : '') : await embeddedXmp(req.photoPath)
+    const { crop, warning } = readCrop(settingsXml)
     const job: JsxJob = {
       base,
       crop,

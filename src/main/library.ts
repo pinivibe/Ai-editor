@@ -127,7 +127,14 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
   try {
     const raw = await fs.readFile(statePathFor(photoPath), 'utf8')
     const parsed = JSON.parse(raw) as PhotoEdits
-    if (parsed.version === 1) return parsed
+    if (parsed.version === 1) {
+      // A request that was still running when the app closed will never answer: let the
+      // photographer send it again instead of leaving the pin stuck.
+      parsed.points = parsed.points.map((p) =>
+        p.status === 'thinking' ? { ...p, status: 'error', error: 'The app closed before the AI finished. Send your comment again.' } : p
+      )
+      return parsed
+    }
   } catch {
     /* no edits yet */
   }
@@ -137,15 +144,15 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
   if (isRaw(photoPath) && existsSync(sidecar)) {
     const xml = await fs.readFile(sidecar, 'utf8').catch(() => '')
     Object.assign(edits.global, parseCrs(xml, { isRaw: true, asShotKelvin }))
-  } else if (ext(photoPath) === 'dng') {
-    // Lightroom keeps DNG edits inside the file rather than in a sidecar.
-    Object.assign(edits.global, parseCrs(await embeddedXmp(photoPath), { isRaw: true, asShotKelvin }))
+  } else if (!isRaw(photoPath) || ext(photoPath) === 'dng') {
+    // Lightroom keeps DNG, JPEG and TIFF edits inside the file rather than in a sidecar.
+    Object.assign(edits.global, parseCrs(await embeddedXmp(photoPath), { isRaw: isRaw(photoPath), asShotKelvin }))
   }
   return edits
 }
 
 /** The XMP packet embedded in a file (empty string if there is none). */
-async function embeddedXmp(file: string): Promise<string> {
+export async function embeddedXmp(file: string): Promise<string> {
   try {
     const tags = (await exiftool.readRaw(file, { readArgs: ['-XMP', '-b'] })) as Record<string, unknown>
     const v = typeof tags.XMP === 'string' ? tags.XMP : ''

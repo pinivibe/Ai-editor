@@ -169,7 +169,8 @@ export default function App() {
           name: plan.pinIds.length === 1 ? label(plan.pinIds[0]) : `Overlap of ${plan.pinIds.map((id) => label(id).split('.')[0]).join(' + ')}`
         })
       }
-      dirty.current.delete(path)
+      // Edits made while the masks were prepared stay dirty, so they get their own render.
+      if (editsByPath.current.get(path) === e) dirty.current.delete(path)
       await api.exportPhoto({ photoPath: path, edits: e, layers, asShotKelvin: info.asShotKelvin })
       if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
     },

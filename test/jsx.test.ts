@@ -57,3 +57,13 @@ describe('Lightroom crop', () => {
     expect(jsx).toContain('base.crop(')
   })
 })
+
+describe('readCrop element-form XMP (embedded in DNG/JPEG)', () => {
+  it('reads an embedded crop', () => {
+    const xml = '<crs:HasCrop>True</crs:HasCrop><crs:CropTop>0.1</crs:CropTop><crs:CropLeft>0.2</crs:CropLeft><crs:CropBottom>0.9</crs:CropBottom><crs:CropRight>0.8</crs:CropRight><crs:CropAngle>0</crs:CropAngle>'
+    expect(readCrop(xml).crop).toEqual({ top: 0.1, left: 0.2, bottom: 0.9, right: 0.8 })
+  })
+  it('ignores an empty packet', () => {
+    expect(readCrop('')).toEqual({})
+  })
+})
