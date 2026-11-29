@@ -130,3 +130,16 @@ export function maskOverlayJpeg(photo: HTMLCanvasElement, mask: Float32Array, mw
   ctx.putImageData(id, 0, 0)
   return c.toDataURL('image/jpeg', 0.85)
 }
+
+/** Intersection of soft masks (multiply), used for layers where several pins overlap. */
+export async function multiplyMaskPngs(pngs: string[]): Promise<string> {
+  const imgs = await Promise.all(pngs.map(loadImage))
+  const c = document.createElement('canvas')
+  c.width = imgs[0].naturalWidth
+  c.height = imgs[0].naturalHeight
+  const ctx = c.getContext('2d')!
+  ctx.drawImage(imgs[0], 0, 0)
+  ctx.globalCompositeOperation = 'multiply'
+  for (const img of imgs.slice(1)) ctx.drawImage(img, 0, 0, c.width, c.height)
+  return c.toDataURL('image/png')
+}

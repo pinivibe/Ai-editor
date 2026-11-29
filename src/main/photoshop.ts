@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process'
 import { exiftool } from 'exiftool-vendored'
 import type { ExportRequest, ExportResult, PointEdit } from '../shared/types'
 import { buildXmp, effectiveGlobal, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
-import { editedDirFor, isRaw } from './library'
+import { isRaw, isSupported } from './library'
 
 interface JsxLayer {
   file: string
@@ -192,8 +192,19 @@ export async function detectPhotoshop(): Promise<{ ok: boolean; version?: string
   return { ok: false, error: line.replace(/^ERR /, '') || 'Photoshop was not found.' }
 }
 
-export function outputBaseName(photoPath: string): string {
-  return path.join(editedDirFor(photoPath), path.basename(photoPath, path.extname(photoPath)))
+/**
+ * Output file name (without extension) inside `edited/`. Usually the photo's own name, but a
+ * RAW+JPEG pair like IMG_0001.CR3 / IMG_0001.JPG gets IMG_0001_CR3 / IMG_0001_JPG so the two
+ * renders never overwrite each other.
+ */
+export async function outputName(photoPath: string): Promise<string> {
+  const dir = path.dirname(photoPath)
+  const stem = path.basename(photoPath, path.extname(photoPath))
+  const siblings = await fs.readdir(dir).catch(() => [] as string[])
+  const clash = siblings.some(
+    (n) => n !== path.basename(photoPath) && isSupported(n) && path.basename(n, path.extname(n)).toLowerCase() === stem.toLowerCase()
+  )
+  return clash ? `${stem}_${ext(photoPath).toUpperCase()}` : stem
 }
 
 /** Render one photo at full quality into `<folder>/edited/`. */
@@ -205,25 +216,24 @@ export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: num
   const jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-editor-job-'))
   try {
     const global = effectiveGlobal(req.edits)
-    const crs = (pin?: PointEdit) => toCrsSettings(pin ? stackAdjustments(global, pin.adjustments) : global, { isRaw: raw, asShotKelvin })
-
-    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), crs())
+    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), toCrsSettings(global, { isRaw: raw, asShotKelvin }))
     const layers: JsxLayer[] = []
-    const localPins = req.edits.points.filter((p) => p.enabled && p.scope === 'local' && req.masks[p.id])
-    for (let i = 0; i < localPins.length; i++) {
-      const pin = localPins[i]
-      const file = await prepareVariant(req.photoPath, path.join(jobDir, `pin${i}`), crs(pin))
-      const maskFile = path.join(jobDir, `pin${i}-mask.png`)
-      await fs.writeFile(maskFile, Buffer.from(req.masks[pin.id].replace(/^data:image\/png;base64,/, ''), 'base64'))
-      const firstComment = pin.thread.find((m) => m.role === 'user')?.text ?? 'Point edit'
-      layers.push({ file, mask: maskFile, name: `${i + 1}. ${firstComment.slice(0, 60)}` })
+    for (let i = 0; i < req.layers.length; i++) {
+      const L = req.layers[i]
+      const pins = L.pinIds.map((id) => req.edits.points.find((p) => p.id === id)).filter((p): p is PointEdit => !!p)
+      if (!pins.length) continue
+      const adj = pins.reduce((acc, p) => stackAdjustments(acc, p.adjustments), global)
+      const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), toCrsSettings(adj, { isRaw: raw, asShotKelvin }))
+      const maskFile = path.join(jobDir, `layer${i}-mask.png`)
+      await fs.writeFile(maskFile, Buffer.from(L.maskPng.replace(/^data:image\/png;base64,/, ''), 'base64'))
+      layers.push({ file, mask: maskFile, name: L.name })
     }
 
     await fs.mkdir(req.outputDir, { recursive: true })
     const job: JsxJob = {
       base,
       layers,
-      outBase: path.join(req.outputDir, path.basename(req.photoPath, path.extname(req.photoPath))),
+      outBase: path.join(req.outputDir, await outputName(req.photoPath)),
       formats: req.formats,
       resultFile: path.join(jobDir, 'result.json')
     }

@@ -14,7 +14,8 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { annotatedJpeg, exportMaskPng, featherMask, loadImage, maskOverlayJpeg, maskToPng, pngToMask, toCanvas } from './imageUtils'
+import { annotatedJpeg, exportMaskPng, featherMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
+import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
 
 const WORKING_EDGE = 2048
@@ -71,7 +72,7 @@ export default function App() {
     })
     warmUp()
     worker.current = new Worker(new URL('./previewWorker.ts', import.meta.url), { type: 'module' })
-    const offLib = api.onLibraryChanged((entries) => setPhotos(entries))
+    const offLib = api.onLibraryChanged((entries) => reconcileRef.current(entries))
     const offExp = api.onExportStatus((s) => {
       setExportStatus((prev) => ({ ...prev, [s.photoPath]: s }))
       if (s.state === 'error') flash(`Export failed: ${s.error ?? 'unknown error'}`)
@@ -85,25 +86,35 @@ export default function App() {
 
   // ---------- autosave ----------
 
-  const persist = useCallback((path: string) => {
-    clearTimeout(saveTimers.current.get(path))
-    setSaveState('saving')
-    saveTimers.current.set(
-      path,
-      setTimeout(async () => {
-        const e = editsByPath.current.get(path)
-        if (!e) return
-        try {
-          await api.saveEdits(path, e, infoByPath.current.get(path)?.asShotKelvin)
-          setPhotos((ps) => ps.map((p) => (p.path === path && !p.edited ? { ...p, edited: true } : p)))
-          setSaveState('saved')
-        } catch (err) {
-          setSaveState('error')
-          flash(`Could not save edits: ${String(err)}`)
-        }
-      }, 250)
-    )
-  }, [flash])
+  const saveNow = useCallback(
+    async (path: string) => {
+      clearTimeout(saveTimers.current.get(path))
+      saveTimers.current.delete(path)
+      const e = editsByPath.current.get(path)
+      if (!e) return
+      try {
+        await api.saveEdits(path, e, infoByPath.current.get(path)?.asShotKelvin)
+        setPhotos((ps) => ps.map((p) => (p.path === path && !p.edited ? { ...p, edited: true } : p)))
+        if (!saveTimers.current.size) setSaveState('saved')
+      } catch (err) {
+        setSaveState('error')
+        flash(`Could not save edits: ${String(err)}`)
+      }
+    },
+    [flash]
+  )
+
+  const persist = useCallback(
+    (path: string) => {
+      clearTimeout(saveTimers.current.get(path))
+      setSaveState('saving')
+      saveTimers.current.set(
+        path,
+        setTimeout(() => saveNow(path), 250)
+      )
+    },
+    [saveNow]
+  )
 
   /** The one way edits change: updates memory, marks dirty and autosaves. */
   const mutate = useCallback(
@@ -133,18 +144,40 @@ export default function App() {
       if (!e || !info) return
       const fullW = info.fullWidth ?? info.workW
       const fullH = info.fullHeight ?? info.workH
-      const masks: Record<string, string> = {}
-      for (const p of e.points) {
-        if (p.enabled && p.scope === 'local' && p.maskPng) masks[p.id] = await exportMaskPng(p.maskPng, p.feather, fullW, fullH)
+      const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng)
+      const exportMasks = new Map<string, string>()
+      for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
+      const previewMasks = masksByPath.current.get(path)
+      const overlaps = (a: string, b: string) => {
+        const ma = previewMasks?.get(a)
+        const mb = previewMasks?.get(b)
+        return !!ma && !!mb && masksOverlap(ma, mb)
+      }
+      const label = (id: string) => {
+        const i = e.points.findIndex((p) => p.id === id)
+        return `${i + 1}. ${(e.points[i]?.thread.find((m) => m.role === 'user')?.text ?? 'Point edit').slice(0, 50)}`
+      }
+      const layers = []
+      for (const plan of planLayers(pins.map((p) => p.id), overlaps)) {
+        const masks = plan.pinIds.map((id) => exportMasks.get(id)!)
+        layers.push({
+          pinIds: plan.pinIds,
+          maskPng: masks.length === 1 ? masks[0] : await multiplyMaskPngs(masks),
+          name: plan.pinIds.length === 1 ? label(plan.pinIds[0]) : `Overlap of ${plan.pinIds.map((id) => label(id).split('.')[0]).join(' + ')}`
+        })
       }
       dirty.current.delete(path)
-      await api.exportPhoto({ photoPath: path, edits: e, masks, asShotKelvin: info.asShotKelvin })
+      await api.exportPhoto({ photoPath: path, edits: e, layers, asShotKelvin: info.asShotKelvin })
       if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
     },
     [flash]
   )
 
   // ---------- loading photos ----------
+
+  // When a connected folder changes, keep the same photo selected (by path), or open the
+  // nearest one if it was removed.
+  const reconcileRef = useRef<(entries: PhotoEntry[]) => void>(() => undefined)
 
   const openIndex = useCallback(
     async (i: number, list = photos) => {
@@ -195,6 +228,20 @@ export default function App() {
     },
     [photos, settings?.autoExport, exportPhoto]
   )
+
+  reconcileRef.current = (entries: PhotoEntry[]) => {
+    setPhotos(entries)
+    const cur = currentPath.current
+    const i = cur ? entries.findIndex((p) => p.path === cur) : -1
+    if (i >= 0) setIndex(i)
+    else if (entries.length) openIndex(Math.min(Math.max(index, 0), entries.length - 1), entries)
+    else {
+      currentPath.current = null
+      setIndex(-1)
+      setLoaded(null)
+      setEdits(null)
+    }
+  }
 
   const openPaths = useCallback(
     async (paths: string[], watch: string | null = null) => {
@@ -383,14 +430,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   })
 
-  // Render anything unexported when the window closes (best effort).
-  useEffect(() => {
-    const onUnload = () => {
-      if (settings?.autoExport) for (const p of dirty.current) exportPhoto(p, true)
-    }
-    window.addEventListener('beforeunload', onUnload)
-    return () => window.removeEventListener('beforeunload', onUnload)
-  }, [settings?.autoExport, exportPhoto])
+  // Before the window closes: write any pending autosaves, queue final renders, then close.
+  const closeRef = useRef<() => Promise<void>>(async () => undefined)
+  closeRef.current = async () => {
+    await Promise.all([...saveTimers.current.keys()].map((p) => saveNow(p)))
+    if (settings?.autoExport) for (const p of [...dirty.current]) await exportPhoto(p, true).catch(() => undefined)
+  }
+  useEffect(
+    () =>
+      api.onPrepareClose(() => {
+        closeRef.current().finally(() => api.readyToClose())
+      }),
+    []
+  )
 
   // ---------- drag and drop ----------
 

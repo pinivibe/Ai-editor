@@ -151,8 +151,11 @@ export interface ExportRequest {
   edits: PhotoEdits
   outputDir: string
   formats: Array<'psd' | 'tiff' | 'jpeg'>
-  /** Full-resolution grayscale PNG masks, one per local pin id. */
-  masks: Record<string, string>
+  /**
+   * Masked layers to stack over the base render, bottom to top. Each layer is rendered with
+   * the global settings plus every listed pin's adjustments (see shared/layers.ts).
+   */
+  layers: Array<{ pinIds: string[]; maskPng: string; name: string }>
 }
 
 export interface ExportResult {

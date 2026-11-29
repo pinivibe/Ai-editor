@@ -25,3 +25,18 @@ describe('Photoshop script', () => {
     expect(JSON.parse('"' + esc(s) + '"')).toBe('C:\\x\\"y" z')
   })
 })
+
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { outputName } from '../src/main/photoshop'
+
+describe('output names', () => {
+  it('keeps RAW+JPEG pairs from overwriting each other', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'names-'))
+    for (const f of ['IMG_1.CR3', 'IMG_1.JPG', 'IMG_2.NEF']) writeFileSync(join(d, f), '')
+    expect(await outputName(join(d, 'IMG_1.CR3'))).toBe('IMG_1_CR3')
+    expect(await outputName(join(d, 'IMG_1.JPG'))).toBe('IMG_1_JPG')
+    expect(await outputName(join(d, 'IMG_2.NEF'))).toBe('IMG_2')
+  })
+})

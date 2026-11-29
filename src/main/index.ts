@@ -45,6 +45,27 @@ function createWindow(): void {
       nodeIntegration: false
     }
   })
+  // Let the window flush autosaves (and queue final renders) before it closes.
+  let readyToClose = false
+  win.on('close', (e) => {
+    if (readyToClose) return
+    e.preventDefault()
+    send('prepare-close', null)
+    setTimeout(() => {
+      readyToClose = true
+      win?.close()
+    }, 10_000)
+  })
+  ipcMain.removeHandler('ready-to-close')
+  ipcMain.handle('ready-to-close', async () => {
+    readyToClose = true
+    if (busy > 0 || pending.size > 0) {
+      // Finish renders in the background, then quit.
+      win?.hide()
+      await queue
+    }
+    win?.close()
+  })
   if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else win.loadFile(path.join(__dirname, '../renderer/index.html'))
 }
@@ -59,6 +80,7 @@ const publicSettings = (s: StoredSettings): Settings & Omit<StoredSettings, 'api
 // ---------- render queue (one Photoshop job at a time) ----------
 
 let queue: Promise<unknown> = Promise.resolve()
+let busy = 0
 const pending = new Map<string, ExportRequest & { asShotKelvin?: number }>()
 
 function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
@@ -70,11 +92,14 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
     const job = pending.get(req.photoPath)!
     pending.delete(req.photoPath)
     send('export-status', { photoPath: job.photoPath, state: 'rendering' })
+    busy++
     try {
       const result = await renderWithPhotoshop(job, job.asShotKelvin)
       send('export-status', { photoPath: job.photoPath, state: result.ok ? 'done' : 'error', ...result })
     } catch (e) {
       send('export-status', { photoPath: job.photoPath, state: 'error', error: String(e) })
+    } finally {
+      busy--
     }
   })
 }

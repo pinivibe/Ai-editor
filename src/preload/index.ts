@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { ExportResult, InterpretRequest, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+import type { ExportRequest, ExportResult, InterpretRequest, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
   hasApiKey: boolean
@@ -25,7 +25,7 @@ const api = {
   saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
     ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
   interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
-  exportPhoto: (req: { photoPath: string; edits: PhotoEdits; masks: Record<string, string>; asShotKelvin?: number }): Promise<boolean> =>
+  exportPhoto: (req: { photoPath: string; edits: PhotoEdits; layers: ExportRequest['layers']; asShotKelvin?: number }): Promise<boolean> =>
     ipcRenderer.invoke('export', req),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('get-settings'),
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> => ipcRenderer.invoke('update-settings', patch),
@@ -38,12 +38,24 @@ const api = {
   onLibraryChanged: (cb: (entries: PhotoEntry[]) => void) => {
     const h = (_e: unknown, v: PhotoEntry[]) => cb(v)
     ipcRenderer.on('library-changed', h)
-    return () => ipcRenderer.removeListener('library-changed', h)
+    return (): void => {
+      ipcRenderer.removeListener('library-changed', h)
+    }
+  },
+  readyToClose: (): Promise<void> => ipcRenderer.invoke('ready-to-close'),
+  onPrepareClose: (cb: () => void) => {
+    const h = () => cb()
+    ipcRenderer.on('prepare-close', h)
+    return (): void => {
+      ipcRenderer.removeListener('prepare-close', h)
+    }
   },
   onExportStatus: (cb: (s: ExportStatus) => void) => {
     const h = (_e: unknown, v: ExportStatus) => cb(v)
     ipcRenderer.on('export-status', h)
-    return () => ipcRenderer.removeListener('export-status', h)
+    return (): void => {
+      ipcRenderer.removeListener('export-status', h)
+    }
   }
 }
 
