@@ -423,14 +423,14 @@ export default function App() {
   }
 
   const onReply = (text: string) => {
-    if (!loaded || !selectedId) return
+    if (!loaded || !selectedId || loaded.path !== currentPath.current) return
     const path = loaded.path
     updatePin(path, selectedId, (p) => ({ ...p, status: 'thinking', thread: [...p.thread, { role: 'user', text, at: now() }] }))
     runInterpret(path, selectedId)
   }
 
   const deletePin = (id: string) => {
-    if (!loaded) return
+    if (!loaded || loaded.path !== currentPath.current) return
     mutate(loaded.path, (e) => ({ ...e, points: e.points.filter((p) => p.id !== id) }))
     masksByPath.current.get(loaded.path)?.delete(id)
     setSelectedId(null)
@@ -491,6 +491,9 @@ export default function App() {
   const selectedPin = edits?.points.find((p) => p.id === selectedId) ?? null
   const selectedIndex = edits?.points.findIndex((p) => p.id === selectedId) ?? -1
   const current = photos[index]
+  // While another photo is loading, `loaded`/`edits` still hold the previous one: keep its
+  // controls out of reach so nothing edits the wrong photo.
+  const ready = !!(current && loaded && edits && loaded.path === current.path)
   const status = current ? exportStatus[current.path] : undefined
 
   return (
@@ -533,7 +536,7 @@ export default function App() {
             <button className={showOriginal ? 'active' : ''} onClick={() => setShowOriginal((v) => !v)} title="Before / after (\\)">
               Before/After
             </button>
-            <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!loaded}>
+            <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!ready}>
               {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
             </button>
             {status?.state === 'done' && status.files?.[0] && (
@@ -600,7 +603,7 @@ export default function App() {
         </section>
 
         <aside className="right">
-          {selectedPin && loaded ? (
+          {selectedPin && loaded && ready ? (
             <PinPanel
               pin={selectedPin}
               index={selectedIndex}
@@ -616,7 +619,7 @@ export default function App() {
             <div className="global-panel">
               <div className="panel-header">
                 <span className="panel-title">Whole photo</span>
-                {edits && loaded && (
+                {edits && loaded && ready && (
                   <button
                     className="ghost small"
                     onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
@@ -626,15 +629,15 @@ export default function App() {
                   </button>
                 )}
               </div>
-              {edits && loaded ? (
+              {edits && loaded && ready ? (
                 <Sliders
                   values={edits.global}
                   onChange={(k, v) => mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))}
                 />
               ) : (
-                <p className="muted">Open a photo to start.</p>
+                <p className="muted">{current ? 'Loading…' : 'Open a photo to start.'}</p>
               )}
-              {edits && edits.points.length > 0 && (
+              {ready && edits && edits.points.length > 0 && (
                 <div className="pin-list">
                   <div className="section-title">Point edits</div>
                   {edits.points.map((p, i) => (

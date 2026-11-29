@@ -91,3 +91,13 @@ describe('stacking', () => {
     expect(eff.exposure).toBe(0.5)
   })
 })
+
+describe('parseCrs element-form XMP (as embedded in DNG by exiftool/Lightroom)', () => {
+  it('reads white balance written as elements', () => {
+    const xml = '<rdf:Description><crs:Exposure2012>+0.70</crs:Exposure2012><crs:WhiteBalance>Custom</crs:WhiteBalance><crs:Temperature>6100</crs:Temperature><crs:Tint>+12</crs:Tint></rdf:Description>'
+    const a = parseCrs(xml, { isRaw: true, asShotKelvin: 5500 })
+    expect(a.exposure).toBeCloseTo(0.7)
+    expect(a.tint).toBe(8)
+    expect(a.temperature).toBeGreaterThan(0)
+  })
+})

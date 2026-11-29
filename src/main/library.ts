@@ -137,8 +137,22 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
   if (isRaw(photoPath) && existsSync(sidecar)) {
     const xml = await fs.readFile(sidecar, 'utf8').catch(() => '')
     Object.assign(edits.global, parseCrs(xml, { isRaw: true, asShotKelvin }))
+  } else if (ext(photoPath) === 'dng') {
+    // Lightroom keeps DNG edits inside the file rather than in a sidecar.
+    Object.assign(edits.global, parseCrs(await embeddedXmp(photoPath), { isRaw: true, asShotKelvin }))
   }
   return edits
+}
+
+/** The XMP packet embedded in a file (empty string if there is none). */
+async function embeddedXmp(file: string): Promise<string> {
+  try {
+    const tags = (await exiftool.readRaw(file, { readArgs: ['-XMP', '-b'] })) as Record<string, unknown>
+    const v = typeof tags.XMP === 'string' ? tags.XMP : ''
+    return v.startsWith('base64:') ? Buffer.from(v.slice(7), 'base64').toString('utf8') : v
+  } catch {
+    return ''
+  }
 }
 
 const writeChains = new Map<string, Promise<void>>()

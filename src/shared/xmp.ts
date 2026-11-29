@@ -146,7 +146,7 @@ export function parseCrs(xml: string, opts: CrsOptions): Partial<Adjustments> {
   }
   if (opts.isRaw) {
     const kelvin = get('Temperature')
-    const wb = /crs:WhiteBalance="([^"]*)"/.exec(xml)?.[1]
+    const wb = (/crs:WhiteBalance="([^"]*)"/.exec(xml) ?? /<crs:WhiteBalance>([^<]*)<\/crs:WhiteBalance>/.exec(xml))?.[1]
     if (kelvin && wb && wb !== 'As Shot') {
       const asShot = opts.asShotKelvin ?? 5500
       out.temperature = Math.round(1e6 / asShot - 1e6 / kelvin)
