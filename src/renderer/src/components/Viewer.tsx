@@ -44,7 +44,16 @@ export function Viewer(props: Props) {
     if (!c) return
     const ctx = c.getContext('2d')!
     if (showOriginal && original) ctx.drawImage(original, 0, 0)
-    else if (rendered) ctx.putImageData(rendered, 0, 0)
+    else if (rendered && rendered.width === width && rendered.height === height) ctx.putImageData(rendered, 0, 0)
+    else if (rendered) {
+      // Low-res drag proxy: stretch it over the full-size canvas.
+      const tmp = document.createElement('canvas')
+      tmp.width = rendered.width
+      tmp.height = rendered.height
+      tmp.getContext('2d')!.putImageData(rendered, 0, 0)
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(tmp, 0, 0, width, height)
+    }
     else if (original) ctx.drawImage(original, 0, 0)
   }, [rendered, original, showOriginal, width, height])
 

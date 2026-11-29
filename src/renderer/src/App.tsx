@@ -14,11 +14,12 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { annotatedJpeg, exportMaskPng, featherMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
+import { annotatedJpeg, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
 
 const WORKING_EDGE = 2048
+const PROXY_EDGE = 640
 const uid = () => Math.random().toString(36).slice(2, 10)
 const now = () => new Date().toISOString()
 
@@ -298,29 +299,74 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, edits?.points.map((p) => `${p.id}:${p.feather}:${p.scope}`).join('|'), maskVersion])
 
+  // Fast low-res proxy for dragging. Rebuilt per photo; masks are resampled to match.
+  const proxy = useMemo(() => {
+    if (!loaded) return null
+    const c = toCanvas(loaded.canvas, PROXY_EDGE)
+    return { w: c.width, h: c.height, base: c.getContext('2d')!.getImageData(0, 0, c.width, c.height) }
+  }, [loaded])
+
+  const proxyMasks = useMemo(() => {
+    const out = new Map<string, Float32Array>()
+    if (!loaded || !proxy) return out
+    for (const [id, m] of featheredMasks) out.set(id, resampleMask(m, loaded.canvas.width, loaded.canvas.height, proxy.w, proxy.h))
+    return out
+  }, [loaded, proxy, featheredMasks])
+
+  // Quality of the live preview: 'proxy' while the user is changing things, 'full' once they pause.
+  const [quality, setQuality] = useState<'proxy' | 'full'>('full')
+  const qualityTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const bumpQuality = useCallback(() => {
+    setQuality('proxy')
+    clearTimeout(qualityTimer.current)
+    qualityTimer.current = setTimeout(() => setQuality('full'), 200)
+  }, [])
+
+  // Worker pipeline: one job in flight, only the newest request waits behind it, and every
+  // finished frame is shown (the old code dropped frames until the user stopped dragging).
+  const pending = useRef<{ pixels: Uint8ClampedArray; layers: PreviewLayer[]; w: number; h: number } | null>(null)
+  const busy = useRef<{ id: number; w: number; h: number } | null>(null)
+  const pump = useCallback(() => {
+    const w = worker.current
+    if (!w || busy.current || !pending.current) return
+    const job = pending.current
+    pending.current = null
+    const id = ++jobId.current
+    busy.current = { id, w: job.w, h: job.h }
+    w.postMessage({ id, pixels: job.pixels, layers: job.layers }, [job.pixels.buffer])
+  }, [])
+
   useEffect(() => {
-    if (!loaded || !edits || !worker.current) return
+    const w = worker.current
+    if (!w) return
+    const onMsg = (ev: MessageEvent<{ id: number; pixels: Uint8ClampedArray }>) => {
+      const b = busy.current
+      if (!b || ev.data.id !== b.id) return
+      busy.current = null
+      setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
+      pump()
+    }
+    w.addEventListener('message', onMsg)
+    return () => w.removeEventListener('message', onMsg)
+  }, [pump])
+
+  useEffect(() => {
+    if (!loaded || !edits || !proxy || !worker.current) return
+    const useProxy = quality === 'proxy'
+    const masks = useProxy ? proxyMasks : featheredMasks
     const layers: PreviewLayer[] = [{ adjustments: edits.global }]
     for (const p of edits.points) {
       if (!p.enabled) continue
       if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
       else {
-        const m = featheredMasks.get(p.id)
+        const m = masks.get(p.id)
         if (m) layers.push({ adjustments: p.adjustments, mask: m })
       }
     }
-    const id = ++jobId.current
-    const pixels = new Uint8ClampedArray(loaded.base.data)
-    const w = worker.current
-    const onMsg = (ev: MessageEvent<{ id: number; pixels: Uint8ClampedArray }>) => {
-      if (ev.data.id !== id) return
-      w.removeEventListener('message', onMsg)
-      if (id === jobId.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, loaded.base.width, loaded.base.height))
-    }
-    w.addEventListener('message', onMsg)
-    w.postMessage({ id, pixels, layers }, [pixels.buffer])
-    return () => w.removeEventListener('message', onMsg)
-  }, [loaded, edits, featheredMasks])
+    const base = useProxy ? proxy.base : loaded.base
+    pending.current = { pixels: new Uint8ClampedArray(base.data), layers, w: base.width, h: base.height }
+    pump()
+  }, [loaded, edits, featheredMasks, proxyMasks, proxy, quality, pump])
 
   // ---------- point comments ----------
 
@@ -615,7 +661,11 @@ export default function App() {
               pin={selectedPin}
               index={selectedIndex}
               onReply={onReply}
-              onAdjust={(k: AdjustmentKey, v) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))}
+              onAdjust={(k: AdjustmentKey, v) => {
+                setShowOriginal(false)
+                bumpQuality()
+                updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))
+              }}
               onUpdate={(patch) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, ...patch }))}
               onDelete={() => deletePin(selectedPin.id)}
               onClose={() => setSelectedId(null)}
@@ -639,7 +689,11 @@ export default function App() {
               {edits && loaded && ready ? (
                 <Sliders
                   values={edits.global}
-                  onChange={(k, v) => mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))}
+                  onChange={(k, v) => {
+                    setShowOriginal(false)
+                    bumpQuality()
+                    mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))
+                  }}
                 />
               ) : (
                 <p className="muted">{current ? 'Loading…' : 'Open a photo to start.'}</p>

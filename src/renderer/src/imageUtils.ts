@@ -143,3 +143,26 @@ export async function multiplyMaskPngs(pngs: string[]): Promise<string> {
   for (const img of imgs.slice(1)) ctx.drawImage(img, 0, 0, c.width, c.height)
   return c.toDataURL('image/png')
 }
+
+/** Resample a mask to a different size (bilinear), used for the low-res drag preview. */
+export function resampleMask(mask: Float32Array, sw: number, sh: number, dw: number, dh: number): Float32Array {
+  const out = new Float32Array(dw * dh)
+  const fx = sw / dw
+  const fy = sh / dh
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.max(0, (y + 0.5) * fy - 0.5))
+    const y0 = Math.floor(sy)
+    const y1 = Math.min(sh - 1, y0 + 1)
+    const ty = sy - y0
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.max(0, (x + 0.5) * fx - 0.5))
+      const x0 = Math.floor(sx)
+      const x1 = Math.min(sw - 1, x0 + 1)
+      const tx = sx - x0
+      const top = mask[y0 * sw + x0] * (1 - tx) + mask[y0 * sw + x1] * tx
+      const bot = mask[y1 * sw + x0] * (1 - tx) + mask[y1 * sw + x1] * tx
+      out[y * dw + x] = top * (1 - ty) + bot * ty
+    }
+  }
+  return out
+}
