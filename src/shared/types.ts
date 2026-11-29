@@ -139,10 +139,12 @@ export interface PhotoEdits {
   global: Adjustments
   points: PointEdit[]
   updatedAt: string
+  /** Set once pins use blend edges (older files had tight default edges, converted on load). */
+  blend?: boolean
 }
 
 export function emptyEdits(): PhotoEdits {
-  return { version: 1, global: { ...ZERO_ADJUSTMENTS }, points: [], updatedAt: new Date().toISOString() }
+  return { version: 1, global: { ...ZERO_ADJUSTMENTS }, points: [], updatedAt: new Date().toISOString(), blend: true }
 }
 
 export interface PhotoEntry {

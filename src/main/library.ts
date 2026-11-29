@@ -145,10 +145,12 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
       parsed.points = parsed.points.map((p) => {
         let q = p.status === 'thinking' ? { ...p, status: 'error' as const, error: 'The app closed before the AI finished. Send your comment again.' } : p
         if (q.gen?.status === 'working') q = { ...q, gen: { ...q.gen, status: 'error', error: 'The app closed before the image AI finished. Try again.' } }
-        // Older versions used tight edges (0.4% / 2%) that left visible boundaries.
-        if (q.feather === 0.004 || q.feather === 0.02) q = { ...q, feather: DEFAULT_BLEND }
+        // Edits saved before blending existed used tight default edges (0.4% / 2%) that left
+        // visible boundaries. Converted once; a value chosen afterwards is kept.
+        if (!parsed.blend && (q.feather === 0.004 || q.feather === 0.02)) q = { ...q, feather: DEFAULT_BLEND }
         return q
       })
+      parsed.blend = true
       return parsed
     }
   } catch {
