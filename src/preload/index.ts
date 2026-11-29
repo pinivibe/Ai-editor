@@ -1,0 +1,53 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { ExportResult, InterpretRequest, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+
+export interface AppSettings {
+  hasApiKey: boolean
+  model: string
+  autoExport: boolean
+  syncLightroom: boolean
+  formats: Array<'psd' | 'tiff' | 'jpeg'>
+  lastFolder?: string
+}
+
+export interface ExportStatus extends Partial<ExportResult> {
+  photoPath: string
+  state: 'queued' | 'rendering' | 'done' | 'error'
+}
+
+const api = {
+  pickFolder: (): Promise<string | null> => ipcRenderer.invoke('pick-folder'),
+  pickFiles: (): Promise<string[]> => ipcRenderer.invoke('pick-files'),
+  listPaths: (paths: string[]): Promise<PhotoEntry[]> => ipcRenderer.invoke('list-paths', paths),
+  connectFolder: (folder: string | null): Promise<boolean> => ipcRenderer.invoke('connect-folder', folder),
+  getPreview: (photoPath: string): Promise<PreviewInfo> => ipcRenderer.invoke('get-preview', photoPath),
+  loadEdits: (photoPath: string, asShotKelvin?: number): Promise<PhotoEdits> => ipcRenderer.invoke('load-edits', photoPath, asShotKelvin),
+  saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
+    ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
+  interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
+  exportPhoto: (req: { photoPath: string; edits: PhotoEdits; masks: Record<string, string>; asShotKelvin?: number }): Promise<boolean> =>
+    ipcRenderer.invoke('export', req),
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('get-settings'),
+  updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> => ipcRenderer.invoke('update-settings', patch),
+  setApiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-api-key', key),
+  detectPhotoshop: (): Promise<{ ok: boolean; version?: string; error?: string }> => ipcRenderer.invoke('detect-photoshop'),
+  showInFolder: (p: string): Promise<void> => ipcRenderer.invoke('show-in-folder', p),
+  openPath: (p: string): Promise<string> => ipcRenderer.invoke('open-path', p),
+  initialPaths: (): Promise<string[]> => ipcRenderer.invoke('initial-paths'),
+  pathForFile: (file: File): string => webUtils.getPathForFile(file),
+  onLibraryChanged: (cb: (entries: PhotoEntry[]) => void) => {
+    const h = (_e: unknown, v: PhotoEntry[]) => cb(v)
+    ipcRenderer.on('library-changed', h)
+    return () => ipcRenderer.removeListener('library-changed', h)
+  },
+  onExportStatus: (cb: (s: ExportStatus) => void) => {
+    const h = (_e: unknown, v: ExportStatus) => cb(v)
+    ipcRenderer.on('export-status', h)
+    return () => ipcRenderer.removeListener('export-status', h)
+  }
+}
+
+export type Api = typeof api
+export type { PointEdit }
+
+contextBridge.exposeInMainWorld('api', api)

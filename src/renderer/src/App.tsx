@@ -1,0 +1,576 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  emptyEdits,
+  type AdjustmentKey,
+  type PhotoEdits,
+  type PhotoEntry,
+  type PointEdit,
+  type PreviewInfo
+} from '@shared/types'
+import type { PreviewLayer } from '@shared/preview'
+import { api, type AppSettings, type ExportStatus } from './api'
+import { Filmstrip } from './components/Filmstrip'
+import { Viewer } from './components/Viewer'
+import { PinPanel } from './components/PinPanel'
+import { Sliders } from './components/Sliders'
+import { SettingsDialog } from './components/SettingsDialog'
+import { annotatedJpeg, exportMaskPng, featherMask, loadImage, maskOverlayJpeg, maskToPng, pngToMask, toCanvas } from './imageUtils'
+import { radialMask, segmentAt, warmUp } from './sam'
+
+const WORKING_EDGE = 2048
+const uid = () => Math.random().toString(36).slice(2, 10)
+const now = () => new Date().toISOString()
+
+interface Loaded {
+  path: string
+  info: PreviewInfo
+  canvas: HTMLCanvasElement
+  base: ImageData
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [photos, setPhotos] = useState<PhotoEntry[]>([])
+  const [index, setIndex] = useState(-1)
+  const [loaded, setLoaded] = useState<Loaded | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [edits, setEdits] = useState<PhotoEdits | null>(null)
+  const [rendered, setRendered] = useState<ImageData | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [draft, setDraft] = useState<{ x: number; y: number; masking: boolean } | null>(null)
+  const [showMask, setShowMask] = useState(false)
+  const [showOriginal, setShowOriginal] = useState(false)
+  const [showSettings, setShowSettings] = useState(false)
+  const [connected, setConnected] = useState<string | null>(null)
+  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved')
+  const [exportStatus, setExportStatus] = useState<Record<string, ExportStatus>>({})
+  const [toast, setToast] = useState<string | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+  const [maskVersion, setMaskVersion] = useState(0)
+
+  // Per-photo state that must survive switching photos while AI work is in flight.
+  const editsByPath = useRef(new Map<string, PhotoEdits>())
+  const infoByPath = useRef(new Map<string, PreviewInfo & { workW: number; workH: number }>())
+  const masksByPath = useRef(new Map<string, Map<string, Float32Array>>())
+  const draftMask = useRef<Promise<{ mask: Float32Array; fallback: boolean }> | null>(null)
+  const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const dirty = useRef(new Set<string>())
+  const currentPath = useRef<string | null>(null)
+  const worker = useRef<Worker | null>(null)
+  const jobId = useRef(0)
+
+  const flash = useCallback((msg: string) => {
+    setToast(msg)
+    setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000)
+  }, [])
+
+  useEffect(() => {
+    api.getSettings().then((s) => {
+      setSettings(s)
+      if (!s.hasApiKey) setShowSettings(true)
+    })
+    warmUp()
+    worker.current = new Worker(new URL('./previewWorker.ts', import.meta.url), { type: 'module' })
+    const offLib = api.onLibraryChanged((entries) => setPhotos(entries))
+    const offExp = api.onExportStatus((s) => {
+      setExportStatus((prev) => ({ ...prev, [s.photoPath]: s }))
+      if (s.state === 'error') flash(`Export failed: ${s.error ?? 'unknown error'}`)
+    })
+    return () => {
+      offLib()
+      offExp()
+      worker.current?.terminate()
+    }
+  }, [flash])
+
+  // ---------- autosave ----------
+
+  const persist = useCallback((path: string) => {
+    clearTimeout(saveTimers.current.get(path))
+    setSaveState('saving')
+    saveTimers.current.set(
+      path,
+      setTimeout(async () => {
+        const e = editsByPath.current.get(path)
+        if (!e) return
+        try {
+          await api.saveEdits(path, e, infoByPath.current.get(path)?.asShotKelvin)
+          setPhotos((ps) => ps.map((p) => (p.path === path && !p.edited ? { ...p, edited: true } : p)))
+          setSaveState('saved')
+        } catch (err) {
+          setSaveState('error')
+          flash(`Could not save edits: ${String(err)}`)
+        }
+      }, 250)
+    )
+  }, [flash])
+
+  /** The one way edits change: updates memory, marks dirty and autosaves. */
+  const mutate = useCallback(
+    (path: string, fn: (e: PhotoEdits) => PhotoEdits) => {
+      const prev = editsByPath.current.get(path) ?? emptyEdits()
+      const next = { ...fn(prev), updatedAt: now() }
+      editsByPath.current.set(path, next)
+      dirty.current.add(path)
+      if (currentPath.current === path) setEdits(next)
+      persist(path)
+    },
+    [persist]
+  )
+
+  const updatePin = useCallback(
+    (path: string, id: string, fn: (p: PointEdit) => PointEdit) =>
+      mutate(path, (e) => ({ ...e, points: e.points.map((p) => (p.id === id ? fn(p) : p)) })),
+    [mutate]
+  )
+
+  // ---------- export to edited/ ----------
+
+  const exportPhoto = useCallback(
+    async (path: string, quiet = false) => {
+      const e = editsByPath.current.get(path)
+      const info = infoByPath.current.get(path)
+      if (!e || !info) return
+      const fullW = info.fullWidth ?? info.workW
+      const fullH = info.fullHeight ?? info.workH
+      const masks: Record<string, string> = {}
+      for (const p of e.points) {
+        if (p.enabled && p.scope === 'local' && p.maskPng) masks[p.id] = await exportMaskPng(p.maskPng, p.feather, fullW, fullH)
+      }
+      dirty.current.delete(path)
+      await api.exportPhoto({ photoPath: path, edits: e, masks, asShotKelvin: info.asShotKelvin })
+      if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
+    },
+    [flash]
+  )
+
+  // ---------- loading photos ----------
+
+  const openIndex = useCallback(
+    async (i: number, list = photos) => {
+      const photo = list[i]
+      if (!photo) return
+      const prevPath = currentPath.current
+      if (prevPath && prevPath !== photo.path && dirty.current.has(prevPath) && settings?.autoExport) {
+        exportPhoto(prevPath, true).catch(() => undefined)
+      }
+      currentPath.current = photo.path
+      setIndex(i)
+      setSelectedId(null)
+      setDraft(null)
+      setShowMask(false)
+      setLoadError(null)
+      setRendered(null)
+      try {
+        const info = await api.getPreview(photo.path)
+        const img = await loadImage(info.url)
+        if (currentPath.current !== photo.path) return
+        const canvas = toCanvas(img, WORKING_EDGE)
+        const base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+        const full = {
+          ...info,
+          fullWidth: info.fullWidth ?? img.naturalWidth,
+          fullHeight: info.fullHeight ?? img.naturalHeight,
+          workW: canvas.width,
+          workH: canvas.height
+        }
+        infoByPath.current.set(photo.path, full)
+        let e = editsByPath.current.get(photo.path)
+        if (!e) {
+          e = await api.loadEdits(photo.path, info.asShotKelvin)
+          editsByPath.current.set(photo.path, e)
+        }
+        // Decode stored masks at working resolution.
+        const maskMap = masksByPath.current.get(photo.path) ?? new Map<string, Float32Array>()
+        for (const p of e.points) {
+          if (p.maskPng && !maskMap.has(p.id)) maskMap.set(p.id, await pngToMask(p.maskPng, canvas.width, canvas.height))
+        }
+        masksByPath.current.set(photo.path, maskMap)
+        if (currentPath.current !== photo.path) return
+        setLoaded({ path: photo.path, info: full, canvas, base })
+        setEdits(e)
+      } catch (err) {
+        if (currentPath.current === photo.path) setLoadError(String(err))
+      }
+    },
+    [photos, settings?.autoExport, exportPhoto]
+  )
+
+  const openPaths = useCallback(
+    async (paths: string[], watch: string | null = null) => {
+      if (!paths.length) return
+      const entries = await api.listPaths(paths)
+      if (!entries.length) {
+        flash('No supported photos found there.')
+        return
+      }
+      setPhotos(entries)
+      await api.connectFolder(watch)
+      setConnected(watch)
+      openIndex(0, entries)
+    },
+    [flash, openIndex]
+  )
+
+  // Open whatever was passed on the command line, else reopen the last folder.
+  const booted = useRef(false)
+  useEffect(() => {
+    if (booted.current || !settings) return
+    booted.current = true
+    api.initialPaths().then((paths) => {
+      if (paths.length) openPaths(paths)
+    })
+  }, [settings, openPaths])
+
+  // ---------- preview rendering ----------
+
+  const featheredMasks = useMemo(() => {
+    const out = new Map<string, Float32Array>()
+    if (!loaded || !edits) return out
+    const raw = masksByPath.current.get(loaded.path)
+    for (const p of edits.points) {
+      const m = raw?.get(p.id)
+      if (m && p.scope === 'local') out.set(p.id, featherMask(m, loaded.canvas.width, loaded.canvas.height, p.feather))
+    }
+    return out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, edits?.points.map((p) => `${p.id}:${p.feather}:${p.scope}`).join('|'), maskVersion])
+
+  useEffect(() => {
+    if (!loaded || !edits || !worker.current) return
+    const layers: PreviewLayer[] = [{ adjustments: edits.global }]
+    for (const p of edits.points) {
+      if (!p.enabled) continue
+      if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
+      else {
+        const m = featheredMasks.get(p.id)
+        if (m) layers.push({ adjustments: p.adjustments, mask: m })
+      }
+    }
+    const id = ++jobId.current
+    const pixels = new Uint8ClampedArray(loaded.base.data)
+    const w = worker.current
+    const onMsg = (ev: MessageEvent<{ id: number; pixels: Uint8ClampedArray }>) => {
+      if (ev.data.id !== id) return
+      w.removeEventListener('message', onMsg)
+      if (id === jobId.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, loaded.base.width, loaded.base.height))
+    }
+    w.addEventListener('message', onMsg)
+    w.postMessage({ id, pixels, layers }, [pixels.buffer])
+    return () => w.removeEventListener('message', onMsg)
+  }, [loaded, edits, featheredMasks])
+
+  // ---------- point comments ----------
+
+  const onClickImage = (x: number, y: number) => {
+    if (!loaded) return
+    setSelectedId(null)
+    setShowMask(false)
+    setDraft({ x, y, masking: true })
+    const { canvas, path } = loaded
+    draftMask.current = segmentAt(path, canvas, x, y)
+      .then((mask) => {
+        // An empty or near-empty selection is useless: fall back to a soft circle.
+        let sum = 0
+        for (let i = 0; i < mask.length; i += 7) sum += mask[i]
+        if (sum < 3) return { mask: radialMask(canvas.width, canvas.height, x, y), fallback: true }
+        return { mask, fallback: false }
+      })
+      .catch((err) => {
+        console.warn('Segmentation unavailable, using a soft circle', err)
+        return { mask: radialMask(canvas.width, canvas.height, x, y), fallback: true }
+      })
+      .finally(() => setDraft((d) => (d && d.x === x && d.y === y ? { ...d, masking: false } : d)))
+  }
+
+  const runInterpret = useCallback(
+    async (path: string, pinId: string) => {
+      const e = editsByPath.current.get(path)
+      const pin = e?.points.find((p) => p.id === pinId)
+      const ctx = loaded && loaded.path === path ? loaded : null
+      if (!e || !pin || !ctx) return
+      try {
+        const mask = masksByPath.current.get(path)?.get(pinId)
+        const res = await api.interpret({
+          photoPath: path,
+          previewJpeg: annotatedJpeg(ctx.canvas, pin.x, pin.y),
+          maskOverlayJpeg: mask ? maskOverlayJpeg(ctx.canvas, mask, ctx.canvas.width, ctx.canvas.height) : undefined,
+          pin,
+          global: e.global
+        })
+        const note = res.needsGenerative
+          ? ' (This needs generative retouching, like removing or adding objects, which isn’t supported yet. I only made the tonal part of the change.)'
+          : ''
+        updatePin(path, pinId, (p) => ({
+          ...p,
+          scope: res.scope,
+          adjustments: res.adjustments,
+          status: 'applied',
+          error: undefined,
+          thread: [...p.thread, { role: 'assistant', text: res.explanation + note, at: now() }]
+        }))
+      } catch (err) {
+        const msg = String(err).replace(/^Error: (Error invoking remote method '\w+': )?(Error: )?/, '')
+        updatePin(path, pinId, (p) => ({ ...p, status: 'error', error: msg }))
+      }
+    },
+    [loaded, updatePin]
+  )
+
+  const onSubmitDraft = async (text: string) => {
+    if (!loaded || !draft) return
+    const path = loaded.path
+    const { x, y } = draft
+    const id = uid()
+    setDraft(null)
+    const { mask, fallback } = (await draftMask.current) ?? { mask: radialMask(loaded.canvas.width, loaded.canvas.height, x, y), fallback: true }
+    if (fallback) flash('Couldn’t detect an object there, so the edit uses a soft circle around your click. Adjust Feather to taste.')
+    masksByPath.current.get(path)?.set(id, mask)
+    const pin: PointEdit = {
+      id,
+      x,
+      y,
+      scope: 'local',
+      thread: [{ role: 'user', text, at: now() }],
+      adjustments: {},
+      maskPng: maskToPng(mask, loaded.canvas.width, loaded.canvas.height),
+      feather: fallback ? 0.02 : 0.004,
+      enabled: true,
+      status: 'thinking'
+    }
+    mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
+    setSelectedId(id)
+    setMaskVersion((v) => v + 1)
+    runInterpret(path, id)
+  }
+
+  const onReply = (text: string) => {
+    if (!loaded || !selectedId) return
+    const path = loaded.path
+    updatePin(path, selectedId, (p) => ({ ...p, status: 'thinking', thread: [...p.thread, { role: 'user', text, at: now() }] }))
+    runInterpret(path, selectedId)
+  }
+
+  const deletePin = (id: string) => {
+    if (!loaded) return
+    mutate(loaded.path, (e) => ({ ...e, points: e.points.filter((p) => p.id !== id) }))
+    masksByPath.current.get(loaded.path)?.delete(id)
+    setSelectedId(null)
+  }
+
+  // ---------- keyboard ----------
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        if (index < photos.length - 1) openIndex(index + 1)
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        if (index > 0) openIndex(index - 1)
+      } else if (e.key === 'Escape') {
+        setDraft(null)
+        setSelectedId(null)
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+        deletePin(selectedId)
+      } else if (e.key === '\\') {
+        setShowOriginal((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  // Render anything unexported when the window closes (best effort).
+  useEffect(() => {
+    const onUnload = () => {
+      if (settings?.autoExport) for (const p of dirty.current) exportPhoto(p, true)
+    }
+    window.addEventListener('beforeunload', onUnload)
+    return () => window.removeEventListener('beforeunload', onUnload)
+  }, [settings?.autoExport, exportPhoto])
+
+  // ---------- drag and drop ----------
+
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault()
+    setDragOver(false)
+    const paths = Array.from(e.dataTransfer.files)
+      .map((f) => api.pathForFile(f))
+      .filter(Boolean)
+    openPaths(paths)
+  }
+
+  // ---------- render ----------
+
+  const selectedPin = edits?.points.find((p) => p.id === selectedId) ?? null
+  const selectedIndex = edits?.points.findIndex((p) => p.id === selectedId) ?? -1
+  const current = photos[index]
+  const status = current ? exportStatus[current.path] : undefined
+
+  return (
+    <div
+      className={dragOver ? 'app drag-over' : 'app'}
+      onDragOver={(e) => {
+        e.preventDefault()
+        setDragOver(true)
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false)
+      }}
+      onDrop={onDrop}
+    >
+      <header className="toolbar">
+        <div className="brand">AI Photo Editor</div>
+        <button onClick={async () => openPaths(await api.pickFiles())}>Open photos</button>
+        <button onClick={async () => { const f = await api.pickFolder(); if (f) openPaths([f]) }}>Open folder</button>
+        <button
+          className={connected ? 'active' : ''}
+          title="Watch a folder on this PC: new photos appear automatically"
+          onClick={async () => {
+            if (connected) {
+              await api.connectFolder(null)
+              setConnected(null)
+              return
+            }
+            const f = await api.pickFolder()
+            if (f) openPaths([f], f)
+          }}
+        >
+          {connected ? `Connected: ${connected.split(/[\\/]/).pop()}` : 'Connect folder'}
+        </button>
+        <div className="spacer" />
+        {current && (
+          <>
+            <span className={`save-state ${saveState}`}>
+              {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
+            </span>
+            <button className={showOriginal ? 'active' : ''} onClick={() => setShowOriginal((v) => !v)} title="Before / after (\\)">
+              Before/After
+            </button>
+            <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!loaded}>
+              {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
+            </button>
+            {status?.state === 'done' && status.files?.[0] && (
+              <button className="ghost" onClick={() => api.showInFolder(status.files![0])}>
+                Show file
+              </button>
+            )}
+          </>
+        )}
+        <button className="ghost" onClick={() => setShowSettings(true)}>
+          Settings
+        </button>
+      </header>
+
+      <div className="main">
+        <aside className="left">
+          {photos.length ? (
+            <Filmstrip photos={photos} index={index} onSelect={(i) => openIndex(i)} exportStatus={exportStatus} />
+          ) : (
+            <div className="empty-side">No photos yet</div>
+          )}
+        </aside>
+
+        <section className="center">
+          {!current && (
+            <div className="empty">
+              <h1>Drop photos or a folder here</h1>
+              <p>Or use Open photos, Open folder, or Connect folder above. RAW files are supported.</p>
+              <p className="muted">
+                Click anywhere on a photo and say what to change. Use ← → to move between photos. Every change saves automatically, and
+                finished files go to an <b>edited</b> folder next to your originals.
+              </p>
+            </div>
+          )}
+          {current && loadError && <div className="empty">Couldn’t open {current.name}: {loadError}</div>}
+          {current && loaded && edits && loaded.path === current.path && (
+            <Viewer
+              width={loaded.canvas.width}
+              height={loaded.canvas.height}
+              rendered={rendered}
+              original={loaded.canvas}
+              showOriginal={showOriginal}
+              pins={edits.points}
+              selectedId={selectedId}
+              draft={draft}
+              overlayMask={showMask && selectedId ? featheredMasks.get(selectedId) ?? null : null}
+              onClickImage={onClickImage}
+              onSelectPin={(id) => {
+                setDraft(null)
+                setSelectedId(id)
+              }}
+              onSubmitDraft={onSubmitDraft}
+              onCancelDraft={() => setDraft(null)}
+            />
+          )}
+          {current && !loaded && !loadError && <div className="empty">Loading {current.name}…</div>}
+          {current && (
+            <div className="caption">
+              {current.name} · {index + 1} of {photos.length}
+              {loaded?.info.fullWidth ? ` · ${loaded.info.fullWidth}×${loaded.info.fullHeight}` : ''}
+              {showOriginal ? ' · Showing original' : ''}
+            </div>
+          )}
+        </section>
+
+        <aside className="right">
+          {selectedPin && loaded ? (
+            <PinPanel
+              pin={selectedPin}
+              index={selectedIndex}
+              onReply={onReply}
+              onAdjust={(k: AdjustmentKey, v) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))}
+              onUpdate={(patch) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, ...patch }))}
+              onDelete={() => deletePin(selectedPin.id)}
+              onClose={() => setSelectedId(null)}
+              showMask={showMask}
+              onToggleMask={() => setShowMask((v) => !v)}
+            />
+          ) : (
+            <div className="global-panel">
+              <div className="panel-header">
+                <span className="panel-title">Whole photo</span>
+                {edits && loaded && (
+                  <button
+                    className="ghost small"
+                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
+                    title="Reset all sliders"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              {edits && loaded ? (
+                <Sliders
+                  values={edits.global}
+                  onChange={(k, v) => mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))}
+                />
+              ) : (
+                <p className="muted">Open a photo to start.</p>
+              )}
+              {edits && edits.points.length > 0 && (
+                <div className="pin-list">
+                  <div className="section-title">Point edits</div>
+                  {edits.points.map((p, i) => (
+                    <button key={p.id} className="pin-list-item" onClick={() => setSelectedId(p.id)}>
+                      <span className="pin-badge">{i + 1}</span>
+                      <span className="pin-list-text">{p.thread[0]?.text}</span>
+                      {p.status === 'thinking' && <span className="muted">…</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <p className="muted tip">Tip: click on the photo to leave an edit comment at that spot.</p>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {toast && <div className="toast">{toast}</div>}
+      {showSettings && settings && <SettingsDialog settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />}
+    </div>
+  )
+}

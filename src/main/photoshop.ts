@@ -1,0 +1,245 @@
+// Full-quality rendering through the photographer's own Adobe Photoshop (Windows, COM).
+//
+// How a render works:
+//  1. For the base image and for every local pin we prepare a temporary copy of the original
+//     carrying Camera Raw settings (global edits, or global + that pin's edits). Raw files get
+//     a sidecar .xmp (starting from the photographer's Lightroom sidecar, so crop, profile and
+//     lens corrections carry over); JPEG/TIFF/DNG get the settings embedded in the copy.
+//  2. Photoshop opens each copy through Adobe Camera Raw at full resolution and 16 bits.
+//  3. Each pin's render is stacked as a layer over the base with the AI mask as its layer mask.
+//  4. We save a layered PSD (masks stay editable) plus flattened TIFF / JPEG into `edited/`.
+// The original file is only ever read.
+
+import { promises as fs, existsSync } from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { spawn } from 'node:child_process'
+import { exiftool } from 'exiftool-vendored'
+import type { ExportRequest, ExportResult, PointEdit } from '../shared/types'
+import { buildXmp, effectiveGlobal, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
+import { editedDirFor, isRaw } from './library'
+
+interface JsxLayer {
+  file: string
+  mask: string
+  name: string
+}
+export interface JsxJob {
+  base: string
+  layers: JsxLayer[]
+  outBase: string
+  formats: Array<'psd' | 'tiff' | 'jpeg'>
+  resultFile: string
+}
+
+const ext = (p: string) => path.extname(p).slice(1).toLowerCase()
+
+async function prepareVariant(original: string, dir: string, settings: Record<string, string>): Promise<string> {
+  await fs.mkdir(dir, { recursive: true })
+  const copy = path.join(dir, path.basename(original))
+  if (isRaw(original) && ext(original) !== 'dng') {
+    // Raw files are never written to, so a hard link avoids copying 50+ MB per variant.
+    await fs.link(original, copy).catch(() => fs.copyFile(original, copy))
+    const lrSidecar = original.slice(0, -path.extname(original).length) + '.xmp'
+    const xml = existsSync(lrSidecar) ? mergeXmp(await fs.readFile(lrSidecar, 'utf8'), settings) : buildXmp(settings)
+    await fs.writeFile(copy.slice(0, -path.extname(copy).length) + '.xmp', xml, 'utf8')
+  } else {
+    await fs.copyFile(original, copy)
+    const xmpFile = path.join(dir, 'settings.xmp')
+    await fs.writeFile(xmpFile, buildXmp(settings), 'utf8')
+    await exiftool.write(copy, {}, { writeArgs: ['-tagsFromFile', xmpFile, '-XMP-crs:all', '-overwrite_original'] })
+  }
+  return copy
+}
+
+/** ExtendScript (ES3) run inside Photoshop. The job is embedded as a JS object literal. */
+export function buildJsx(job: JsxJob): string {
+  return `#target photoshop
+var JOB = ${JSON.stringify(job)};
+var log = [];
+var outFiles = [];
+function writeResult(ok, err) {
+  var f = new File(JOB.resultFile);
+  f.encoding = 'UTF-8';
+  f.open('w');
+  var esc = function (s) { return String(s).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"').replace(/[\\r\\n]+/g, ' '); };
+  var files = [];
+  for (var i = 0; i < outFiles.length; i++) files.push('"' + esc(outFiles[i]) + '"');
+  f.write('{"ok":' + (ok ? 'true' : 'false') + ',"files":[' + files.join(',') + '],"log":"' + esc(log.join(' | ')) + '","error":"' + esc(err || '') + '"}');
+  f.close();
+}
+function openRaw(path) {
+  var file = new File(path);
+  var opts = null;
+  try {
+    opts = new CameraRAWOpenOptions();
+    opts.settings = CameraRAWSettingsType.SELECTEDIMAGE;
+    opts.bitsPerChannel = BitsPerChannelType.SIXTEEN;
+  } catch (e) { opts = null; log.push('Camera Raw open options unavailable, using your Camera Raw defaults'); }
+  var doc = opts ? app.open(file, opts) : app.open(file);
+  if (doc.bitsPerChannel == BitsPerChannelType.EIGHT) {
+    log.push('Camera Raw delivered 8-bit; set Camera Raw workflow options to 16 bits/channel for best quality');
+  }
+  return doc;
+}
+function addMaskFromFile(doc, maskPath) {
+  var maskDoc = app.open(new File(maskPath));
+  if (maskDoc.mode != DocumentMode.GRAYSCALE) maskDoc.changeMode(ChangeMode.GRAYSCALE);
+  if (maskDoc.width.as('px') != doc.width.as('px') || maskDoc.height.as('px') != doc.height.as('px')) {
+    maskDoc.resizeImage(doc.width, doc.height, maskDoc.resolution, ResampleMethod.BICUBIC);
+  }
+  maskDoc.selection.selectAll();
+  maskDoc.selection.copy();
+  maskDoc.close(SaveOptions.DONOTSAVECHANGES);
+  app.activeDocument = doc;
+  var ch = doc.channels.add();
+  ch.name = 'ai-mask-temp';
+  doc.activeChannels = [ch];
+  doc.paste();
+  doc.selection.deselect();
+  doc.activeChannels = doc.componentChannels;
+  doc.selection.load(ch, SelectionType.REPLACE);
+  // Add a layer mask that reveals the selection (Action Manager: Make > Mask > Reveal Selection).
+  var desc = new ActionDescriptor();
+  desc.putClass(charIDToTypeID('Nw  '), charIDToTypeID('Chnl'));
+  var ref = new ActionReference();
+  ref.putEnumerated(charIDToTypeID('Chnl'), charIDToTypeID('Chnl'), charIDToTypeID('Msk '));
+  desc.putReference(charIDToTypeID('At  '), ref);
+  desc.putEnumerated(charIDToTypeID('Usng'), charIDToTypeID('UsrM'), charIDToTypeID('RvlS'));
+  executeAction(charIDToTypeID('Mk  '), desc, DialogModes.NO);
+  doc.selection.deselect();
+  ch.remove();
+}
+try {
+  app.displayDialogs = DialogModes.NO;
+  var oldUnits = app.preferences.rulerUnits;
+  app.preferences.rulerUnits = Units.PIXELS;
+  var base = openRaw(JOB.base);
+  base.activeLayer.isBackgroundLayer = false;
+  base.activeLayer.name = 'Global edits';
+  log.push('Base ' + base.width.as('px') + 'x' + base.height.as('px') + ' @ ' + (base.bitsPerChannel == BitsPerChannelType.SIXTEEN ? '16' : '8') + '-bit');
+  for (var i = 0; i < JOB.layers.length; i++) {
+    var L = JOB.layers[i];
+    var v = openRaw(L.file);
+    var dup = v.activeLayer.duplicate(base, ElementPlacement.PLACEATBEGINNING);
+    v.close(SaveOptions.DONOTSAVECHANGES);
+    app.activeDocument = base;
+    base.activeLayer = dup;
+    dup.name = L.name;
+    addMaskFromFile(base, L.mask);
+    log.push('Layer ' + L.name);
+  }
+  for (var f = 0; f < JOB.formats.length; f++) {
+    var fmt = JOB.formats[f];
+    if (fmt == 'psd') {
+      var psd = new File(JOB.outBase + '.psd');
+      var po = new PhotoshopSaveOptions(); po.layers = true; po.embedColorProfile = true; po.maximizeCompatibility = true;
+      base.saveAs(psd, po, true, Extension.LOWERCASE);
+      outFiles.push(psd.fsName);
+    } else if (fmt == 'tiff') {
+      var tif = new File(JOB.outBase + '.tif');
+      var to = new TiffSaveOptions(); to.layers = false; to.embedColorProfile = true; to.imageCompression = TIFFEncoding.TIFFZIP;
+      base.saveAs(tif, to, true, Extension.LOWERCASE);
+      outFiles.push(tif.fsName);
+    } else if (fmt == 'jpeg') {
+      var copy = base.duplicate('jpeg-export', true);
+      if (copy.bitsPerChannel != BitsPerChannelType.EIGHT) copy.bitsPerChannel = BitsPerChannelType.EIGHT;
+      var jpg = new File(JOB.outBase + '.jpg');
+      var jo = new JPEGSaveOptions(); jo.quality = 12; jo.embedColorProfile = true; jo.formatOptions = FormatOptions.STANDARDBASELINE;
+      copy.saveAs(jpg, jo, true, Extension.LOWERCASE);
+      copy.close(SaveOptions.DONOTSAVECHANGES);
+      outFiles.push(jpg.fsName);
+    }
+  }
+  base.close(SaveOptions.DONOTSAVECHANGES);
+  app.preferences.rulerUnits = oldUnits;
+  writeResult(true, '');
+} catch (e) {
+  writeResult(false, e.toString() + (e.line ? ' (line ' + e.line + ')' : ''));
+}
+`
+}
+
+function runPowerShell(script: string, timeoutMs: number): Promise<{ code: number; out: string }> {
+  return new Promise((resolve) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      windowsHide: true
+    })
+    let out = ''
+    ps.stdout.on('data', (d) => (out += d))
+    ps.stderr.on('data', (d) => (out += d))
+    const t = setTimeout(() => ps.kill(), timeoutMs)
+    ps.on('close', (code) => {
+      clearTimeout(t)
+      resolve({ code: code ?? -1, out })
+    })
+    ps.on('error', (e) => {
+      clearTimeout(t)
+      resolve({ code: -1, out: String(e) })
+    })
+  })
+}
+
+/** Check that Photoshop can be driven over COM. */
+export async function detectPhotoshop(): Promise<{ ok: boolean; version?: string; error?: string }> {
+  if (process.platform !== 'win32') return { ok: false, error: 'Photoshop rendering needs Windows.' }
+  const { code, out } = await runPowerShell(
+    "try { $ps = New-Object -ComObject Photoshop.Application; Write-Output ('OK ' + $ps.Version) } catch { Write-Output ('ERR ' + $_.Exception.Message) }",
+    120_000
+  )
+  const line = out.trim().split(/\r?\n/).pop() ?? ''
+  if (code === 0 && line.startsWith('OK ')) return { ok: true, version: line.slice(3) }
+  return { ok: false, error: line.replace(/^ERR /, '') || 'Photoshop was not found.' }
+}
+
+export function outputBaseName(photoPath: string): string {
+  return path.join(editedDirFor(photoPath), path.basename(photoPath, path.extname(photoPath)))
+}
+
+/** Render one photo at full quality into `<folder>/edited/`. */
+export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: number): Promise<ExportResult> {
+  if (process.platform !== 'win32') {
+    return { ok: false, files: [], log: '', error: 'Photoshop rendering needs Windows with Photoshop installed.' }
+  }
+  const raw = isRaw(req.photoPath)
+  const jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-editor-job-'))
+  try {
+    const global = effectiveGlobal(req.edits)
+    const crs = (pin?: PointEdit) => toCrsSettings(pin ? stackAdjustments(global, pin.adjustments) : global, { isRaw: raw, asShotKelvin })
+
+    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), crs())
+    const layers: JsxLayer[] = []
+    const localPins = req.edits.points.filter((p) => p.enabled && p.scope === 'local' && req.masks[p.id])
+    for (let i = 0; i < localPins.length; i++) {
+      const pin = localPins[i]
+      const file = await prepareVariant(req.photoPath, path.join(jobDir, `pin${i}`), crs(pin))
+      const maskFile = path.join(jobDir, `pin${i}-mask.png`)
+      await fs.writeFile(maskFile, Buffer.from(req.masks[pin.id].replace(/^data:image\/png;base64,/, ''), 'base64'))
+      const firstComment = pin.thread.find((m) => m.role === 'user')?.text ?? 'Point edit'
+      layers.push({ file, mask: maskFile, name: `${i + 1}. ${firstComment.slice(0, 60)}` })
+    }
+
+    await fs.mkdir(req.outputDir, { recursive: true })
+    const job: JsxJob = {
+      base,
+      layers,
+      outBase: path.join(req.outputDir, path.basename(req.photoPath, path.extname(req.photoPath))),
+      formats: req.formats,
+      resultFile: path.join(jobDir, 'result.json')
+    }
+    const jsxFile = path.join(jobDir, 'render.jsx')
+    await fs.writeFile(jsxFile, buildJsx(job), 'utf8')
+
+    const psPath = jsxFile.replace(/'/g, "''")
+    const { out } = await runPowerShell(
+      `$ps = New-Object -ComObject Photoshop.Application; $null = $ps.DoJavaScriptFile('${psPath}')`,
+      20 * 60_000
+    )
+    const resultText = await fs.readFile(job.resultFile, 'utf8').catch(() => '')
+    if (!resultText) return { ok: false, files: [], log: out, error: 'Photoshop did not finish the render. ' + out.trim() }
+    const result = JSON.parse(resultText) as { ok: boolean; files: string[]; log: string; error: string }
+    return { ok: result.ok, files: result.files, log: result.log, error: result.error || undefined }
+  } finally {
+    fs.rm(jobDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
