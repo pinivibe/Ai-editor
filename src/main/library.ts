@@ -99,6 +99,11 @@ export async function getPreview(photoPath: string): Promise<Omit<PreviewInfo, '
         await exiftool[fn](photoPath, out)
         const s = await fs.stat(out)
         if (s.size > 10_000) {
+          // Embedded previews usually lack the rotation flag; copy it so portrait shots are
+          // shown (and masked) the same way Camera Raw renders them.
+          await exiftool
+            .write(out, {}, { writeArgs: ['-tagsFromFile', photoPath, '-Orientation', '-overwrite_original'] })
+            .catch(() => undefined)
           extracted = true
           break
         }

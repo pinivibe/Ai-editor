@@ -40,3 +40,20 @@ describe('output names', () => {
     expect(await outputName(join(d, 'IMG_2.NEF'))).toBe('IMG_2')
   })
 })
+
+import { readCrop } from '../src/main/photoshop'
+
+describe('Lightroom crop', () => {
+  it('reads an unrotated crop and skips rotated ones', () => {
+    const xml = 'crs:HasCrop="True" crs:CropTop="0.1" crs:CropLeft="0.2" crs:CropBottom="0.9" crs:CropRight="0.8" crs:CropAngle="0"'
+    expect(readCrop(xml).crop).toEqual({ top: 0.1, left: 0.2, bottom: 0.9, right: 0.8 })
+    expect(readCrop(xml.replace('CropAngle="0"', 'CropAngle="2.5"')).crop).toBeUndefined()
+    expect(readCrop(xml.replace('CropAngle="0"', 'CropAngle="2.5"')).warning).toBeTruthy()
+    expect(readCrop('crs:HasCrop="False"').crop).toBeUndefined()
+  })
+  it('crop code in the script is valid', () => {
+    const jsx = buildJsx({ base: 'b', crop: { top: 0.1, left: 0.1, bottom: 0.9, right: 0.9 }, warnings: ['w'], layers: [], outBase: 'o', formats: ['jpeg'], resultFile: 'r' })
+    expect(() => new Function(jsx.replace(/^#target photoshop\n/, ''))).not.toThrow()
+    expect(jsx).toContain('base.crop(')
+  })
+})

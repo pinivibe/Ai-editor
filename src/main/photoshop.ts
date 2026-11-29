@@ -24,8 +24,17 @@ interface JsxLayer {
   mask: string
   name: string
 }
+export interface JsxCrop {
+  top: number
+  left: number
+  bottom: number
+  right: number
+}
 export interface JsxJob {
   base: string
+  /** Lightroom crop (normalised), applied after stacking so masks line up with the full frame. */
+  crop?: JsxCrop
+  warnings?: string[]
   layers: JsxLayer[]
   outBase: string
   formats: Array<'psd' | 'tiff' | 'jpeg'>
@@ -34,13 +43,33 @@ export interface JsxJob {
 
 const ext = (p: string) => path.extname(p).slice(1).toLowerCase()
 
+const lrSidecarFor = (p: string) => p.slice(0, -path.extname(p).length) + '.xmp'
+
+/** Read the photographer's Lightroom crop from the raw sidecar, if any. */
+export function readCrop(xml: string): { crop?: JsxCrop; warning?: string } {
+  const num = (n: string) => {
+    const m = new RegExp(`crs:${n}="([^"]*)"`).exec(xml)
+    return m ? Number(m[1]) : undefined
+  }
+  if (!/crs:HasCrop="True"/.test(xml)) return {}
+  const crop = { top: num('CropTop') ?? 0, left: num('CropLeft') ?? 0, bottom: num('CropBottom') ?? 1, right: num('CropRight') ?? 1 }
+  if (Math.abs(num('CropAngle') ?? 0) > 0.01) {
+    return { warning: 'Your Lightroom crop is rotated, so the export is left uncropped. Crop it in Photoshop or Lightroom.' }
+  }
+  if (crop.top <= 0 && crop.left <= 0 && crop.bottom >= 1 && crop.right >= 1) return {}
+  return { crop }
+}
+
 async function prepareVariant(original: string, dir: string, settings: Record<string, string>): Promise<string> {
+  // Render the full frame: masks were drawn on the uncropped preview. The crop is applied in
+  // Photoshop after the layers are stacked.
+  settings = { ...settings, HasCrop: 'False' }
   await fs.mkdir(dir, { recursive: true })
   const copy = path.join(dir, path.basename(original))
   if (isRaw(original) && ext(original) !== 'dng') {
     // Raw files are never written to, so a hard link avoids copying 50+ MB per variant.
     await fs.link(original, copy).catch(() => fs.copyFile(original, copy))
-    const lrSidecar = original.slice(0, -path.extname(original).length) + '.xmp'
+    const lrSidecar = lrSidecarFor(original)
     const xml = existsSync(lrSidecar) ? mergeXmp(await fs.readFile(lrSidecar, 'utf8'), settings) : buildXmp(settings)
     await fs.writeFile(copy.slice(0, -path.extname(copy).length) + '.xmp', xml, 'utf8')
   } else {
@@ -128,6 +157,12 @@ try {
     dup.name = L.name;
     addMaskFromFile(base, L.mask);
     log.push('Layer ' + L.name);
+  }
+  for (var w = 0; w < (JOB.warnings || []).length; w++) log.push(JOB.warnings[w]);
+  if (JOB.crop) {
+    var W = base.width.as('px'), H = base.height.as('px');
+    base.crop([UnitValue(JOB.crop.left * W, 'px'), UnitValue(JOB.crop.top * H, 'px'), UnitValue(JOB.crop.right * W, 'px'), UnitValue(JOB.crop.bottom * H, 'px')]);
+    log.push('Applied Lightroom crop');
   }
   for (var f = 0; f < JOB.formats.length; f++) {
     var fmt = JOB.formats[f];
@@ -230,8 +265,12 @@ export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: num
     }
 
     await fs.mkdir(req.outputDir, { recursive: true })
+    const lrSidecar = lrSidecarFor(req.photoPath)
+    const { crop, warning } = raw && existsSync(lrSidecar) ? readCrop(await fs.readFile(lrSidecar, 'utf8')) : {}
     const job: JsxJob = {
       base,
+      crop,
+      warnings: warning ? [warning] : [],
       layers,
       outBase: path.join(req.outputDir, await outputName(req.photoPath)),
       formats: req.formats,

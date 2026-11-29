@@ -48,3 +48,4 @@ Layout:
 - The on-screen preview is a fast approximation on a 2048 px preview. The exported file is Adobe Camera Raw's real render.
 - Point edits are delivered as masked layers in the PSD and JPEG. Lightroom gets the whole-photo edits only, because Lightroom doesn't accept masks from outside apps.
 - Generative edits, like removing objects, aren't supported yet. The AI will say when a request needs one.
+- A rotated Lightroom crop isn't applied to exports (an unrotated crop is). The app shows a note when this happens.

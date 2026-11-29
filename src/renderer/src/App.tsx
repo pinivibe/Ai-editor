@@ -76,6 +76,9 @@ export default function App() {
     const offExp = api.onExportStatus((s) => {
       setExportStatus((prev) => ({ ...prev, [s.photoPath]: s }))
       if (s.state === 'error') flash(`Export failed: ${s.error ?? 'unknown error'}`)
+      // Surface render warnings (rotated Lightroom crop, 8-bit Camera Raw output).
+      const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit/.test(l)) : undefined
+      if (warn) flash(warn)
     })
     return () => {
       offLib()
@@ -172,6 +175,11 @@ export default function App() {
     },
     [flash]
   )
+
+  const autoExportRef = useRef(false)
+  autoExportRef.current = !!settings?.autoExport
+  const exportPhotoRef = useRef(exportPhoto)
+  exportPhotoRef.current = exportPhoto
 
   // ---------- loading photos ----------
 
@@ -356,6 +364,9 @@ export default function App() {
           error: undefined,
           thread: [...p.thread, { role: 'assistant', text: res.explanation + note, at: now() }]
         }))
+        // The photographer may have moved on while Claude was thinking: re-render that photo
+        // so the edited folder includes this result.
+        if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
       } catch (err) {
         const msg = String(err).replace(/^Error: (Error invoking remote method '\w+': )?(Error: )?/, '')
         updatePin(path, pinId, (p) => ({ ...p, status: 'error', error: msg }))

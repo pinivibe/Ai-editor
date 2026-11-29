@@ -47,17 +47,21 @@ function createWindow(): void {
   })
   // Let the window flush autosaves (and queue final renders) before it closes.
   let readyToClose = false
+  // Only used if the renderer never answers (e.g. it crashed).
+  let closeFallback: ReturnType<typeof setTimeout> | undefined
   win.on('close', (e) => {
     if (readyToClose) return
     e.preventDefault()
     send('prepare-close', null)
-    setTimeout(() => {
+    clearTimeout(closeFallback)
+    closeFallback = setTimeout(() => {
       readyToClose = true
       win?.close()
     }, 10_000)
   })
   ipcMain.removeHandler('ready-to-close')
   ipcMain.handle('ready-to-close', async () => {
+    clearTimeout(closeFallback)
     readyToClose = true
     if (busy > 0 || pending.size > 0) {
       // Finish renders in the background, then quit.
