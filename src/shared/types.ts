@@ -122,6 +122,8 @@ export interface GenerativeEdit extends GenerativeRequest {
   file?: string
   /** Whole-photo look (effective global sliders) baked into the painted patch. */
   baked?: Adjustments
+  /** Local pins' slider values baked into the patch, by pin id (painted from the adjusted photo). */
+  bakedLocal?: Record<string, Partial<Adjustments>>
   error?: string
 }
 

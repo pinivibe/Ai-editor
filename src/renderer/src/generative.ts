@@ -3,9 +3,9 @@
 // full resolution, so it stacks as one layer over the Camera Raw render and leaves every pixel
 // outside its area untouched.
 
-import { ZERO_ADJUSTMENTS, type Adjustments } from '@shared/types'
+import { ZERO_ADJUSTMENTS, type Adjustments, type PointEdit } from '@shared/types'
 import { renderPreview, type PreviewLayer } from '@shared/preview'
-import { featherMask, loadImage } from './imageUtils'
+import { featherMask, loadImage, resampleMask } from './imageUtils'
 
 /** Soft-edged round area centred on (x, y), `diameter` as a fraction of the long edge. */
 export function areaMask(w: number, h: number, x: number, y: number, diameter: number): Float32Array {
@@ -61,7 +61,8 @@ export interface PaintCrop {
 /** A generated patch already on the photo: full-frame transparent image, plus any look change to apply. */
 export interface PaintOverlay {
   url: string
-  delta: Partial<Adjustments> | null
+  /** Corrections for the patch (see patchLayers), masks at the photo's mask size. */
+  layers: PreviewLayer[] | null
 }
 
 /**
@@ -140,9 +141,9 @@ export async function preparePaintCrop(
     const iw = img.naturalWidth
     const ih = img.naturalHeight
     octx.drawImage(img, u0 * iw, v0 * ih, (u1 - u0) * iw, (v1 - v0) * ih, 0, 0, W, H)
-    if (o.delta) {
+    if (o.layers) {
       const od = octx.getImageData(0, 0, W, H)
-      renderPreview(od.data, [{ adjustments: o.delta }])
+      renderPreview(od.data, o.layers.map((l) => ({ adjustments: l.adjustments, mask: l.mask ? sampleMask(l.mask) : undefined })))
       octx.putImageData(od, 0, 0)
     }
     ctx.drawImage(oc, 0, 0)
@@ -210,12 +211,12 @@ export async function compositePaint(
   return full.toDataURL('image/png')
 }
 
-/** Slider differences between the current look and the one baked into a patch (null if none). */
-export function lookDelta(current: Adjustments, baked: Adjustments | undefined): Partial<Adjustments> | null {
+/** Slider differences between current values and the ones baked into a patch (null if none). */
+export function lookDelta(current: Partial<Adjustments>, baked: Partial<Adjustments> | undefined): Partial<Adjustments> | null {
   const base = baked ?? ZERO_ADJUSTMENTS
   const out: Partial<Adjustments> = {}
   let any = false
-  for (const k of Object.keys(current) as Array<keyof Adjustments>) {
+  for (const k of Object.keys(ZERO_ADJUSTMENTS) as Array<keyof Adjustments>) {
     const d = (current[k] ?? 0) - (base[k] ?? 0)
     if (Math.abs(d) > 1e-6) {
       out[k] = d
@@ -225,8 +226,33 @@ export function lookDelta(current: Adjustments, baked: Adjustments | undefined):
   return any ? out : null
 }
 
-/** Apply a slider difference to a transparent patch image (alpha kept), at the given size. */
-export async function adjustGenImage(url: string, delta: Partial<Adjustments>, w: number, h: number): Promise<string> {
+/**
+ * Corrections for a generated patch so it follows edits made after it was painted: the
+ * whole-photo look change, plus every enabled local pin's change since painting (a pin the
+ * patch never saw counts in full). Patches sit above the adjusted photo, so without this a
+ * local edit over a patch would have no effect there. Masks come from `featherFor` (W x H).
+ */
+export function patchLayers(
+  points: PointEdit[],
+  patch: PointEdit,
+  look: Adjustments,
+  featherFor: (p: PointEdit) => Float32Array | undefined
+): PreviewLayer[] | null {
+  const out: PreviewLayer[] = []
+  const g = lookDelta(look, patch.gen?.baked)
+  if (g) out.push({ adjustments: g })
+  for (const p of points) {
+    if (!p.enabled || p.scope !== 'local') continue
+    const d = lookDelta(p.adjustments, patch.gen?.bakedLocal?.[p.id] ?? {})
+    if (!d) continue
+    const mask = featherFor(p)
+    if (mask) out.push({ adjustments: d, mask })
+  }
+  return out.length ? out : null
+}
+
+/** Apply patch corrections (masks at mw x mh) to a transparent patch image (alpha kept), at w x h. */
+export async function adjustGenImage(url: string, layers: PreviewLayer[], w: number, h: number, mw: number, mh: number): Promise<string> {
   const img = await loadImage(url)
   const c = document.createElement('canvas')
   c.width = w
@@ -235,7 +261,10 @@ export async function adjustGenImage(url: string, delta: Partial<Adjustments>, w
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(img, 0, 0, w, h)
   const id = ctx.getImageData(0, 0, w, h)
-  renderPreview(id.data, [{ adjustments: delta }])
+  renderPreview(
+    id.data,
+    layers.map((l) => ({ adjustments: l.adjustments, mask: l.mask && (w !== mw || h !== mh) ? resampleMask(l.mask, mw, mh, w, h) : l.mask }))
+  )
   ctx.putImageData(id, 0, 0)
   return c.toDataURL('image/png')
 }

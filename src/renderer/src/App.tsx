@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   emptyEdits,
   type AdjustmentKey,
+  type Adjustments,
   type PhotoEdits,
   type PhotoEntry,
   type PointEdit,
@@ -15,7 +16,7 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { adjustGenImage, areaMask, compositePaint, growMask, lookDelta, preparePaintCrop, type PaintOverlay } from './generative'
+import { adjustGenImage, areaMask, compositePaint, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
@@ -184,14 +185,18 @@ export default function App() {
       if (editsByPath.current.get(path) === e) dirty.current.delete(path)
       const look = effectiveGlobal(e)
       const genLayers = []
+      const featherFor = (q: PointEdit) => {
+        const m = previewMasks?.get(q.id)
+        return m ? featherMask(m, info.workW, info.workH, q.feather) : undefined
+      }
       for (const [i, p] of e.points.entries()) {
         if (!p.enabled || p.gen?.status !== 'ready' || !p.gen.file) continue
         let file = p.gen.file
-        const delta = lookDelta(look, p.gen.baked)
-        const url = delta ? await api.genUrl(path, file) : null
-        if (delta && url) {
-          // Match the patch to sliders changed after it was painted, at full resolution.
-          file = await api.saveGenPng(path, `${p.id}-look`, await adjustGenImage(url, delta, fullW, fullH))
+        const fix = patchLayers(e.points, p, look, featherFor)
+        const url = fix ? await api.genUrl(path, file) : null
+        if (fix && url) {
+          // Match the patch to edits made after it was painted, at full resolution.
+          file = await api.saveGenPng(path, `${p.id}-look`, await adjustGenImage(url, fix, fullW, fullH, info.workW, info.workH))
         }
         genLayers.push({ file, name: `${i + 1}. ${p.gen.description}`.slice(0, 60) })
       }
@@ -501,14 +506,22 @@ export default function App() {
         // generated patches included (only this pin's own previous patch left out).
         const raw = masksByPath.current.get(path)
         const local: PreviewLayer[] = []
+        const bakedLocal: Record<string, Partial<Adjustments>> = {}
         const overlays: PaintOverlay[] = []
+        const featherFor = (q: PointEdit) => {
+          const m = raw?.get(q.id)
+          return m ? featherMask(m, W, H, q.feather) : undefined
+        }
         for (const p of e.points) {
           if (!p.enabled || p.id === pinId) continue
-          const m = raw?.get(p.id)
-          if (p.scope === 'local' && m) local.push({ adjustments: p.adjustments, mask: featherMask(m, W, H, p.feather) })
+          const m = p.scope === 'local' ? featherFor(p) : undefined
+          if (m) {
+            local.push({ adjustments: p.adjustments, mask: m })
+            bakedLocal[p.id] = { ...p.adjustments }
+          }
           if (p.gen?.status === 'ready' && p.gen.file) {
             const url = await api.genUrl(path, p.gen.file)
-            if (url) overlays.push({ url, delta: lookDelta(baked, p.gen.baked) })
+            if (url) overlays.push({ url, layers: patchLayers(e.points, p, baked, featherFor) })
           }
         }
         const crop = await preparePaintCrop(info.url, area, W, H, baked, local, overlays)
@@ -518,7 +531,7 @@ export default function App() {
         const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH)
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
-        updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, baked, error: undefined } } : p))
+        updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined } } : p))
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
       } catch (err) {
         if (superseded()) return
@@ -554,9 +567,9 @@ export default function App() {
         const f = p.gen?.status === 'ready' ? p.gen.file : undefined
         const url = f ? genUrls[f] : undefined
         if (!f || !url) continue
-        const delta = lookDelta(current, p.gen!.baked)
-        if (!delta) continue
-        next[f] = await adjustGenImage(url, delta, loaded.canvas.width, loaded.canvas.height)
+        const fix = patchLayers(edits.points, p, current, (q) => featheredMasks.get(q.id))
+        if (!fix) continue
+        next[f] = await adjustGenImage(url, fix, loaded.canvas.width, loaded.canvas.height, loaded.canvas.width, loaded.canvas.height)
         if (cancelled) return
       }
       if (!cancelled) setLookedGen(next)
@@ -566,7 +579,7 @@ export default function App() {
       clearTimeout(t)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, lookKey, genUrls, edits?.points])
+  }, [loaded, lookKey, genUrls, edits?.points, featheredMasks])
 
   const runGenerativeRef = useRef(runGenerative)
   runGenerativeRef.current = runGenerative
