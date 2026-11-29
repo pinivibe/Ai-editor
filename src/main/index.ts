@@ -1,0 +1,292 @@
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron'
+import electronUpdater from 'electron-updater'
+import type { FSWatcher } from 'node:fs'
+import path from 'node:path'
+import { existsSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+import { exiftool } from 'exiftool-vendored'
+import type { ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
+import { SUPPORTED_EXTENSIONS } from '../shared/types'
+import { ClaudeInterpreter } from './claude'
+import {
+  editedDirFor,
+  genDirFor,
+  getPreview,
+  listPaths,
+  loadEdits,
+  saveEdits,
+  syncLightroomSidecar,
+  watchFolder
+} from './library'
+import { detectPhotoshop, renderWithPhotoshop } from './photoshop'
+import { paintWithImageAi } from './imageAi'
+import { promises as fsp } from 'node:fs'
+import { getApiKey, getOpenAiKey, loadSettings, setApiKey, setOpenAiKey, updateSettings, type StoredSettings } from './settings'
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'aiphoto', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }
+])
+
+let win: BrowserWindow | null = null
+let watcher: FSWatcher | null = null
+const { autoUpdater } = electronUpdater
+const allowedFiles = new Set<string>()
+
+const interpreter = new ClaudeInterpreter(getApiKey, () => loadSettings().model)
+
+function createWindow(): void {
+  win = new BrowserWindow({
+    width: 1500,
+    height: 950,
+    minWidth: 1000,
+    minHeight: 650,
+    backgroundColor: '#141416',
+    title: 'AI Photo Editor',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      sandbox: false,
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  })
+  // Let the window flush autosaves (and queue final renders) before it closes.
+  let readyToClose = false
+  // Only used if the renderer never answers (e.g. it crashed).
+  let closeFallback: ReturnType<typeof setTimeout> | undefined
+  win.on('close', (e) => {
+    if (readyToClose) return
+    e.preventDefault()
+    send('prepare-close', null)
+    clearTimeout(closeFallback)
+    closeFallback = setTimeout(() => {
+      readyToClose = true
+      win?.close()
+    }, 10_000)
+  })
+  ipcMain.removeHandler('ready-to-close')
+  ipcMain.handle('ready-to-close', async () => {
+    clearTimeout(closeFallback)
+    readyToClose = true
+    if (busy > 0 || pending.size > 0) {
+      // Finish renders in the background, then quit.
+      win?.hide()
+      await queue
+    }
+    win?.close()
+  })
+  if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else win.loadFile(path.join(__dirname, '../renderer/index.html'))
+}
+
+const send = (channel: string, payload: unknown) => win?.webContents.send(channel, payload)
+
+const publicSettings = (s: StoredSettings = loadSettings()): Settings & Omit<StoredSettings, 'apiKeyEnc' | 'openaiKeyEnc'> => {
+  const { apiKeyEnc: _drop, openaiKeyEnc: _drop2, ...rest } = s
+  return { ...rest, hasApiKey: !!getApiKey(), hasOpenAiKey: !!getOpenAiKey() }
+}
+
+// ---------- render queue (one Photoshop job at a time) ----------
+
+let queue: Promise<unknown> = Promise.resolve()
+let busy = 0
+const pending = new Map<string, ExportRequest & { asShotKelvin?: number }>()
+
+// Generated files referenced by queued or running renders must outlive a regeneration.
+const genInUse = new Map<string, number>()
+const deferredPrune = new Set<string>()
+const holdGen = (r: ExportRequest) => (r.genLayers ?? []).forEach((g) => genInUse.set(g.file, (genInUse.get(g.file) ?? 0) + 1))
+const releaseGen = (r: ExportRequest) => {
+  for (const g of r.genLayers ?? []) {
+    const n = (genInUse.get(g.file) ?? 1) - 1
+    if (n > 0) genInUse.set(g.file, n)
+    else {
+      genInUse.delete(g.file)
+      if (deferredPrune.delete(g.file)) fsp.rm(g.file, { force: true }).catch(() => undefined)
+    }
+  }
+}
+
+function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
+  const already = pending.has(req.photoPath)
+  const replaced = pending.get(req.photoPath)
+  holdGen(req)
+  if (replaced) releaseGen(replaced)
+  pending.set(req.photoPath, req) // newest edits win if the photo is already waiting
+  send('export-status', { photoPath: req.photoPath, state: 'queued' })
+  if (already) return
+  queue = queue.then(async () => {
+    const job = pending.get(req.photoPath)!
+    pending.delete(req.photoPath)
+    send('export-status', { photoPath: job.photoPath, state: 'rendering' })
+    busy++
+    try {
+      const result = await renderWithPhotoshop(job, job.asShotKelvin)
+      send('export-status', { photoPath: job.photoPath, state: result.ok ? 'done' : 'error', ...result })
+    } catch (e) {
+      send('export-status', { photoPath: job.photoPath, state: 'error', error: String(e) })
+    } finally {
+      busy--
+      releaseGen(job)
+    }
+  })
+}
+
+const genStem = (photoPath: string, pinId: string): string => `${path.basename(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
+
+/** Keep only the newest generated file for a pin. */
+async function pruneGen(photoPath: string, pinId: string, keep: string): Promise<void> {
+  const dir = genDirFor(photoPath)
+  const stem = genStem(photoPath, pinId)
+  for (const f of await fsp.readdir(dir).catch(() => [] as string[])) {
+    const file = path.join(dir, f)
+    if (!f.startsWith(stem + '-') || file === keep) continue
+    if (genInUse.has(file)) deferredPrune.add(file)
+    else await fsp.rm(file, { force: true }).catch(() => undefined)
+  }
+}
+
+const newGenFile = (photoPath: string, pinId: string): string =>
+  path.join(genDirFor(photoPath), `${genStem(photoPath, pinId)}-${Date.now()}.png`)
+
+const isInside = (file: string, dir: string): boolean => {
+  const rel = path.relative(path.resolve(dir), path.resolve(file))
+  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+// ---------- IPC ----------
+
+function registerIpc(): void {
+  ipcMain.handle('pick-folder', async () => {
+    const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'], defaultPath: loadSettings().lastFolder })
+    return r.canceled ? null : r.filePaths[0]
+  })
+  ipcMain.handle('pick-files', async () => {
+    const r = await dialog.showOpenDialog(win!, {
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Photos', extensions: SUPPORTED_EXTENSIONS }]
+    })
+    return r.canceled ? [] : r.filePaths
+  })
+  ipcMain.handle('list-paths', async (_e, paths: string[]) => {
+    const entries = await listPaths(paths)
+    if (paths.length === 1) await updateSettings({ lastFolder: paths[0] })
+    return entries
+  })
+  ipcMain.handle('connect-folder', async (_e, folder: string | null) => {
+    watcher?.close()
+    watcher = null
+    if (!folder) return true
+    await updateSettings({ lastFolder: folder })
+    watcher = watchFolder(folder, async () => send('library-changed', await listPaths([folder])))
+    return true
+  })
+  ipcMain.handle('get-preview', async (_e, photoPath: string) => {
+    const p = await getPreview(photoPath)
+    allowedFiles.add(path.resolve(p.file))
+    return { ...p, url: 'aiphoto://file/' + encodeURIComponent(p.file) }
+  })
+  ipcMain.handle('load-edits', (_e, photoPath: string, asShotKelvin?: number) => loadEdits(photoPath, asShotKelvin))
+  ipcMain.handle('save-edits', async (_e, photoPath: string, edits: PhotoEdits, asShotKelvin?: number) => {
+    await saveEdits(photoPath, edits)
+    if (loadSettings().syncLightroom) await syncLightroomSidecar(photoPath, edits, asShotKelvin)
+    return true
+  })
+  // AI_EDITOR_FAKE=1 swaps both AIs for stand-ins, for automated tests without API keys.
+  const fake = process.env.AI_EDITOR_FAKE === '1'
+  ipcMain.handle('interpret', (_e, req: InterpretRequest) =>
+    fake
+      ? {
+          scope: 'local',
+          adjustments: {},
+          explanation: 'Test: painting a red disc.',
+          needsGenerative: true,
+          generative: { kind: 'paint', description: 'Red disc', prompt: 'a red disc', target: 'area', size: 0.2 }
+        }
+      : interpreter.interpret(req)
+  )
+  ipcMain.handle('paint', (_e, req: PaintRequest) =>
+    fake
+      ? { ok: true, png: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' }
+      : paintWithImageAi(req, getOpenAiKey(), loadSettings().imageModel)
+  )
+  ipcMain.handle('save-gen-png', async (_e, photoPath: string, pinId: string, dataUrl: string) => {
+    const file = newGenFile(photoPath, pinId)
+    await fsp.mkdir(path.dirname(file), { recursive: true })
+    await fsp.writeFile(file, Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ''), 'base64'))
+    await pruneGen(photoPath, pinId, file)
+    return file
+  })
+  ipcMain.handle('set-openai-key', async (_e, key: string | null) => {
+    await setOpenAiKey(key)
+    return publicSettings()
+  })
+  ipcMain.handle('gen-url', (_e, photoPath: string, file: string) => {
+    if (!isInside(file, genDirFor(photoPath)) || !existsSync(file)) return null
+    allowedFiles.add(path.resolve(file))
+    return 'aiphoto://file/' + encodeURIComponent(file)
+  })
+  ipcMain.handle('export', (_e, req: Omit<ExportRequest, 'outputDir' | 'formats'> & { asShotKelvin?: number }) => {
+    const genLayers = (req.genLayers ?? []).filter((g) => isInside(g.file, genDirFor(req.photoPath)))
+    enqueueExport({ ...req, genLayers, outputDir: editedDirFor(req.photoPath), formats: loadSettings().formats })
+    return true
+  })
+  ipcMain.handle('get-settings', () => publicSettings(loadSettings()))
+  ipcMain.handle('update-settings', async (_e, patch: Partial<StoredSettings>) => {
+    const { apiKeyEnc: _ignored, openaiKeyEnc: _ignored2, ...safe } = patch
+    return publicSettings(await updateSettings(safe))
+  })
+  ipcMain.handle('set-api-key', async (_e, key: string | null) => {
+    await setApiKey(key)
+    return publicSettings(loadSettings())
+  })
+  // Photos or folders passed on the command line ("Open with AI Photo Editor").
+  ipcMain.handle('initial-paths', () =>
+    process.argv.slice(app.isPackaged ? 1 : 2).filter((a) => !a.startsWith('-') && existsSync(a))
+  )
+  ipcMain.handle('detect-photoshop', () => detectPhotoshop())
+  ipcMain.handle('app-version', () => app.getVersion())
+  ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
+  ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
+}
+
+/**
+ * Updates come from this app's GitHub Releases. A new version downloads in the background and
+ * installs when the app closes (after edits are saved), so nothing is interrupted.
+ */
+function setupAutoUpdate(): void {
+  if (!app.isPackaged) return
+  autoUpdater.autoDownload = true
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.on('update-downloaded', (info) => send('update-ready', { version: info.version }))
+  autoUpdater.on('error', (e) => console.warn('Update check failed', e))
+  const check = () => autoUpdater.checkForUpdates().catch(() => undefined)
+  setTimeout(check, 5_000)
+  setInterval(check, 4 * 60 * 60_000)
+}
+
+app.whenReady().then(() => {
+  // Serve only files the app itself handed out (previews and photos the user opened).
+  protocol.handle('aiphoto', async (request) => {
+    const u = new URL(request.url)
+    const file = path.resolve(decodeURIComponent(u.pathname.replace(/^\//, '')))
+    if (!allowedFiles.has(file)) return new Response('Not allowed', { status: 403 })
+    const res = await net.fetch(pathToFileURL(file).toString())
+    // CORS header so the renderer can read pixels from the preview (canvas getImageData).
+    const headers = new Headers(res.headers)
+    headers.set('Access-Control-Allow-Origin', '*')
+    return new Response(res.body, { status: res.status, headers })
+  })
+  registerIpc()
+  createWindow()
+  setupAutoUpdate()
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('window-all-closed', async () => {
+  watcher?.close()
+  await exiftool.end()
+  if (process.platform !== 'darwin') app.quit()
+})

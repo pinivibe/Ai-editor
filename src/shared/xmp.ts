@@ -1,0 +1,170 @@
+// Camera Raw / Lightroom XMP settings writer.
+//
+// Edits are stored as Camera Raw ("crs:") settings, the same format Lightroom Classic and
+// Photoshop use for raw sidecars. Nothing here touches pixels: Adobe's raw engine renders
+// these settings at full resolution, so quality is never lost.
+
+import type { Adjustments } from './types'
+
+export interface CrsOptions {
+  isRaw: boolean
+  /** As-shot temperature for raw files, used to turn the relative Temperature slider into Kelvin. */
+  asShotKelvin?: number
+}
+
+const round = (v: number, digits = 0): string => {
+  const f = Math.pow(10, digits)
+  const r = Math.round(v * f) / f
+  return (r > 0 ? '+' : '') + r.toFixed(digits)
+}
+
+/**
+ * Relative temperature (-100..+100) -> absolute Kelvin for raw files.
+ * We shift in mireds (perceptually even): +100 = 100 mireds warmer.
+ */
+export function relativeToKelvin(asShotKelvin: number, relative: number): number {
+  const mired = 1e6 / asShotKelvin
+  const shifted = Math.max(20, mired - relative)
+  return Math.round(Math.min(50000, Math.max(2000, 1e6 / shifted)))
+}
+
+/** Map our adjustment model onto Camera Raw setting names and values. */
+export function toCrsSettings(a: Adjustments, opts: CrsOptions): Record<string, string> {
+  const s: Record<string, string> = {
+    ProcessVersion: '15.4',
+    HasSettings: 'True',
+    Exposure2012: round(a.exposure, 2),
+    Contrast2012: round(a.contrast),
+    Highlights2012: round(a.highlights),
+    Shadows2012: round(a.shadows),
+    Whites2012: round(a.whites),
+    Blacks2012: round(a.blacks),
+    Clarity2012: round(a.clarity),
+    Dehaze: round(a.dehaze),
+    Texture: round(a.texture),
+    Vibrance: round(a.vibrance),
+    Saturation: round(a.saturation)
+  }
+  if (opts.isRaw) {
+    if (a.temperature === 0 && a.tint === 0) {
+      s.WhiteBalance = 'As Shot'
+    } else {
+      // Camera Raw needs absolute values for raw white balance.
+      const asShot = opts.asShotKelvin ?? 5500
+      s.WhiteBalance = 'Custom'
+      s.Temperature = String(relativeToKelvin(asShot, a.temperature))
+      s.Tint = round(Math.max(-150, Math.min(150, a.tint * 1.5)))
+    }
+  } else {
+    s.IncrementalTemperature = round(a.temperature)
+    s.IncrementalTint = round(a.tint)
+  }
+  return s
+}
+
+const XMP_HEADER = `<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="AI Photo Editor">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">`
+
+const escapeAttr = (v: string): string => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+
+/** Build a fresh XMP sidecar containing only our settings. */
+export function buildXmp(settings: Record<string, string>): string {
+  const attrs = Object.entries(settings)
+    .map(([k, v]) => `   crs:${k}="${escapeAttr(v)}"`)
+    .join('\n')
+  return `${XMP_HEADER}
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+${attrs}>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+`
+}
+
+/**
+ * Merge our settings into an existing sidecar (e.g. one Lightroom wrote), keeping every
+ * other setting the photographer already has (crop, profile, lens corrections, masks...).
+ * Only works on attribute-style crs settings, which is what Lightroom and Camera Raw write.
+ */
+export function mergeXmp(existing: string, settings: Record<string, string>): string {
+  const descMatch = /<rdf:Description\b[^>]*xmlns:crs="http:\/\/ns\.adobe\.com\/camera-raw-settings\/1\.0\/"[^>]*?(\/?)>/s.exec(existing)
+  if (!descMatch) {
+    // No Camera Raw block: add one inside the existing RDF.
+    const block = buildXmp(settings)
+    const desc = /<rdf:Description[\s\S]*?<\/rdf:Description>/.exec(block)![0]
+    if (existing.includes('</rdf:RDF>')) return existing.replace('</rdf:RDF>', `  ${desc}\n </rdf:RDF>`)
+    return block
+  }
+  let tag = descMatch[0]
+  for (const [k, v] of Object.entries(settings)) {
+    const re = new RegExp(`\\scrs:${k}="[^"]*"`)
+    const attr = ` crs:${k}="${escapeAttr(v)}"`
+    if (re.test(tag)) tag = tag.replace(re, attr)
+    else tag = tag.replace(/\s*(\/?)>$/, `\n   ${attr.trim()}$1>`)
+  }
+  // Switching to "As Shot" must drop stale absolute white balance values.
+  if (settings.WhiteBalance === 'As Shot') tag = tag.replace(/\s+crs:(Temperature|Tint)="[^"]*"/g, '')
+  return existing.slice(0, descMatch.index) + tag + existing.slice(descMatch.index + descMatch[0].length)
+}
+
+/** Combine global adjustments with a pin's local adjustments (local adds on top). */
+export function stackAdjustments(base: Adjustments, extra: Partial<Adjustments>): Adjustments {
+  const out = { ...base }
+  for (const [k, v] of Object.entries(extra) as Array<[keyof Adjustments, number]>) out[k] = (out[k] ?? 0) + v
+  return out
+}
+
+/**
+ * Read the Lightroom/Camera Raw values already in a sidecar, so a photo that was edited in
+ * Lightroom starts from those values instead of being reset to zero.
+ */
+export function parseCrs(xml: string, opts: CrsOptions): Partial<Adjustments> {
+  const get = (name: string): number | undefined => {
+    const m = new RegExp(`crs:${name}="([^"]*)"`).exec(xml) ?? new RegExp(`<crs:${name}>([^<]*)</crs:${name}>`).exec(xml)
+    if (!m) return undefined
+    const v = Number(m[1])
+    return Number.isFinite(v) ? v : undefined
+  }
+  const out: Partial<Adjustments> = {}
+  const map: Array<[keyof Adjustments, string]> = [
+    ['exposure', 'Exposure2012'],
+    ['contrast', 'Contrast2012'],
+    ['highlights', 'Highlights2012'],
+    ['shadows', 'Shadows2012'],
+    ['whites', 'Whites2012'],
+    ['blacks', 'Blacks2012'],
+    ['clarity', 'Clarity2012'],
+    ['dehaze', 'Dehaze'],
+    ['texture', 'Texture'],
+    ['vibrance', 'Vibrance'],
+    ['saturation', 'Saturation']
+  ]
+  for (const [k, n] of map) {
+    const v = get(n)
+    if (v !== undefined) out[k] = v
+  }
+  if (opts.isRaw) {
+    const kelvin = get('Temperature')
+    const wb = (/crs:WhiteBalance="([^"]*)"/.exec(xml) ?? /<crs:WhiteBalance>([^<]*)<\/crs:WhiteBalance>/.exec(xml))?.[1]
+    if (kelvin && wb && wb !== 'As Shot') {
+      const asShot = opts.asShotKelvin ?? 5500
+      out.temperature = Math.round(1e6 / asShot - 1e6 / kelvin)
+      const tint = get('Tint')
+      if (tint !== undefined) out.tint = Math.round(tint / 1.5)
+    }
+  } else {
+    const t = get('IncrementalTemperature')
+    const ti = get('IncrementalTint')
+    if (t !== undefined) out.temperature = t
+    if (ti !== undefined) out.tint = ti
+  }
+  return out
+}
+
+/** Global sliders plus every enabled "whole photo" pin: what Camera Raw should apply everywhere. */
+export function effectiveGlobal(edits: { global: Adjustments; points: Array<{ enabled: boolean; scope: string; adjustments: Partial<Adjustments> }> }): Adjustments {
+  return edits.points
+    .filter((p) => p.enabled && p.scope === 'global')
+    .reduce((acc, p) => stackAdjustments(acc, p.adjustments), { ...edits.global })
+}

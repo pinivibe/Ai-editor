@@ -1,0 +1,60 @@
+{
+  "name": "ai-editor",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Point-and-comment AI photo editor for Windows, powered by Claude and Adobe Camera Raw / Photoshop.",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "dist:win": "electron-vite build && electron-builder --win nsis",
+    "release:win": "electron-vite build && electron-builder --win nsis --publish always"
+  },
+  "build": {
+    "appId": "com.pinivibe.aiphotoeditor",
+    "productName": "AI Photo Editor",
+    "files": [
+      "out/**/*"
+    ],
+    "asarUnpack": [
+      "**/node_modules/exiftool-vendored*/**",
+      "**/node_modules/sharp/**",
+      "**/node_modules/@img/**"
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "pinivibe",
+        "repo": "Ai-editor",
+        "releaseType": "release"
+      }
+    ]
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@huggingface/transformers": "^4.3.2",
+    "electron-updater": "^6.8.11",
+    "exiftool-vendored": "^39.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sharp": "^0.35.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  }
+}

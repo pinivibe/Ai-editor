@@ -1,0 +1,50 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Every build gets its own version so installed apps can tell it's newer.
+      - run: npm version "0.2.${{ github.run_number }}" --no-git-tag-version --allow-same-version
+      # Pull requests: build only. main: publish a GitHub Release, which installed apps update from.
+      - run: npm run dist:win
+        if: github.ref != 'refs/heads/main'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+      - run: npm run release:win
+        if: github.ref == 'refs/heads/main'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Photo-Editor-Setup
+          path: dist/*.exe
+          if-no-files-found: error

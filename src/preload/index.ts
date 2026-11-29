@@ -1,0 +1,85 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+
+export interface AppSettings {
+  hasApiKey: boolean
+  hasOpenAiKey: boolean
+  model: string
+  imageModel: string
+  autoExport: boolean
+  syncLightroom: boolean
+  formats: Array<'psd' | 'tiff' | 'jpeg'>
+  lastFolder?: string
+}
+
+export interface ExportStatus extends Partial<ExportResult> {
+  photoPath: string
+  state: 'queued' | 'rendering' | 'done' | 'error'
+}
+
+const api = {
+  pickFolder: (): Promise<string | null> => ipcRenderer.invoke('pick-folder'),
+  pickFiles: (): Promise<string[]> => ipcRenderer.invoke('pick-files'),
+  listPaths: (paths: string[]): Promise<PhotoEntry[]> => ipcRenderer.invoke('list-paths', paths),
+  connectFolder: (folder: string | null): Promise<boolean> => ipcRenderer.invoke('connect-folder', folder),
+  getPreview: (photoPath: string): Promise<PreviewInfo> => ipcRenderer.invoke('get-preview', photoPath),
+  loadEdits: (photoPath: string, asShotKelvin?: number): Promise<PhotoEdits> => ipcRenderer.invoke('load-edits', photoPath, asShotKelvin),
+  saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
+    ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
+  interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
+  paint: (req: PaintRequest): Promise<PaintResult> => ipcRenderer.invoke('paint', req),
+  saveGenPng: (photoPath: string, pinId: string, dataUrl: string): Promise<string> => ipcRenderer.invoke('save-gen-png', photoPath, pinId, dataUrl),
+  setOpenAiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-openai-key', key),
+  genUrl: (photoPath: string, file: string): Promise<string | null> => ipcRenderer.invoke('gen-url', photoPath, file),
+  exportPhoto: (req: {
+    photoPath: string
+    edits: PhotoEdits
+    layers: ExportRequest['layers']
+    genLayers?: ExportRequest['genLayers']
+    asShotKelvin?: number
+  }): Promise<boolean> =>
+    ipcRenderer.invoke('export', req),
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('get-settings'),
+  updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> => ipcRenderer.invoke('update-settings', patch),
+  setApiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-api-key', key),
+  detectPhotoshop: (): Promise<{ ok: boolean; version?: string; error?: string }> => ipcRenderer.invoke('detect-photoshop'),
+  showInFolder: (p: string): Promise<void> => ipcRenderer.invoke('show-in-folder', p),
+  openPath: (p: string): Promise<string> => ipcRenderer.invoke('open-path', p),
+  initialPaths: (): Promise<string[]> => ipcRenderer.invoke('initial-paths'),
+  pathForFile: (file: File): string => webUtils.getPathForFile(file),
+  onLibraryChanged: (cb: (entries: PhotoEntry[]) => void) => {
+    const h = (_e: unknown, v: PhotoEntry[]) => cb(v)
+    ipcRenderer.on('library-changed', h)
+    return (): void => {
+      ipcRenderer.removeListener('library-changed', h)
+    }
+  },
+  readyToClose: (): Promise<void> => ipcRenderer.invoke('ready-to-close'),
+  onPrepareClose: (cb: () => void) => {
+    const h = () => cb()
+    ipcRenderer.on('prepare-close', h)
+    return (): void => {
+      ipcRenderer.removeListener('prepare-close', h)
+    }
+  },
+  appVersion: (): Promise<string> => ipcRenderer.invoke('app-version'),
+  onUpdateReady: (cb: (v: { version: string }) => void) => {
+    const h = (_e: unknown, v: { version: string }) => cb(v)
+    ipcRenderer.on('update-ready', h)
+    return (): void => {
+      ipcRenderer.removeListener('update-ready', h)
+    }
+  },
+  onExportStatus: (cb: (s: ExportStatus) => void) => {
+    const h = (_e: unknown, v: ExportStatus) => cb(v)
+    ipcRenderer.on('export-status', h)
+    return (): void => {
+      ipcRenderer.removeListener('export-status', h)
+    }
+  }
+}
+
+export type Api = typeof api
+export type { PointEdit }
+
+contextBridge.exposeInMainWorld('api', api)
