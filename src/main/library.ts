@@ -141,9 +141,11 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
     if (parsed.version === 1) {
       // A request that was still running when the app closed will never answer: let the
       // photographer send it again instead of leaving the pin stuck.
-      parsed.points = parsed.points.map((p) =>
-        p.status === 'thinking' ? { ...p, status: 'error', error: 'The app closed before the AI finished. Send your comment again.' } : p
-      )
+      parsed.points = parsed.points.map((p) => {
+        let q = p.status === 'thinking' ? { ...p, status: 'error' as const, error: 'The app closed before the AI finished. Send your comment again.' } : p
+        if (q.gen?.status === 'working') q = { ...q, gen: { ...q.gen, status: 'error', error: 'The app closed before the image AI finished. Try again.' } }
+        return q
+      })
       return parsed
     }
   } catch {

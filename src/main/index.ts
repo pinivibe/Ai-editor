@@ -92,8 +92,26 @@ let queue: Promise<unknown> = Promise.resolve()
 let busy = 0
 const pending = new Map<string, ExportRequest & { asShotKelvin?: number }>()
 
+// Generated files referenced by queued or running renders must outlive a regeneration.
+const genInUse = new Map<string, number>()
+const deferredPrune = new Set<string>()
+const holdGen = (r: ExportRequest) => (r.genLayers ?? []).forEach((g) => genInUse.set(g.file, (genInUse.get(g.file) ?? 0) + 1))
+const releaseGen = (r: ExportRequest) => {
+  for (const g of r.genLayers ?? []) {
+    const n = (genInUse.get(g.file) ?? 1) - 1
+    if (n > 0) genInUse.set(g.file, n)
+    else {
+      genInUse.delete(g.file)
+      if (deferredPrune.delete(g.file)) fsp.rm(g.file, { force: true }).catch(() => undefined)
+    }
+  }
+}
+
 function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
   const already = pending.has(req.photoPath)
+  const replaced = pending.get(req.photoPath)
+  holdGen(req)
+  if (replaced) releaseGen(replaced)
   pending.set(req.photoPath, req) // newest edits win if the photo is already waiting
   send('export-status', { photoPath: req.photoPath, state: 'queued' })
   if (already) return
@@ -109,6 +127,7 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
       send('export-status', { photoPath: job.photoPath, state: 'error', error: String(e) })
     } finally {
       busy--
+      releaseGen(job)
     }
   })
 }
@@ -120,7 +139,10 @@ async function pruneGen(photoPath: string, pinId: string, keep: string): Promise
   const dir = genDirFor(photoPath)
   const stem = genStem(photoPath, pinId)
   for (const f of await fsp.readdir(dir).catch(() => [] as string[])) {
-    if (f.startsWith(stem + '-') && path.join(dir, f) !== keep) await fsp.rm(path.join(dir, f), { force: true }).catch(() => undefined)
+    const file = path.join(dir, f)
+    if (!f.startsWith(stem + '-') || file === keep) continue
+    if (genInUse.has(file)) deferredPrune.add(file)
+    else await fsp.rm(file, { force: true }).catch(() => undefined)
   }
 }
 
