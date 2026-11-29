@@ -15,7 +15,7 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { adjustGenImage, areaMask, compositePaint, growMask, lookDelta, preparePaintCrop } from './generative'
+import { adjustGenImage, areaMask, compositePaint, growMask, lookDelta, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
@@ -497,7 +497,21 @@ export default function App() {
         // The patch is painted with the current whole-photo look baked in; later slider changes
         // are applied to it as a difference from these values (see genLook).
         const baked = effectiveGlobal(e)
-        const crop = await preparePaintCrop(info.url, area, W, H, baked)
+        // Show the image AI the photo as it looks now: other pins' local adjustments and
+        // generated patches included (only this pin's own previous patch left out).
+        const raw = masksByPath.current.get(path)
+        const local: PreviewLayer[] = []
+        const overlays: PaintOverlay[] = []
+        for (const p of e.points) {
+          if (!p.enabled || p.id === pinId) continue
+          const m = raw?.get(p.id)
+          if (p.scope === 'local' && m) local.push({ adjustments: p.adjustments, mask: featherMask(m, W, H, p.feather) })
+          if (p.gen?.status === 'ready' && p.gen.file) {
+            const url = await api.genUrl(path, p.gen.file)
+            if (url) overlays.push({ url, delta: lookDelta(baked, p.gen.baked) })
+          }
+        }
+        const crop = await preparePaintCrop(info.url, area, W, H, baked, local, overlays)
         const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')

@@ -4,7 +4,7 @@
 // outside its area untouched.
 
 import { ZERO_ADJUSTMENTS, type Adjustments } from '@shared/types'
-import { renderPreview } from '@shared/preview'
+import { renderPreview, type PreviewLayer } from '@shared/preview'
 import { featherMask, loadImage } from './imageUtils'
 
 /** Soft-edged round area centred on (x, y), `diameter` as a fraction of the long edge. */
@@ -58,16 +58,26 @@ export interface PaintCrop {
   height: number
 }
 
+/** A generated patch already on the photo: full-frame transparent image, plus any look change to apply. */
+export interface PaintOverlay {
+  url: string
+  delta: Partial<Adjustments> | null
+}
+
 /**
  * Cut a crop around the area (with context so the image model matches light and perspective),
- * at up to 1536 px, with the global look applied so the patch matches the edited photo.
+ * at up to 1536 px, showing the photo as it currently looks: the global look, the local
+ * adjustments (masks at mw x mh) and the other generated patches. The new patch then
+ * continues earlier work instead of painting over it with the unedited photo.
  */
 export async function preparePaintCrop(
   photoUrl: string,
   mask: Float32Array,
   mw: number,
   mh: number,
-  global: Adjustments
+  global: Adjustments,
+  local: PreviewLayer[] = [],
+  overlays: PaintOverlay[] = []
 ): Promise<PaintCrop> {
   const b = maskBounds(mask, mw, mh)
   if (!b) throw new Error('The selected area is empty.')
@@ -98,15 +108,47 @@ export async function preparePaintCrop(
   const ctx = c.getContext('2d')!
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(src, sx, sy, cw, ch, 0, 0, W, H)
-  const id = ctx.getImageData(0, 0, W, H)
-  renderPreview(id.data, [{ adjustments: global }])
-  ctx.putImageData(id, 0, 0)
-  const imagePng = c.toDataURL('image/png')
-
   const u0 = sx / sw
   const v0 = sy / sh
   const u1 = (sx + cw) / sw
   const v1 = (sy + ch) / sh
+  // Nearest sample of an mw x mh mask at each crop pixel.
+  const sampleMask = (m: Float32Array): Float32Array => {
+    const out = new Float32Array(W * H)
+    for (let j = 0; j < H; j++) {
+      const my = Math.min(mh - 1, Math.floor((v0 + ((j + 0.5) / H) * (v1 - v0)) * mh))
+      for (let i = 0; i < W; i++) {
+        const mx = Math.min(mw - 1, Math.floor((u0 + ((i + 0.5) / W) * (u1 - u0)) * mw))
+        out[j * W + i] = m[my * mw + mx]
+      }
+    }
+    return out
+  }
+  const id = ctx.getImageData(0, 0, W, H)
+  renderPreview(id.data, [
+    { adjustments: global },
+    ...local.map((l) => ({ adjustments: l.adjustments, mask: l.mask ? sampleMask(l.mask) : undefined }))
+  ])
+  ctx.putImageData(id, 0, 0)
+  for (const o of overlays) {
+    const img = await loadImage(o.url)
+    const oc = document.createElement('canvas')
+    oc.width = W
+    oc.height = H
+    const octx = oc.getContext('2d')!
+    octx.imageSmoothingQuality = 'high'
+    const iw = img.naturalWidth
+    const ih = img.naturalHeight
+    octx.drawImage(img, u0 * iw, v0 * ih, (u1 - u0) * iw, (v1 - v0) * ih, 0, 0, W, H)
+    if (o.delta) {
+      const od = octx.getImageData(0, 0, W, H)
+      renderPreview(od.data, [{ adjustments: o.delta }])
+      octx.putImageData(od, 0, 0)
+    }
+    ctx.drawImage(oc, 0, 0)
+  }
+  const imagePng = c.toDataURL('image/png')
+
   // Mask: transparent where the model should paint.
   const m = document.createElement('canvas')
   m.width = W
