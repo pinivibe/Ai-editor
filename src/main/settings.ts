@@ -1,9 +1,10 @@
 // App settings. The API key is encrypted with the Windows user account (DPAPI via safeStorage).
 
 import { app, safeStorage } from 'electron'
-import { promises as fs, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { DEFAULT_MODEL } from './claude'
+import { writeAtomic } from './library'
 
 export interface StoredSettings {
   apiKeyEnc?: string
@@ -39,9 +40,11 @@ export function loadSettings(): StoredSettings {
 
 export async function updateSettings(patch: Partial<StoredSettings>): Promise<StoredSettings> {
   cache = { ...loadSettings(), ...patch }
-  await fs.mkdir(path.dirname(file()), { recursive: true })
-  await fs.writeFile(file(), JSON.stringify(cache, null, 2), 'utf8')
-  return cache
+  const snapshot = cache
+  // Queued and atomic: overlapping updates (e.g. typing in a field) can't interleave or leave a
+  // half-written file that would reset settings and lose the saved API key.
+  await writeAtomic(file(), JSON.stringify(snapshot, null, 2))
+  return snapshot
 }
 
 export async function setApiKey(key: string | null): Promise<void> {
