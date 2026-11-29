@@ -4,6 +4,7 @@
 // rendered files go to `<folder>/edited/`, and (optionally) Camera Raw settings are merged
 // into the raw file's `.xmp` sidecar so Lightroom picks the edits up.
 
+import { DEFAULT_BLEND } from '@shared/types'
 import { promises as fs, existsSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -144,6 +145,8 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
       parsed.points = parsed.points.map((p) => {
         let q = p.status === 'thinking' ? { ...p, status: 'error' as const, error: 'The app closed before the AI finished. Send your comment again.' } : p
         if (q.gen?.status === 'working') q = { ...q, gen: { ...q.gen, status: 'error', error: 'The app closed before the image AI finished. Try again.' } }
+        // Older versions used tight edges (0.4% / 2%) that left visible boundaries.
+        if (q.feather === 0.004 || q.feather === 0.02) q = { ...q, feather: DEFAULT_BLEND }
         return q
       })
       return parsed

@@ -5,7 +5,7 @@
 
 import { ZERO_ADJUSTMENTS, type Adjustments, type PointEdit } from '@shared/types'
 import { renderPreview, type PreviewLayer } from '@shared/preview'
-import { featherMask, loadImage, resampleMask } from './imageUtils'
+import { blendMask, featherMask, loadImage, resampleMask } from './imageUtils'
 
 /** Soft-edged round area centred on (x, y), `diameter` as a fraction of the long edge. */
 export function areaMask(w: number, h: number, x: number, y: number, diameter: number): Float32Array {
@@ -190,8 +190,9 @@ export async function compositePaint(
   const pctx = patch.getContext('2d')!
   pctx.imageSmoothingQuality = 'high'
   pctx.drawImage(painted, 0, 0, pw, ph)
-  // Keep only the area, with a soft edge.
-  const soft = featherMask(mask, mw, mh, 0.004)
+  // Keep the area, fading out into the image AI's version of the surroundings so the patch's
+  // light and colour melt into the photo instead of ending at a visible edge.
+  const soft = blendMask(mask, mw, mh, 0.02)
   const mc = document.createElement('canvas')
   mc.width = mw
   mc.height = mh

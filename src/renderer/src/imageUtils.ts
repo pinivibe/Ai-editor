@@ -75,6 +75,44 @@ export function featherMask(mask: Float32Array, w: number, h: number, featherFra
 }
 
 /**
+ * Draw a mask so the edit blends into a wider area: full strength inside the selection, then a
+ * smooth fade out over `blend` (fraction of the long edge), instead of stopping at the edge.
+ * Done on the GPU: twice a wide blur added together (1 at the edge, fading outward), lightened
+ * with a slightly softened copy of the selection itself.
+ */
+function drawBlend(ctx: CanvasRenderingContext2D, src: CanvasImageSource, w: number, h: number, blend: number): void {
+  const long = Math.max(w, h)
+  ctx.fillStyle = '#000'
+  ctx.fillRect(0, 0, w, h)
+  const r = blend * long
+  if (r >= 0.5) {
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.filter = `blur(${r.toFixed(1)}px)`
+    ctx.drawImage(src, 0, 0, w, h)
+    ctx.drawImage(src, 0, 0, w, h)
+  }
+  ctx.globalCompositeOperation = 'lighten'
+  ctx.filter = `blur(${Math.max(0.5, Math.min(r, 0.002 * long)).toFixed(1)}px)`
+  ctx.drawImage(src, 0, 0, w, h)
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.filter = 'none'
+}
+
+/** Mask with a soft fade into its surroundings (see drawBlend), same size. */
+export function blendMask(mask: Float32Array, w: number, h: number, blend: number): Float32Array {
+  const src = maskToCanvas(mask, w, h)
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')!
+  drawBlend(ctx, src, w, h, blend)
+  const d = ctx.getImageData(0, 0, w, h).data
+  const out = new Float32Array(w * h)
+  for (let i = 0; i < out.length; i++) out[i] = d[i * 4] / 255
+  return out
+}
+
+/**
  * Upscale a preview-resolution mask for the full-quality export. The blur is applied at the
  * target size so edges stay smooth instead of blocky. Photoshop resizes to the exact pixel
  * size of the raw render if it differs.
@@ -90,9 +128,7 @@ export async function exportMaskPng(maskPng: string, featherFrac: number, fullW:
   c.height = h
   const ctx = c.getContext('2d')!
   ctx.imageSmoothingQuality = 'high'
-  const radius = Math.max(1, featherFrac * Math.max(w, h))
-  ctx.filter = `blur(${radius.toFixed(1)}px)`
-  ctx.drawImage(img, 0, 0, w, h)
+  drawBlend(ctx, img, w, h, featherFrac)
   return c.toDataURL('image/png')
 }
 

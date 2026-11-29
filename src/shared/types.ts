@@ -21,6 +21,9 @@ export interface Adjustments {
   texture: number
 }
 
+/** Default blend for new pins: wide enough that a local fix melts into the area around it. */
+export const DEFAULT_BLEND = 0.04
+
 export type AdjustmentKey = keyof Adjustments
 
 export const ADJUSTMENT_RANGES: Record<AdjustmentKey, { min: number; max: number; step: number; label: string }> = {
@@ -89,7 +92,10 @@ export interface PointEdit {
   adjustments: Partial<Adjustments>
   /** Grayscale PNG mask (data URL) at preview resolution, white = selected. */
   maskPng?: string
-  /** Feather radius as a fraction of the image's long edge. */
+  /**
+   * How far the edit blends out into its surroundings, as a fraction of the image's long edge
+   * (full strength inside the selection, fading to nothing over this distance; see blendMask).
+   */
   feather: number
   enabled: boolean
   status: 'thinking' | 'applied' | 'error'
