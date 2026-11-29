@@ -36,6 +36,13 @@ jobs:
       - run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+      # Installed apps download the file latest.yml names, so it must match the uploaded file.
+      - name: Check update manifest
+        shell: bash
+        run: |
+          cat dist/latest.yml
+          grep -q "url: AI-Photo-Editor-Setup-0.2.${{ github.run_number }}.exe" dist/latest.yml
+          test -f "dist/AI-Photo-Editor-Setup-0.2.${{ github.run_number }}.exe.blockmap"
       # main: publish a GitHub Release, which installed apps update from. All files go up in one
       # step (electron-builder's own parallel uploads raced creating the release).
       - name: Publish release
@@ -45,7 +52,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           v="v0.2.${{ github.run_number }}"
-          gh release create "$v" dist/*.exe dist/*.exe.blockmap dist/latest.yml \
+          exe="AI-Photo-Editor-Setup-0.2.${{ github.run_number }}.exe"
+          gh release create "$v" "dist/$exe" "dist/$exe.blockmap" dist/latest.yml \
             --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "$v" \
             --notes "Installed apps update to this version automatically."
       - uses: actions/upload-artifact@v4

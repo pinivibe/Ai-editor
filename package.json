@@ -25,6 +25,9 @@
     "win": {
       "target": "nsis"
     },
+    "nsis": {
+      "artifactName": "AI-Photo-Editor-Setup-${version}.${ext}"
+    },
     "publish": [
       {
         "provider": "github",
