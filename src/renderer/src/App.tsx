@@ -543,7 +543,7 @@ export default function App() {
         const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
         // Strict instructions: the image AI changes only what was asked, inside the area.
         const keep =
-          'Change only what is described, and only inside the transparent area of the mask. Keep everything else exactly as it is: do not change any person, face, expression, eyes, hair, skin, pose or clothing, and do not add objects, accessories, text or people that were not asked for. Match the photo\'s light, perspective, grain and focus.'
+          'Change only what is described, and only inside the transparent area of the mask. Keep everything that was not asked for exactly as it is: unless the request itself is about them, do not change any person, face, expression, eyes, hair, skin, pose or clothing, and do not add objects, accessories, text or people that were not asked for. Match the photo\'s light, perspective, grain and focus.'
         const prompt = removing
           ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new. ${keep}`
           : `${g.prompt || g.description}. ${keep}${asked ? ` The photographer's request: "${asked.slice(0, 300)}".` : ''}`
