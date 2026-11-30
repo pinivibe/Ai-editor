@@ -23,6 +23,95 @@ export function areaMask(w: number, h: number, x: number, y: number, diameter: n
   return out
 }
 
+/**
+ * A whole zone of the scene (the sky, water, a wall, the background) found from the click:
+ * colour-similar pixels connected to the click, plus same-coloured gaps (sky between leaves),
+ * kept inside `box` when given. Falls back to the box itself if nothing sensible is found.
+ */
+export async function regionMask(
+  photoUrl: string,
+  w: number,
+  h: number,
+  x: number,
+  y: number,
+  box?: [number, number, number, number]
+): Promise<Float32Array> {
+  const img = await loadImage(photoUrl)
+  const scale = Math.min(1, 640 / Math.max(w, h))
+  const sw = Math.max(8, Math.round(w * scale))
+  const sh = Math.max(8, Math.round(h * scale))
+  const c = document.createElement('canvas')
+  c.width = sw
+  c.height = sh
+  const ctx = c.getContext('2d')!
+  ctx.filter = 'blur(1px)'
+  ctx.drawImage(img, 0, 0, sw, sh)
+  const d = ctx.getImageData(0, 0, sw, sh).data
+  const pad = 0.03
+  const [bl, bt, br, bb] = box ? [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad] : [0, 0, 1, 1]
+  const inBox = (i: number, j: number) => i >= bl * sw && i <= br * sw && j >= bt * sh && j <= bb * sh
+  const dist = (a: number, b: number) => {
+    const dr = d[a * 4] - d[b * 4]
+    const dg = d[a * 4 + 1] - d[b * 4 + 1]
+    const db = d[a * 4 + 2] - d[b * 4 + 2]
+    return Math.sqrt(dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11) * 1.7
+  }
+  const sx = Math.min(sw - 1, Math.max(0, Math.round(x * sw)))
+  const sy = Math.min(sh - 1, Math.max(0, Math.round(y * sh)))
+  const seed = sy * sw + sx
+  const sel = new Uint8Array(sw * sh)
+  // Grow from the click while neighbours change gradually (a sky gradient) and stay near the
+  // seed colour; edges against trees, buildings and people stop it.
+  const queue = [seed]
+  sel[seed] = 1
+  let sum = [0, 0, 0]
+  let n = 0
+  while (queue.length) {
+    const p = queue.pop()!
+    sum = [sum[0] + d[p * 4], sum[1] + d[p * 4 + 1], sum[2] + d[p * 4 + 2]]
+    n++
+    const i = p % sw
+    const j = (p - i) / sw
+    for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const ni = i + di
+      const nj = j + dj
+      if (ni < 0 || nj < 0 || ni >= sw || nj >= sh || !inBox(ni, nj)) continue
+      const q = nj * sw + ni
+      if (sel[q] || dist(p, q) > 10 || dist(seed, q) > 70) continue
+      sel[q] = 1
+      queue.push(q)
+    }
+  }
+  // Same-coloured pixels inside the zone that weren't connected (gaps between branches).
+  const mean = sum.map((v) => v / Math.max(1, n))
+  for (let j = 0; j < sh; j++) {
+    for (let i = 0; i < sw; i++) {
+      const q = j * sw + i
+      if (sel[q] || !inBox(i, j)) continue
+      const dr = d[q * 4] - mean[0]
+      const dg = d[q * 4 + 1] - mean[1]
+      const db = d[q * 4 + 2] - mean[2]
+      if (Math.sqrt(dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11) * 1.7 < 18) sel[q] = 1
+    }
+  }
+  let small = new Float32Array(sw * sh)
+  let count = 0
+  for (let q = 0; q < sel.length; q++) {
+    small[q] = sel[q]
+    count += sel[q]
+  }
+  if (count < sw * sh * 0.005) {
+    // Nothing coherent: use the zone Claude outlined, or a round area at the click.
+    if (!box) return areaMask(w, h, x, y, 0.3)
+    small = new Float32Array(sw * sh)
+    for (let j = 0; j < sh; j++) for (let i = 0; i < sw; i++) if (inBox(i, j)) small[j * sw + i] = 1
+  }
+  // Close small holes and smooth the outline, then scale to the working size.
+  const closed = featherMask(small, sw, sh, 0.006)
+  for (let q = 0; q < closed.length; q++) closed[q] = closed[q] > 0.35 ? 1 : 0
+  return resampleMask(closed, sw, sh, w, h)
+}
+
 /** Grow a mask by roughly `frac` of the long edge (so edges and shadows are included). */
 export function growMask(mask: Float32Array, w: number, h: number, frac: number): Float32Array {
   const blurred = featherMask(mask, w, h, frac)
@@ -245,7 +334,13 @@ export async function matchToPhoto(crop: PaintCrop, painted: HTMLImageElement, m
     const o = i * 4
     // Box-Muller luminance grain.
     const g = grain > 0.3 ? grain * Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random()) : 0
-    for (let ch = 0; ch < 3; ch++) id.data[o + ch] = enough ? P[o + ch] * gain[ch] + offset[ch] + g : P[o + ch] + g
+    // Where the image AI left pixels transparent (or partly), the photo shows through instead
+    // of black.
+    const a = P[o + 3] / 255
+    for (let ch = 0; ch < 3; ch++) {
+      const v = enough ? P[o + ch] * gain[ch] + offset[ch] + g : P[o + ch] + g
+      id.data[o + ch] = v * a + O[o + ch] * (1 - a)
+    }
     id.data[o + 3] = 255
   }
   ctx.putImageData(id, 0, 0)
@@ -275,7 +370,7 @@ export async function compositePaint(
   pctx.drawImage(painted, 0, 0, pw, ph)
   // Keep the area, fading out into the image AI's version of the surroundings so the patch's
   // light and colour melt into the photo instead of ending at a visible edge.
-  const soft = blendMask(mask, mw, mh, 0.02)
+  const soft = blendMask(mask, mw, mh, 0.01)
   const mc = document.createElement('canvas')
   mc.width = mw
   mc.height = mh

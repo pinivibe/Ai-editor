@@ -20,7 +20,7 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { adjustGenImage, areaMask, compositePaint, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
+import { adjustGenImage, areaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
@@ -527,11 +527,21 @@ export default function App() {
         const removing = g.kind === 'remove'
         if (removing && !mask) throw new Error('This pin has no selection to remove.')
         // Removals grow the selection a little so edges and shadows go too.
+        // The area to paint: a whole zone (sky, water...) grown from the click, the selected
+        // object, or a round area for something new.
         const area =
-          !removing && (g.target === 'area' || !mask) ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15) : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+          !removing && g.target === 'region'
+            ? await regionMask(info.url, W, H, pin.x, pin.y, g.box)
+            : !removing && (g.target === 'area' || !mask)
+              ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15)
+              : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+        const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
+        // Strict instructions: the image AI changes only what was asked, inside the area.
+        const keep =
+          'Change only what is described, and only inside the transparent area of the mask. Keep everything else exactly as it is: do not change any person, face, expression, eyes, hair, skin, pose or clothing, and do not add objects, accessories, text or people that were not asked for. Match the photo\'s light, perspective, grain and focus.'
         const prompt = removing
-          ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new.`
-          : g.prompt || g.description
+          ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new. ${keep}`
+          : `${g.prompt || g.description}. ${keep}${asked ? ` The photographer's request: "${asked.slice(0, 300)}".` : ''}`
         // The patch is painted with the current whole-photo look baked in; later slider changes
         // are applied to it as a difference from these values (see genLook).
         const baked = effectiveGlobal(e)

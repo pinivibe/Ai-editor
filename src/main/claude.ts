@@ -44,11 +44,18 @@ const ResultSchema = z.object({
       prompt: z
         .string()
         .describe(
-          'For kind "paint": what should appear in the painted area, written for a photorealistic image model, matching the photo\'s light, perspective, grain and focus, e.g. "a real glossy yellow sun-shaped vinyl sticker stuck flat on the weathered bark, soft overcast daylight, slight shadow at its edge". Empty string for "remove".'
+          'For kind "paint": ONLY the requested change, never people or things the photographer didn\'t ask about. What should appear in the painted area, written for a photorealistic image model, matching the photo\'s light, perspective, grain and focus, e.g. "a real glossy yellow sun-shaped vinyl sticker stuck flat on the weathered bark, soft overcast daylight, slight shadow at its edge". Empty string for "remove".'
         ),
       target: z
-        .enum(['object', 'area'])
-        .describe('For kind "paint": object = repaint the thing the click selected (replace it); area = a round area centred on the click (add something new there).'),
+        .enum(['object', 'area', 'region'])
+        .describe(
+          'For kind "paint": object = repaint exactly the thing the click selected (replace that one object); area = a round area centred on the click (add something new there); region = a whole surface or zone of the scene such as the sky, water, a wall, the grass or the background, found from the click and limited by "box".'
+        ),
+      box: z
+        .array(z.number())
+        .describe(
+          'For target "region" (and "remove" of a large zone): the zone to change as [left, top, right, bottom], fractions 0-1 of the photo width/height, generous enough to cover all of it (e.g. the whole sky down to the treeline). Empty array otherwise.'
+        ),
       size: z
         .number()
         .describe('For "paint" with target "area": diameter of the area as a fraction of the photo\'s long edge, big enough for the new thing plus a little margin, typically 0.08-0.4. Otherwise 0.')
@@ -56,6 +63,13 @@ const ResultSchema = z.object({
     .nullable()
     .describe('Required when needs_generative is true; null otherwise.')
 })
+
+/** A [left, top, right, bottom] box in 0-1 coordinates, or undefined. */
+function validBox(b: number[] | undefined): [number, number, number, number] | undefined {
+  if (!b || b.length !== 4 || b.some((v) => !Number.isFinite(v))) return undefined
+  const [l, t, r, bt] = b.map((v) => Math.min(1, Math.max(0, v)))
+  return r - l > 0.02 && bt - t > 0.02 ? [l, t, r, bt] : undefined
+}
 
 const SYSTEM = `You are the retouching assistant inside a professional photo editor used by a working photographer.
 The photographer clicks a point on a photo and writes what they want changed there, like leaving a comment.
@@ -70,6 +84,9 @@ How to decide:
 - If the request adds, removes or replaces something, set needs_generative true and fill in "generative". The change becomes its own layer at full resolution and touches nothing outside its area.
   - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
   - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
+  - Do exactly what was asked and nothing more. The prompt describes only the requested change (for "blue sunny sky" it describes only the sky), never people, faces, expressions or accessories. Nothing else in the photo may change.
+  - Pick the target by the size of what changes. Replacing the sky, water, a wall, the background or any other large zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new: "area", sized for just that thing (sunglasses on a face: about the eyes only, never the whole face or person).
+  - Never let a person or face be inside a paint area unless the request is about that person.
   - Keep adjustments at 0 unless part of the request is also tonal. The explanation says what you made.
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
 - Keep the explanation short and concrete, like a colleague: "Pulled the sky down 0.6 stop and added a little dehaze so the clouds hold detail."`
@@ -106,7 +123,7 @@ export class ClaudeInterpreter {
       `Current global sliders (already applied to the photo you see, along with any other pins; this pin's own previous values are not applied in the image): ${JSON.stringify(req.global)}`,
       pin.thread.length > 1 ? `Previous values for this pin (scope ${pin.scope}): ${JSON.stringify(pin.adjustments)}` : '',
       pin.gen
-        ? `Previous generative request for this pin: ${JSON.stringify({ kind: pin.gen.kind, description: pin.gen.description, prompt: pin.gen.prompt, target: pin.gen.target, size: pin.gen.size })}`
+        ? `Previous generative request for this pin: ${JSON.stringify({ kind: pin.gen.kind, description: pin.gen.description, prompt: pin.gen.prompt, target: pin.gen.target, size: pin.gen.size, box: pin.gen.box })}`
         : '',
       history ? `Conversation on this pin so far:\n${history}` : '',
       `Photographer's comment: "${latest}"`
@@ -161,7 +178,8 @@ export class ClaudeInterpreter {
               description: parsed.generative.description.trim() || 'Generated',
               prompt: parsed.generative.kind === 'paint' ? parsed.generative.prompt.trim() : undefined,
               target: parsed.generative.kind === 'paint' ? parsed.generative.target : undefined,
-              size: Math.min(0.8, Math.max(0.02, parsed.generative.size || 0.15))
+              size: Math.min(0.8, Math.max(0.02, parsed.generative.size || 0.15)),
+              box: validBox(parsed.generative.box)
             }
           : undefined
     }

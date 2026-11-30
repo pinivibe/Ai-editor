@@ -116,8 +116,13 @@ export interface GenerativeRequest {
   description: string
   /** "paint": what the image model should paint into the area, written for an image generator. */
   prompt?: string
-  /** "paint": object = repaint the thing the click selected; area = a round area at the click. */
-  target?: 'object' | 'area'
+  /**
+   * "paint": object = repaint the thing the click selected; area = a round area at the click;
+   * region = a whole zone (sky, water, wall, background) grown from the click inside `box`.
+   */
+  target?: 'object' | 'area' | 'region'
+  /** "region": the zone as [left, top, right, bottom], fractions of the photo. */
+  box?: [number, number, number, number]
   /** "paint" with target "area": diameter of the area as a fraction of the long edge. */
   size?: number
 }
