@@ -573,6 +573,7 @@ export default function App() {
       setShowOriginal(false)
       bumpQuality()
       mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
+      if (currentPath.current !== ctx.path && autoExportRef.current) exportPhotoRef.current(ctx.path, true).catch(() => undefined)
       flash(res.explanation || 'Colour corrected.')
     } catch (err) {
       flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
@@ -870,13 +871,15 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
-      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
+      const typing = (t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range') || t.tagName === 'TEXTAREA'
       const mod = e.ctrlKey || e.metaKey
-      if (mod && current && (e.key === 'z' || e.key === 'Z' || e.key === 'y' || e.key === 'Y')) {
+      // Undo / redo work everywhere except while typing (sliders included).
+      if (!typing && mod && current && (e.key === 'z' || e.key === 'Z' || e.key === 'y' || e.key === 'Y')) {
         e.preventDefault()
         stepHistory(current.path, e.key.toLowerCase() === 'y' || e.shiftKey ? 'redo' : 'undo')
         return
       }
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
         if (index < photos.length - 1) openIndex(index + 1)
