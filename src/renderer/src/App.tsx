@@ -148,6 +148,7 @@ export default function App() {
 
   // Undo / redo per photo (see shared/history).
   const historyByPath = useRef(new Map<string, EditHistory>())
+  const historyEpoch = useRef(0)
   const [historyTick, setHistoryTick] = useState(0)
 
   /** The one way edits change: updates memory, records undo, marks dirty and autosaves. */
@@ -179,7 +180,11 @@ export default function App() {
       if (!r) return
       historyByPath.current.set(path, r.h)
       setHistoryTick((t) => t + 1)
-      const next = { ...r.edits, updatedAt: now() }
+      // Answers still on their way belong to the state being left: drop them.
+      historyEpoch.current++
+      // Camera Raw keys ever written stay listed, so autosave can take them out of the sidecar.
+      const crsHistory = [...new Set([...(cur.crsHistory ?? []), ...Object.keys(cur.crs ?? {}), ...(r.edits.crsHistory ?? [])])]
+      const next = { ...r.edits, crsHistory: crsHistory.length ? crsHistory : undefined, updatedAt: now() }
       editsByPath.current.set(path, next)
       dirty.current.add(path)
       // Pins brought back need their selection masks again.
@@ -494,6 +499,7 @@ export default function App() {
       const pin = e?.points.find((p) => p.id === pinId)
       const ctx = loaded && loaded.path === path ? loaded : null
       if (!e || !pin || !ctx) return
+      const epoch = historyEpoch.current
       try {
         const mask = masksByPath.current.get(path)?.get(pinId)
         // Show Claude the photo as it currently looks (global sliders and the other pins applied),
@@ -523,6 +529,7 @@ export default function App() {
           pin,
           global: e.global
         })
+        if (historyEpoch.current !== epoch) return
         const gen = res.generative
         updatePin(path, pinId, (p) => ({
           ...p,
@@ -538,6 +545,7 @@ export default function App() {
         // so the edited folder includes this result.
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
       } catch (err) {
+        if (historyEpoch.current !== epoch) return
         const msg = String(err).replace(/^Error: (Error invoking remote method '\w+': )?(Error: )?/, '')
         updatePin(path, pinId, (p) => ({ ...p, status: 'error', error: msg }))
       }
@@ -580,7 +588,8 @@ export default function App() {
     async (path: string, pinId: string) => {
       const rev = (genRevision.current.get(pinId) ?? 0) + 1
       genRevision.current.set(pinId, rev)
-      const superseded = () => genRevision.current.get(pinId) !== rev
+      const epoch = historyEpoch.current
+      const superseded = () => genRevision.current.get(pinId) !== rev || historyEpoch.current !== epoch
       const e = editsByPath.current.get(path)
       const pin = e?.points.find((p) => p.id === pinId)
       const info = infoByPath.current.get(path)
