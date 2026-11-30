@@ -145,3 +145,8 @@ input[type='range']::-webkit-slider-thumb { -webkit-appearance: none; width: 12p
 .gen-box { margin: 0 0 12px; padding: 10px; border: 1px solid var(--border, #333); border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
 .gen-title { font-size: 13px; }
 .gen-box .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.templates select { width: 100%; margin-bottom: 6px; }
+.template-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.template-name { display: flex; gap: 6px; margin-bottom: 6px; }
+.template-name input { flex: 1; min-width: 0; }
+.small-text { font-size: 12px; margin: 4px 0; }

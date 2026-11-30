@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { StyleTemplate } from '../shared/templates'
 import type { ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
@@ -18,6 +19,11 @@ export interface ExportStatus extends Partial<ExportResult> {
 }
 
 const api = {
+  listTemplates: (): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-list'),
+  saveTemplate: (t: Omit<StyleTemplate, 'id' | 'createdAt'> & { id?: string }): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-save', t),
+  deleteTemplate: (id: string): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-delete', id),
+  importTemplates: (): Promise<{ list: StyleTemplate[]; added: number; errors: string[] }> => ipcRenderer.invoke('templates-import'),
+  exportTemplate: (id: string): Promise<string | null> => ipcRenderer.invoke('templates-export', id),
   pickFolder: (): Promise<string | null> => ipcRenderer.invoke('pick-folder'),
   pickFiles: (): Promise<string[]> => ipcRenderer.invoke('pick-files'),
   listPaths: (paths: string[]): Promise<PhotoEntry[]> => ipcRenderer.invoke('list-paths', paths),

@@ -20,6 +20,7 @@ import {
 } from './library'
 import { detectPhotoshop, renderWithPhotoshop } from './photoshop'
 import { paintWithImageAi } from './imageAi'
+import { deleteTemplate, exportTemplate, importTemplates, listTemplates, saveTemplate } from './templates'
 import { promises as fsp } from 'node:fs'
 import { getApiKey, getOpenAiKey, loadSettings, setApiKey, setOpenAiKey, updateSettings, type StoredSettings } from './settings'
 
@@ -246,6 +247,11 @@ function registerIpc(): void {
   )
   ipcMain.handle('detect-photoshop', () => detectPhotoshop())
   ipcMain.handle('app-version', () => app.getVersion())
+  ipcMain.handle('templates-list', () => listTemplates())
+  ipcMain.handle('templates-save', (_e, t: Parameters<typeof saveTemplate>[0]) => saveTemplate(t))
+  ipcMain.handle('templates-delete', (_e, id: string) => deleteTemplate(id))
+  ipcMain.handle('templates-import', () => importTemplates(win!))
+  ipcMain.handle('templates-export', (_e, id: string) => exportTemplate(win!, id))
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
 }
