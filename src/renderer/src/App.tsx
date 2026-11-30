@@ -20,7 +20,7 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { adjustGenImage, areaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
+import { adjustGenImage, areaMask, boxAreaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
@@ -532,9 +532,14 @@ export default function App() {
         const area =
           !removing && g.target === 'region'
             ? await regionMask(info.url, W, H, pin.x, pin.y, g.box)
-            : !removing && (g.target === 'area' || !mask)
-              ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15)
-              : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+            : !removing && g.box && g.target !== 'object'
+              ? boxAreaMask(W, H, g.box)
+              : !removing && (g.target === 'area' || !mask)
+                ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15)
+                : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+        // Adding something (sunglasses, a hat, a sticker): only pixels that really changed are
+        // kept, so a face or anything else the image AI re-drew around it stays the original.
+        const addOnly = !removing && g.target !== 'region' && g.target !== 'object'
         const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
         // Strict instructions: the image AI changes only what was asked, inside the area.
         const keep =
@@ -571,7 +576,7 @@ export default function App() {
         const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
-        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH)
+        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly)
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
         updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined } } : p))

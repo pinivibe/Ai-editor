@@ -24,6 +24,92 @@ export function areaMask(w: number, h: number, x: number, y: number, diameter: n
 }
 
 /**
+ * Soft-edged ellipse filling `box` ([left, top, right, bottom] fractions): where a new thing
+ * goes, sized to it (sunglasses: over the eyes only), so nothing around it is repainted.
+ */
+export function boxAreaMask(w: number, h: number, box: [number, number, number, number]): Float32Array {
+  const out = new Float32Array(w * h)
+  const cx = ((box[0] + box[2]) / 2) * w
+  const cy = ((box[1] + box[3]) / 2) * h
+  // A little margin so the thing's edges and shadow fit; the ellipse inscribed in the box.
+  const rx = Math.max(2, ((box[2] - box[0]) / 2) * w * 1.15)
+  const ry = Math.max(2, ((box[3] - box[1]) / 2) * h * 1.15)
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      const d = Math.hypot((i - cx) / rx, (j - cy) / ry)
+      out[j * w + i] = d <= 0.85 ? 1 : d >= 1 ? 0 : (1 - d) / 0.15
+    }
+  }
+  return out
+}
+
+/**
+ * Where the painted crop really differs from the photo (0-1 per pixel). Used for additions so
+ * only the new thing itself lands on the photo: anything the image AI merely re-drew (a face
+ * next to the new sunglasses, skin, hair) stays the original pixels.
+ */
+export function changedMask(orig: Uint8ClampedArray, painted: Uint8ClampedArray, w: number, h: number): Float32Array {
+  const diff = new Float32Array(w * h)
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4
+    diff[i] = Math.max(Math.abs(painted[o] - orig[o]), Math.abs(painted[o + 1] - orig[o + 1]), Math.abs(painted[o + 2] - orig[o + 2]))
+  }
+  // Average over 5x5 so grain and re-drawn texture don't count, then threshold softly.
+  const r = 2
+  const avg = boxBlur(diff, w, h, r)
+  const lo = 16
+  const hi = 36
+  const keep = new Float32Array(w * h)
+  for (let i = 0; i < keep.length; i++) {
+    const t = Math.min(1, Math.max(0, (avg[i] - lo) / (hi - lo)))
+    keep[i] = t * t * (3 - 2 * t)
+  }
+  // Grow a little (whole object, its edges and soft shadow), close small holes, soften.
+  const grown = maxFilter(keep, w, h, Math.max(2, Math.round(Math.max(w, h) * 0.006)))
+  return boxBlur(grown, w, h, Math.max(1, Math.round(Math.max(w, h) * 0.004)))
+}
+
+function boxBlur(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(w * h)
+  const out = new Float32Array(w * h)
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      let s = 0, n = 0
+      for (let k = Math.max(0, i - r); k <= Math.min(w - 1, i + r); k++) { s += src[j * w + k]; n++ }
+      tmp[j * w + i] = s / n
+    }
+  }
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      let s = 0, n = 0
+      for (let k = Math.max(0, j - r); k <= Math.min(h - 1, j + r); k++) { s += tmp[k * w + i]; n++ }
+      out[j * w + i] = s / n
+    }
+  }
+  return out
+}
+
+function maxFilter(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(w * h)
+  const out = new Float32Array(w * h)
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      let m = 0
+      for (let k = Math.max(0, i - r); k <= Math.min(w - 1, i + r); k++) m = Math.max(m, src[j * w + k])
+      tmp[j * w + i] = m
+    }
+  }
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      let m = 0
+      for (let k = Math.max(0, j - r); k <= Math.min(h - 1, j + r); k++) m = Math.max(m, tmp[k * w + i])
+      out[j * w + i] = m
+    }
+  }
+  return out
+}
+
+/**
  * A whole zone of the scene (the sky, water, a wall, the background) found from the click:
  * colour-similar pixels connected to the click, plus same-coloured gaps (sky between leaves),
  * kept inside `box` when given. Falls back to the box itself if nothing sensible is found.
@@ -264,7 +350,14 @@ export async function preparePaintCrop(
  * photo is grainier than the painted result, matching grain is added. Without this a patch can
  * be a little off in colour or too clean, so the worked-on area stays noticeable.
  */
-export async function matchToPhoto(crop: PaintCrop, painted: HTMLImageElement, mask: Float32Array, mw: number, mh: number): Promise<HTMLCanvasElement> {
+export async function matchToPhoto(
+  crop: PaintCrop,
+  painted: HTMLImageElement,
+  mask: Float32Array,
+  mw: number,
+  mh: number,
+  changedOnly = false
+): Promise<HTMLCanvasElement> {
   const W = crop.width
   const H = crop.height
   const draw = (img: CanvasImageSource, filter = 'none'): Uint8ClampedArray => {
@@ -330,6 +423,17 @@ export async function matchToPhoto(crop: PaintCrop, painted: HTMLImageElement, m
   c.height = H
   const ctx = c.getContext('2d')!
   const id = ctx.createImageData(W, H)
+  // Colour-matched painted pixels (no grain) to compare with the photo.
+  const matched = new Uint8ClampedArray(W * H * 4)
+  for (let i = 0; i < W * H; i++) {
+    const o = i * 4
+    const a = P[o + 3] / 255
+    for (let ch = 0; ch < 3; ch++) {
+      const v = enough ? Pb[o + ch] * gain[ch] + offset[ch] : Pb[o + ch]
+      matched[o + ch] = v * a + Ob[o + ch] * (1 - a)
+    }
+  }
+  const keep = changedOnly ? changedMask(Ob, matched, W, H) : null
   for (let i = 0; i < W * H; i++) {
     const o = i * 4
     // Box-Muller luminance grain.
@@ -341,7 +445,8 @@ export async function matchToPhoto(crop: PaintCrop, painted: HTMLImageElement, m
       const v = enough ? P[o + ch] * gain[ch] + offset[ch] + g : P[o + ch] + g
       id.data[o + ch] = v * a + O[o + ch] * (1 - a)
     }
-    id.data[o + 3] = 255
+    // Unchanged pixels are left transparent so the original photo shows through untouched.
+    id.data[o + 3] = keep ? Math.round(Math.min(1, keep[i]) * 255) : 255
   }
   ctx.putImageData(id, 0, 0)
   return c
@@ -355,9 +460,10 @@ export async function compositePaint(
   mw: number,
   mh: number,
   fullW: number,
-  fullH: number
+  fullH: number,
+  changedOnly = false
 ): Promise<string> {
-  const painted = await matchToPhoto(crop, await loadImage(paintedPng), mask, mw, mh)
+  const painted = await matchToPhoto(crop, await loadImage(paintedPng), mask, mw, mh, changedOnly)
   const px = Math.round(crop.u0 * fullW)
   const py = Math.round(crop.v0 * fullH)
   const pw = Math.max(1, Math.round((crop.u1 - crop.u0) * fullW))

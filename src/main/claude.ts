@@ -54,7 +54,7 @@ const ResultSchema = z.object({
       box: z
         .array(z.number())
         .describe(
-          'For target "region" (and "remove" of a large zone): the zone to change as [left, top, right, bottom], fractions 0-1 of the photo width/height, generous enough to cover all of it (e.g. the whole sky down to the treeline). Empty array otherwise.'
+          'As [left, top, right, bottom], fractions 0-1 of the photo width/height. For target "region" (and "remove" of a large zone): the whole zone, generous enough to cover all of it (e.g. the whole sky down to the treeline). For target "area": a TIGHT box around exactly where the new thing goes and nothing more (sunglasses: just the eyes from temple to temple, from eyebrows to the top of the nose; a hat: just above the head). Empty array for "object".'
         ),
       size: z
         .number()
@@ -85,7 +85,7 @@ How to decide:
   - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
   - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
   - Do exactly what was asked and nothing more. The prompt describes only the requested change (for "blue sunny sky" it describes only the sky), never people, faces, expressions or accessories. Nothing else in the photo may change.
-  - Pick the target by the size of what changes. Replacing the sky, water, a wall, the background or any other large zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new: "area", sized for just that thing (sunglasses on a face: about the eyes only, never the whole face or person).
+  - Pick the target by the size of what changes. Replacing the sky, water, a wall, the background or any other large zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new, including putting something on a person (sunglasses, a hat, a necklace): "area" with a tight "box" for just that thing, never "object" (that would repaint the whole person). The person's face, eyes, expression and skin are kept pixel for pixel; only the new thing is laid over them.
   - Never let a person or face be inside a paint area unless the request is about that person.
   - Keep adjustments at 0 unless part of the request is also tonal. The explanation says what you made.
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
