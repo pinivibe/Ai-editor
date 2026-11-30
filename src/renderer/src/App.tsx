@@ -20,6 +20,7 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
+import { emptyHistory, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
 import { adjustGenImage, areaMask, boxAreaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
@@ -145,14 +146,54 @@ export default function App() {
     [saveNow]
   )
 
-  /** The one way edits change: updates memory, marks dirty and autosaves. */
+  // Undo / redo per photo (see shared/history).
+  const historyByPath = useRef(new Map<string, EditHistory>())
+  const [historyTick, setHistoryTick] = useState(0)
+
+  /** The one way edits change: updates memory, records undo, marks dirty and autosaves. */
   const mutate = useCallback(
     (path: string, fn: (e: PhotoEdits) => PhotoEdits) => {
       const prev = editsByPath.current.get(path) ?? emptyEdits()
       const next = { ...fn(prev), updatedAt: now() }
+      const h = historyByPath.current.get(path) ?? emptyHistory()
+      const h2 = recordHistory(h, prev, Date.now())
+      if (h2 !== h) {
+        historyByPath.current.set(path, h2)
+        if (h.past.length !== h2.past.length || h.future.length !== h2.future.length) setHistoryTick((t) => t + 1)
+      }
       editsByPath.current.set(path, next)
       dirty.current.add(path)
       if (currentPath.current === path) setEdits(next)
+      persist(path)
+    },
+    [persist]
+  )
+
+  /** Go one step back (or forward) in the photo's edits; the result autosaves like any change. */
+  const stepHistory = useCallback(
+    async (path: string, dir: 'undo' | 'redo') => {
+      const cur = editsByPath.current.get(path)
+      const h = historyByPath.current.get(path)
+      if (!cur || !h) return
+      const r = dir === 'undo' ? undoHistory(h, cur) : redoHistory(h, cur)
+      if (!r) return
+      historyByPath.current.set(path, r.h)
+      setHistoryTick((t) => t + 1)
+      const next = { ...r.edits, updatedAt: now() }
+      editsByPath.current.set(path, next)
+      dirty.current.add(path)
+      // Pins brought back need their selection masks again.
+      const info = infoByPath.current.get(path)
+      const maskMap = masksByPath.current.get(path)
+      if (info && maskMap) {
+        for (const p of next.points) {
+          if (p.maskPng && !maskMap.has(p.id)) maskMap.set(p.id, await pngToMask(p.maskPng, info.workW, info.workH))
+        }
+      }
+      if (currentPath.current === path) {
+        setEdits(next)
+        setSelectedId((id) => (id && next.points.some((p) => p.id === id) ? id : null))
+      }
       persist(path)
     },
     [persist]
@@ -793,6 +834,12 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
+      const mod = e.ctrlKey || e.metaKey
+      if (mod && current && (e.key === 'z' || e.key === 'Z' || e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault()
+        stepHistory(current.path, e.key.toLowerCase() === 'y' || e.shiftKey ? 'redo' : 'undo')
+        return
+      }
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
         if (index < photos.length - 1) openIndex(index + 1)
@@ -896,6 +943,21 @@ export default function App() {
             <span className={`save-state ${saveState}`}>
               {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
             </span>
+            <button
+              onClick={() => stepHistory(current.path, 'undo')}
+              disabled={!ready || !historyByPath.current.get(current.path)?.past.length}
+              title="Undo (Ctrl+Z)"
+              data-tick={historyTick}
+            >
+              Undo
+            </button>
+            <button
+              onClick={() => stepHistory(current.path, 'redo')}
+              disabled={!ready || !historyByPath.current.get(current.path)?.future.length}
+              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+            >
+              Redo
+            </button>
             <button
               className={showOriginal ? 'active' : ''}
               onPointerDown={() => setShowOriginal(true)}
