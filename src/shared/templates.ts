@@ -3,7 +3,7 @@
 // (an AI Photo Editor template file or a Lightroom / Camera Raw .xmp preset).
 
 import { ADJUSTMENT_KEYS, clampAdjustments, type Adjustments } from './types'
-import { parseCrs } from './xmp'
+import { effectiveGlobal, parseCrs } from './xmp'
 
 export interface StyleTemplate {
   id: string
@@ -36,9 +36,20 @@ export function learnStyle(looks: Adjustments[]): Partial<Adjustments> {
   return out
 }
 
-/** A template's values applied over a photo's current whole-photo sliders. */
-export function applyTemplate(global: Adjustments, t: Pick<StyleTemplate, 'adjustments'>): Adjustments {
-  return { ...global, ...clampAdjustments(t.adjustments) }
+/**
+ * The whole-photo sliders that make a photo's look match a template. Templates hold the look
+ * you see (sliders plus any "whole photo" AI pins), so those pins, which stay on the photo, are
+ * subtracted: applying a template saved from this photo leaves it unchanged.
+ */
+export function applyTemplate(edits: Parameters<typeof effectiveGlobal>[0], t: Pick<StyleTemplate, 'adjustments'>): Adjustments {
+  const effective = effectiveGlobal(edits)
+  const target = clampAdjustments(t.adjustments)
+  const out = { ...edits.global }
+  for (const k of Object.keys(target) as Array<keyof Adjustments>) {
+    const fromPins = (effective[k] ?? 0) - (edits.global[k] ?? 0)
+    out[k] = (target[k] ?? 0) - fromPins
+  }
+  return { ...out, ...clampAdjustments(out) }
 }
 
 /** Read a shared template: our own JSON format or a Lightroom / Camera Raw .xmp preset. */

@@ -711,7 +711,7 @@ export default function App() {
       if (all) setTemplateBusy(`Applying “${t.name}” to ${done + 1} of ${paths.length}…`)
       try {
         if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
-        mutate(path, (e) => ({ ...e, global: applyTemplate(e.global, t) }))
+        mutate(path, (e) => ({ ...e, global: applyTemplate(e, t) }))
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
           exportPhotoRef.current(path, true).catch(() => undefined)
