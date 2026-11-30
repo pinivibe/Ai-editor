@@ -6,7 +6,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
-import { ADJUSTMENT_RANGES, clampAdjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
+import { ADJUSTMENT_RANGES, clampAdjustments, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
 
@@ -44,11 +44,18 @@ const ResultSchema = z.object({
       prompt: z
         .string()
         .describe(
-          'For kind "paint": what should appear in the painted area, written for a photorealistic image model, matching the photo\'s light, perspective, grain and focus, e.g. "a real glossy yellow sun-shaped vinyl sticker stuck flat on the weathered bark, soft overcast daylight, slight shadow at its edge". Empty string for "remove".'
+          'For kind "paint": ONLY the requested change, never people or things the photographer didn\'t ask about. What should appear in the painted area, written for a photorealistic image model, matching the photo\'s light, perspective, grain and focus, e.g. "a real glossy yellow sun-shaped vinyl sticker stuck flat on the weathered bark, soft overcast daylight, slight shadow at its edge". Empty string for "remove".'
         ),
       target: z
-        .enum(['object', 'area'])
-        .describe('For kind "paint": object = repaint the thing the click selected (replace it); area = a round area centred on the click (add something new there).'),
+        .enum(['object', 'area', 'region'])
+        .describe(
+          'For kind "paint": object = repaint exactly the thing the click selected (replace that one object); area = a round area centred on the click (add something new there); region = a whole surface or zone of the scene such as the sky, water, a wall, the grass or the background, found from the click and limited by "box".'
+        ),
+      box: z
+        .array(z.number())
+        .describe(
+          'As [left, top, right, bottom], fractions 0-1 of the photo width/height. For target "region" (and "remove" of a large zone): the whole zone, generous enough to cover all of it (e.g. the whole sky down to the treeline). For target "area": a TIGHT box around exactly where the new thing goes and nothing more (sunglasses: just the eyes from temple to temple, from eyebrows to the top of the nose; a hat: just above the head). Empty array for "object".'
+        ),
       size: z
         .number()
         .describe('For "paint" with target "area": diameter of the area as a fraction of the photo\'s long edge, big enough for the new thing plus a little margin, typically 0.08-0.4. Otherwise 0.')
@@ -56,6 +63,13 @@ const ResultSchema = z.object({
     .nullable()
     .describe('Required when needs_generative is true; null otherwise.')
 })
+
+/** A [left, top, right, bottom] box in 0-1 coordinates, or undefined. */
+function validBox(b: number[] | undefined): [number, number, number, number] | undefined {
+  if (!b || b.length !== 4 || b.some((v) => !Number.isFinite(v))) return undefined
+  const [l, t, r, bt] = b.map((v) => Math.min(1, Math.max(0, v)))
+  return r - l > 0.02 && bt - t > 0.02 ? [l, t, r, bt] : undefined
+}
 
 const SYSTEM = `You are the retouching assistant inside a professional photo editor used by a working photographer.
 The photographer clicks a point on a photo and writes what they want changed there, like leaving a comment.
@@ -70,9 +84,33 @@ How to decide:
 - If the request adds, removes or replaces something, set needs_generative true and fill in "generative". The change becomes its own layer at full resolution and touches nothing outside its area.
   - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
   - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
+  - Do exactly what was asked and nothing more. The prompt describes only the requested change (for "blue sunny sky" it describes only the sky), never people, faces, expressions or accessories the photographer did not ask about (when they ask for sunglasses, describe the sunglasses). Nothing else in the photo may change.
+  - Pick the target by the size of what changes. Replacing the sky, water, a wall, the background or any other large zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new, including putting something on a person (sunglasses, a hat, a necklace): "area" with a tight "box" for just that thing, never "object" (that would repaint the whole person). The person's face, eyes, expression and skin are kept pixel for pixel; only the new thing is laid over them.
+  - Never let a person or face be inside a paint area unless the request is about that person.
   - Keep adjustments at 0 unless part of the request is also tonal. The explanation says what you made.
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
 - Keep the explanation short and concrete, like a colleague: "Pulled the sky down 0.6 stop and added a little dehaze so the clouds hold detail."`
+
+const AUTO_SYSTEM = `You are a senior colourist and retoucher doing the first, neutral colour correction of a photograph, the way a top Lightroom / Camera Raw editor would before any creative look is applied. You see the photo exactly as it came out of the camera (no adjustments applied) and you set the whole-photo sliders.
+
+Goals, in order:
+1. White balance: neutral greys and whites, believable light. Keep the mood of the light (golden hour stays warm, blue hour stays cool, candlelight stays warm), only remove colour casts the eye would not see in person (green fluorescent, blue shade, orange tungsten that is too strong). Temperature and tint are relative shifts, usually within -30..+30.
+2. Skin tones: natural, healthy and consistent; no orange, grey, magenta or green skin. If there are people, skin wins over everything else when setting white balance.
+3. Exposure: the subject correctly exposed, midtones open, nothing important crushed or blown. Usually -1..+1 stop.
+4. Tonal range: recover highlight detail (highlights negative) and open shadows (shadows positive) only as much as the photo needs; set whites and blacks so the histogram fills the range without clipping. Keep it natural: no HDR look, no grey haze.
+5. Contrast and presence: modest contrast (-15..+25), clarity and texture usually 0..+15, dehaze only for real haze (0..+20).
+6. Colour: natural, clean colour. Prefer vibrance over saturation; saturation usually -5..+5, vibrance 0..+25. Never neon, never muddy.
+
+Rules:
+- A correction, not a style: someone should look at the result and think it is simply a well-shot photo.
+- If a slider is already right, leave it at 0. Small, precise moves beat big ones.
+- Never ask for anything generative; only the sliders.
+- Explanation: one short sentence for the photographer, in plain words, saying what you corrected (e.g. "Removed the green cast, lifted the shadows and brought back the sky").`
+
+const AutoSchema = z.object({
+  adjustments: AdjustmentSchema,
+  explanation: z.string()
+})
 
 export class ClaudeInterpreter {
   private client: Anthropic | null = null
@@ -88,6 +126,34 @@ export class ClaudeInterpreter {
       this.client = new Anthropic({ apiKey: key })
     }
     return this.client
+  }
+
+  /** A neutral, natural colour correction of the whole photo, as slider values. */
+  async autoCorrect(previewJpeg: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
+    const client = this.ensureClient()
+    const response = await client.beta.messages.parse({
+      model: this.getModel() || DEFAULT_MODEL,
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'medium', format: zodOutputFormat(AutoSchema) },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: AUTO_SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'The photo as shot, with no adjustments:' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
+            { type: 'text', text: 'Colour-correct it. Return the whole-photo slider values.' }
+          ]
+        }
+      ]
+    })
+    if (response.stop_reason === 'refusal') throw new Error('Claude declined to correct this photo.')
+    const parsed = response.parsed_output
+    if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
+    return { adjustments: clampAdjustments(parsed.adjustments), explanation: parsed.explanation }
   }
 
   async interpret(req: InterpretRequest): Promise<InterpretResult> {
@@ -106,7 +172,7 @@ export class ClaudeInterpreter {
       `Current global sliders (already applied to the photo you see, along with any other pins; this pin's own previous values are not applied in the image): ${JSON.stringify(req.global)}`,
       pin.thread.length > 1 ? `Previous values for this pin (scope ${pin.scope}): ${JSON.stringify(pin.adjustments)}` : '',
       pin.gen
-        ? `Previous generative request for this pin: ${JSON.stringify({ kind: pin.gen.kind, description: pin.gen.description, prompt: pin.gen.prompt, target: pin.gen.target, size: pin.gen.size })}`
+        ? `Previous generative request for this pin: ${JSON.stringify({ kind: pin.gen.kind, description: pin.gen.description, prompt: pin.gen.prompt, target: pin.gen.target, size: pin.gen.size, box: pin.gen.box })}`
         : '',
       history ? `Conversation on this pin so far:\n${history}` : '',
       `Photographer's comment: "${latest}"`
@@ -161,7 +227,8 @@ export class ClaudeInterpreter {
               description: parsed.generative.description.trim() || 'Generated',
               prompt: parsed.generative.kind === 'paint' ? parsed.generative.prompt.trim() : undefined,
               target: parsed.generative.kind === 'paint' ? parsed.generative.target : undefined,
-              size: Math.min(0.8, Math.max(0.02, parsed.generative.size || 0.15))
+              size: Math.min(0.8, Math.max(0.02, parsed.generative.size || 0.15)),
+              box: validBox(parsed.generative.box)
             }
           : undefined
     }

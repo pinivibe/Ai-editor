@@ -135,13 +135,22 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
 
 const genStem = (photoPath: string, pinId: string): string => `${path.basename(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
 
-/** Keep only the newest generated file for a pin. */
+/** How many generated versions of a pin are kept, so undo can bring an earlier one back. */
+const GEN_VERSIONS_KEPT = 8
+
+/** Keep only the newest few generated files for a pin. */
 async function pruneGen(photoPath: string, pinId: string, keep: string): Promise<void> {
   const dir = genDirFor(photoPath)
   const stem = genStem(photoPath, pinId)
+  const versions: Array<{ file: string; t: number }> = []
   for (const f of await fsp.readdir(dir).catch(() => [] as string[])) {
     const file = path.join(dir, f)
     if (!f.startsWith(stem + '-') || file === keep) continue
+    const st = await fsp.stat(file).catch(() => null)
+    if (st) versions.push({ file, t: st.mtimeMs })
+  }
+  versions.sort((a, b) => b.t - a.t)
+  for (const { file } of versions.slice(GEN_VERSIONS_KEPT - 1)) {
     if (genInUse.has(file)) deferredPrune.add(file)
     else await fsp.rm(file, { force: true }).catch(() => undefined)
   }
@@ -205,6 +214,11 @@ function registerIpc(): void {
           generative: { kind: 'paint', description: 'Red disc', prompt: 'a red disc', target: 'area', size: 0.2 }
         }
       : interpreter.interpret(req)
+  )
+  ipcMain.handle('auto-correct', (_e, previewJpeg: string) =>
+    fake
+      ? { adjustments: { exposure: 0.35, temperature: 8, shadows: 20, vibrance: 10 }, explanation: 'Test: warmer and brighter.' }
+      : interpreter.autoCorrect(previewJpeg)
   )
   ipcMain.handle('paint', (_e, req: PaintRequest) =>
     fake

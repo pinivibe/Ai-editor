@@ -20,7 +20,8 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
-import { adjustGenImage, areaMask, compositePaint, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
+import { emptyHistory, normalizeRestored, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
+import { adjustGenImage, areaMask, boxAreaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, warmUp } from './sam'
@@ -145,14 +146,60 @@ export default function App() {
     [saveNow]
   )
 
-  /** The one way edits change: updates memory, marks dirty and autosaves. */
+  // Undo / redo per photo (see shared/history).
+  const historyByPath = useRef(new Map<string, EditHistory>())
+  const historyEpoch = useRef(new Map<string, number>())
+  const epochOf = (path: string) => historyEpoch.current.get(path) ?? 0
+  const [historyTick, setHistoryTick] = useState(0)
+
+  /** The one way edits change: updates memory, records undo, marks dirty and autosaves. */
   const mutate = useCallback(
     (path: string, fn: (e: PhotoEdits) => PhotoEdits) => {
       const prev = editsByPath.current.get(path) ?? emptyEdits()
       const next = { ...fn(prev), updatedAt: now() }
+      const h = historyByPath.current.get(path) ?? emptyHistory()
+      const h2 = recordHistory(h, prev, Date.now())
+      if (h2 !== h) {
+        historyByPath.current.set(path, h2)
+        if (h.past.length !== h2.past.length || h.future.length !== h2.future.length) setHistoryTick((t) => t + 1)
+      }
       editsByPath.current.set(path, next)
       dirty.current.add(path)
       if (currentPath.current === path) setEdits(next)
+      persist(path)
+    },
+    [persist]
+  )
+
+  /** Go one step back (or forward) in the photo's edits; the result autosaves like any change. */
+  const stepHistory = useCallback(
+    async (path: string, dir: 'undo' | 'redo') => {
+      const cur = editsByPath.current.get(path)
+      const h = historyByPath.current.get(path)
+      if (!cur || !h) return
+      const r = dir === 'undo' ? undoHistory(h, cur) : redoHistory(h, cur)
+      if (!r) return
+      historyByPath.current.set(path, r.h)
+      setHistoryTick((t) => t + 1)
+      // Answers still on their way belong to the state being left: drop them.
+      historyEpoch.current.set(path, epochOf(path) + 1)
+      // Camera Raw keys ever written stay listed, so autosave can take them out of the sidecar.
+      const crsHistory = [...new Set([...(cur.crsHistory ?? []), ...Object.keys(cur.crs ?? {}), ...(r.edits.crsHistory ?? [])])]
+      const next = { ...normalizeRestored(r.edits), crsHistory: crsHistory.length ? crsHistory : undefined, updatedAt: now() }
+      editsByPath.current.set(path, next)
+      dirty.current.add(path)
+      // Pins brought back need their selection masks again.
+      const info = infoByPath.current.get(path)
+      const maskMap = masksByPath.current.get(path)
+      if (info && maskMap) {
+        for (const p of next.points) {
+          if (p.maskPng && !maskMap.has(p.id)) maskMap.set(p.id, await pngToMask(p.maskPng, info.workW, info.workH))
+        }
+      }
+      if (currentPath.current === path) {
+        setEdits(next)
+        setSelectedId((id) => (id && next.points.some((p) => p.id === id) ? id : null))
+      }
       persist(path)
     },
     [persist]
@@ -453,6 +500,7 @@ export default function App() {
       const pin = e?.points.find((p) => p.id === pinId)
       const ctx = loaded && loaded.path === path ? loaded : null
       if (!e || !pin || !ctx) return
+      const epoch = epochOf(path)
       try {
         const mask = masksByPath.current.get(path)?.get(pinId)
         // Show Claude the photo as it currently looks (global sliders and the other pins applied),
@@ -482,6 +530,7 @@ export default function App() {
           pin,
           global: e.global
         })
+        if (epochOf(path) !== epoch) return
         const gen = res.generative
         updatePin(path, pinId, (p) => ({
           ...p,
@@ -497,12 +546,41 @@ export default function App() {
         // so the edited folder includes this result.
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
       } catch (err) {
+        if (epochOf(path) !== epoch) return
         const msg = String(err).replace(/^Error: (Error invoking remote method '\w+': )?(Error: )?/, '')
         updatePin(path, pinId, (p) => ({ ...p, status: 'error', error: msg }))
       }
     },
     [loaded, updatePin]
   )
+
+  // ---------- auto colour correction ----------
+  // Claude looks at the photo as shot and sets the whole-photo sliders for a neutral, natural
+  // correction. Point edits are kept; the sliders stay editable and autosave like any change.
+  const [autoBusy, setAutoBusy] = useState(false)
+  const autoColor = useCallback(async () => {
+    const ctx = loaded
+    if (!ctx || autoBusy) return
+    setAutoBusy(true)
+    try {
+      const W = ctx.canvas.width
+      const H = ctx.canvas.height
+      const c = document.createElement('canvas')
+      c.width = W
+      c.height = H
+      c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
+      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9))
+      setShowOriginal(false)
+      bumpQuality()
+      mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
+      if (currentPath.current !== ctx.path && autoExportRef.current) exportPhotoRef.current(ctx.path, true).catch(() => undefined)
+      flash(res.explanation || 'Colour corrected.')
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setAutoBusy(false)
+    }
+  }, [loaded, autoBusy, mutate])
 
   // ---------- generative changes (add / remove / replace) ----------
 
@@ -512,7 +590,8 @@ export default function App() {
     async (path: string, pinId: string) => {
       const rev = (genRevision.current.get(pinId) ?? 0) + 1
       genRevision.current.set(pinId, rev)
-      const superseded = () => genRevision.current.get(pinId) !== rev
+      const epoch = epochOf(path)
+      const superseded = () => genRevision.current.get(pinId) !== rev || epochOf(path) !== epoch
       const e = editsByPath.current.get(path)
       const pin = e?.points.find((p) => p.id === pinId)
       const info = infoByPath.current.get(path)
@@ -527,11 +606,26 @@ export default function App() {
         const removing = g.kind === 'remove'
         if (removing && !mask) throw new Error('This pin has no selection to remove.')
         // Removals grow the selection a little so edges and shadows go too.
+        // The area to paint: a whole zone (sky, water...) grown from the click, the selected
+        // object, or a round area for something new.
         const area =
-          !removing && (g.target === 'area' || !mask) ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15) : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+          !removing && g.target === 'region'
+            ? await regionMask(info.url, W, H, pin.x, pin.y, g.box)
+            : !removing && g.box && g.target !== 'object'
+              ? boxAreaMask(W, H, g.box)
+              : !removing && (g.target === 'area' || !mask)
+                ? areaMask(W, H, pin.x, pin.y, g.size ?? 0.15)
+                : growMask(mask!, W, H, removing ? 0.008 : 0.004)
+        // Adding something (sunglasses, a hat, a sticker): only pixels that really changed are
+        // kept, so a face or anything else the image AI re-drew around it stays the original.
+        const addOnly = !removing && g.target !== 'region' && g.target !== 'object'
+        const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
+        // Strict instructions: the image AI changes only what was asked, inside the area.
+        const keep =
+          'Change only what is described, and only inside the transparent area of the mask. Keep everything that was not asked for exactly as it is: unless the request itself is about them, do not change any person, face, expression, eyes, hair, skin, pose or clothing, and do not add objects, accessories, text or people that were not asked for. Match the photo\'s light, perspective, grain and focus.'
         const prompt = removing
-          ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new.`
-          : g.prompt || g.description
+          ? `Remove ${g.description.replace(/^removed?\s*/i, '') || 'the object'} completely. Fill the area with a seamless, natural continuation of the surrounding scene, matching texture, light, grain and focus. Add nothing new. ${keep}`
+          : `${g.prompt || g.description}. ${keep}${asked ? ` The photographer's request: "${asked.slice(0, 300)}".` : ''}`
         // The patch is painted with the current whole-photo look baked in; later slider changes
         // are applied to it as a difference from these values (see genLook).
         const baked = effectiveGlobal(e)
@@ -561,7 +655,7 @@ export default function App() {
         const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
-        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH)
+        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly)
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
         updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined } } : p))
@@ -745,11 +839,46 @@ export default function App() {
     else if (r.errors.length) flash(`Couldn’t import: ${r.errors.join('; ')}`)
   }
 
+  // For an AI-painted pin, "Show mask" shows exactly the area the AI changed (the layer's alpha).
+  const [genArea, setGenArea] = useState<{ file: string; mask: Float32Array } | null>(null)
+  const selectedGenFile = edits?.points.find((p) => p.id === selectedId)?.gen
+  const genAreaFile = showMask && selectedGenFile?.status === 'ready' ? selectedGenFile.file : undefined
+  useEffect(() => {
+    if (!genAreaFile || !loaded || !genUrls[genAreaFile] || genArea?.file === genAreaFile) return
+    let cancelled = false
+    loadImage(genUrls[genAreaFile])
+      .then((img) => {
+        const w = loaded.canvas.width
+        const h = loaded.canvas.height
+        const c = document.createElement('canvas')
+        c.width = w
+        c.height = h
+        const ctx = c.getContext('2d')!
+        ctx.drawImage(img, 0, 0, w, h)
+        const d = ctx.getImageData(0, 0, w, h).data
+        const mask = new Float32Array(w * h)
+        for (let i = 0; i < mask.length; i++) mask[i] = d[i * 4 + 3] / 255
+        if (!cancelled) setGenArea({ file: genAreaFile, mask })
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [genAreaFile, loaded, genUrls, genArea])
+
   // ---------- keyboard ----------
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
+      const typing = (t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range') || t.tagName === 'TEXTAREA'
+      const mod = e.ctrlKey || e.metaKey
+      // Undo / redo work everywhere except while typing (sliders included).
+      if (!typing && mod && current && (e.key === 'z' || e.key === 'Z' || e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault()
+        stepHistory(current.path, e.key.toLowerCase() === 'y' || e.shiftKey ? 'redo' : 'undo')
+        return
+      }
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
@@ -855,6 +984,21 @@ export default function App() {
               {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
             </span>
             <button
+              onClick={() => stepHistory(current.path, 'undo')}
+              disabled={!ready || !historyByPath.current.get(current.path)?.past.length}
+              title="Undo (Ctrl+Z)"
+              data-tick={historyTick}
+            >
+              Undo
+            </button>
+            <button
+              onClick={() => stepHistory(current.path, 'redo')}
+              disabled={!ready || !historyByPath.current.get(current.path)?.future.length}
+              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+            >
+              Redo
+            </button>
+            <button
               className={showOriginal ? 'active' : ''}
               onPointerDown={() => setShowOriginal(true)}
               onPointerUp={() => setShowOriginal(false)}
@@ -915,7 +1059,7 @@ export default function App() {
               genUrls={edits.points
                 .filter((p) => p.enabled && p.gen?.status === 'ready' && p.gen.file && genUrls[p.gen.file])
                 .map((p) => lookedGen[p.gen!.file!] ?? genUrls[p.gen!.file!])}
-              overlayMask={showMask && selectedId && !hidePins && !showOriginal ? featheredMasks.get(selectedId) ?? null : null}
+              overlayMask={showMask && selectedId && !hidePins && !showOriginal ? (genAreaFile && genArea?.file === genAreaFile ? genArea.mask : featheredMasks.get(selectedId) ?? null) : null}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
                 setDraft(null)
@@ -958,13 +1102,18 @@ export default function App() {
               <div className="panel-header">
                 <span className="panel-title">Whole photo</span>
                 {edits && loaded && ready && (
-                  <button
-                    className="ghost small"
-                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
-                    title="Reset all sliders"
-                  >
-                    Reset
-                  </button>
+                  <span className="panel-actions">
+                    <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
+                      {autoBusy ? 'Correcting…' : 'Auto colour'}
+                    </button>
+                    <button
+                      className="ghost small"
+                      onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
+                      title="Reset all sliders"
+                    >
+                      Reset
+                    </button>
+                  </span>
                 )}
               </div>
               {edits && loaded && ready ? (
