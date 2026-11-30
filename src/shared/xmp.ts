@@ -87,7 +87,7 @@ ${attrs}>
  * other setting the photographer already has (crop, profile, lens corrections, masks...).
  * Only works on attribute-style crs settings, which is what Lightroom and Camera Raw write.
  */
-export function mergeXmp(existing: string, settings: Record<string, string>): string {
+export function mergeXmp(existing: string, settings: Record<string, string>, remove: string[] = []): string {
   const descMatch = /<rdf:Description\b[^>]*xmlns:crs="http:\/\/ns\.adobe\.com\/camera-raw-settings\/1\.0\/"[^>]*?(\/?)>/s.exec(existing)
   if (!descMatch) {
     // No Camera Raw block: add one inside the existing RDF.
@@ -97,6 +97,9 @@ export function mergeXmp(existing: string, settings: Record<string, string>): st
     return block
   }
   let tag = descMatch[0]
+  for (const k of remove) {
+    if (/^\w+$/.test(k) && !(k in settings)) tag = tag.replace(new RegExp(`\\s+crs:${k}="[^"]*"`), '')
+  }
   for (const [k, v] of Object.entries(settings)) {
     const re = new RegExp(`\\scrs:${k}="[^"]*"`)
     const attr = ` crs:${k}="${escapeAttr(v)}"`

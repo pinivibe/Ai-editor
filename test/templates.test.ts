@@ -29,15 +29,21 @@ describe('templates', () => {
     const learned = learnStyle(looks)
     expect(learned.exposure).toBe(0.6)
     expect(learned.contrast).toBe(15)
-    const applied = applyTemplate({ global: { ...ZERO_ADJUSTMENTS, dehaze: 7, contrast: 99 }, points: [] }, { adjustments: { contrast: 15 } })
+    const applied = applyTemplate({ global: { ...ZERO_ADJUSTMENTS, dehaze: 7, contrast: 99 }, points: [] }, { adjustments: { contrast: 15 } }).global
     expect(applied.dehaze).toBe(7)
     expect(applied.contrast).toBe(15)
   })
   it('accounts for whole-photo pins so the look matches the template, not twice', () => {
     const edits = { global: { ...ZERO_ADJUSTMENTS }, points: [{ enabled: true, scope: 'global', adjustments: { exposure: 1 } }] }
     const t = { adjustments: effectiveGlobal(edits) }
-    expect(applyTemplate(edits, t).exposure).toBe(0)
-    expect(effectiveGlobal({ ...edits, global: applyTemplate(edits, t) }).exposure).toBe(1)
+    expect(applyTemplate(edits, t).global.exposure).toBe(0)
+    expect(effectiveGlobal({ ...edits, global: applyTemplate(edits, t).global }).exposure).toBe(1)
+  })
+  it('reports when a whole-photo pin makes the template unreachable', () => {
+    const edits = { global: { ...ZERO_ADJUSTMENTS }, points: [{ enabled: true, scope: 'global', adjustments: { exposure: 4 } }] }
+    const r = applyTemplate(edits, { adjustments: { exposure: -3 } })
+    expect(r.global.exposure).toBe(-5)
+    expect(r.unreachable).toEqual(['exposure'])
   })
 })
 

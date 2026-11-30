@@ -707,11 +707,17 @@ export default function App() {
     const paths = all ? photos.map((p) => p.path) : loaded ? [loaded.path] : []
     let done = 0
     const failed: string[] = []
+    const limited = new Set<string>()
     for (const path of paths) {
       if (all) setTemplateBusy(`Applying “${t.name}” to ${done + 1} of ${paths.length}…`)
       try {
         if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
-        mutate(path, (e) => ({ ...e, global: applyTemplate(e, t), crs: t.crs }))
+        mutate(path, (e) => {
+          const { global, unreachable } = applyTemplate(e, t)
+          if (unreachable.length) limited.add(path.split(/[\\/]/).pop() ?? path)
+          const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(t.crs ?? {})])]
+          return { ...e, global, crs: t.crs, crsHistory }
+        })
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
           exportPhotoRef.current(path, true).catch(() => undefined)
@@ -723,7 +729,13 @@ export default function App() {
     }
     setTemplateBusy(null)
     setShowOriginal(false)
-    if (all) flash(`Applied “${t.name}” to ${done} photo${done === 1 ? '' : 's'}${failed.length ? `. Couldn’t open: ${failed.slice(0, 3).join(', ')}` : ''}.`)
+    const notes = [
+      failed.length ? `Couldn’t open: ${failed.slice(0, 3).join(', ')}.` : '',
+      limited.size
+        ? `On ${[...limited].slice(0, 3).join(', ')} a whole-photo AI edit pulls too far the other way for the sliders to match the template; turn that edit off for the exact look.`
+        : ''
+    ].filter(Boolean)
+    if (all || notes.length) flash([all ? `Applied “${t.name}” to ${done} photo${done === 1 ? '' : 's'}.` : '', ...notes].filter(Boolean).join(' '))
   }
 
   const importTemplatesFromFiles = async () => {

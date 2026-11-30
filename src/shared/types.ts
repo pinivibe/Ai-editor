@@ -141,6 +141,8 @@ export interface PhotoEdits {
   updatedAt: string
   /** Extra Camera Raw settings from an applied template or Lightroom preset (see StyleTemplate.crs). */
   crs?: Record<string, string>
+  /** Every extra setting a template has written, so a later template can take it back out. */
+  crsHistory?: string[]
   /** Set once pins use blend edges (older files had tight default edges, converted on load). */
   blend?: boolean
 }

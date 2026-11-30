@@ -2,7 +2,7 @@
 // Made from your own edits, learned from many edited photos, or imported from someone else
 // (an AI Photo Editor template file or a Lightroom / Camera Raw .xmp preset).
 
-import { ADJUSTMENT_KEYS, clampAdjustments, type Adjustments } from './types'
+import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, clampAdjustments, type Adjustments } from './types'
 import { effectiveGlobal, parseCrs } from './xmp'
 
 export interface StyleTemplate {
@@ -48,15 +48,22 @@ export function learnStyle(looks: Adjustments[]): Partial<Adjustments> {
  * you see (sliders plus any "whole photo" AI pins), so those pins, which stay on the photo, are
  * subtracted: applying a template saved from this photo leaves it unchanged.
  */
-export function applyTemplate(edits: Parameters<typeof effectiveGlobal>[0], t: Pick<StyleTemplate, 'adjustments'>): Adjustments {
+export function applyTemplate(
+  edits: Parameters<typeof effectiveGlobal>[0],
+  t: Pick<StyleTemplate, 'adjustments'>
+): { global: Adjustments; unreachable: Array<keyof Adjustments> } {
   const effective = effectiveGlobal(edits)
   const target = clampAdjustments(t.adjustments)
   const out = { ...edits.global }
+  const unreachable: Array<keyof Adjustments> = []
   for (const k of Object.keys(target) as Array<keyof Adjustments>) {
     const fromPins = (effective[k] ?? 0) - (edits.global[k] ?? 0)
     out[k] = (target[k] ?? 0) - fromPins
+    const r = ADJUSTMENT_RANGES[k]
+    // A whole-photo pin pulling hard the other way can need more than the slider allows.
+    if (out[k] < r.min - 1e-6 || out[k] > r.max + 1e-6) unreachable.push(k)
   }
-  return { ...out, ...clampAdjustments(out) }
+  return { global: { ...out, ...clampAdjustments(out) }, unreachable }
 }
 
 // Camera Raw settings the editor manages itself (from its sliders), and preset bookkeeping that
