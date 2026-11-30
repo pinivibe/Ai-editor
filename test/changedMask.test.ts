@@ -35,3 +35,23 @@ describe('boxAreaMask', () => {
     expect(m[45 * 100 + 5]).toBe(0)
   })
 })
+
+describe('change mask details', () => {
+  it('fills the inside of an enclosed shape and covers box corners', async () => {
+    const { changedMask: cm, boxAreaMask: bm, changeFound } = await import('../src/renderer/src/generative')
+    const w = 100, h = 100
+    const o = new Uint8ClampedArray(w * h * 4).fill(200)
+    const p = new Uint8ClampedArray(o)
+    // A dark ring (a lens frame) whose inside is unchanged.
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const d = Math.hypot(i - 50, j - 50)
+      if (d > 20 && d < 25) for (let c = 0; c < 3; c++) p[(j * w + i) * 4 + c] = 20
+    }
+    const m = cm(o, p, w, h)
+    expect(m[50 * w + 50]).toBeGreaterThan(0.95)
+    expect(m[5 * w + 5]).toBeLessThan(0.05)
+    const b = bm(1000, 1000, [0.3, 0.3, 0.7, 0.7])
+    expect(b[320 * 1000 + 320]).toBeGreaterThan(0.5)
+    expect(changeFound(new Float32Array(4), new Uint8Array([1, 1, 1, 1]))).toBe(false)
+  })
+})

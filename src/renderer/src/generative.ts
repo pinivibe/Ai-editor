@@ -31,13 +31,14 @@ export function boxAreaMask(w: number, h: number, box: [number, number, number, 
   const out = new Float32Array(w * h)
   const cx = ((box[0] + box[2]) / 2) * w
   const cy = ((box[1] + box[3]) / 2) * h
-  // A little margin so the thing's edges and shadow fit; the ellipse inscribed in the box.
-  const rx = Math.max(2, ((box[2] - box[0]) / 2) * w * 1.15)
-  const ry = Math.max(2, ((box[3] - box[1]) / 2) * h * 1.15)
+  // A rounded rectangle (superellipse) a little larger than the box, so the whole box, corners
+  // included, is covered and the thing's edges and shadow fit.
+  const rx = Math.max(2, ((box[2] - box[0]) / 2) * w * 1.3)
+  const ry = Math.max(2, ((box[3] - box[1]) / 2) * h * 1.3)
   for (let j = 0; j < h; j++) {
     for (let i = 0; i < w; i++) {
-      const d = Math.hypot((i - cx) / rx, (j - cy) / ry)
-      out[j * w + i] = d <= 0.85 ? 1 : d >= 1 ? 0 : (1 - d) / 0.15
+      const d = Math.pow(Math.pow(Math.abs(i - cx) / rx, 4) + Math.pow(Math.abs(j - cy) / ry, 4), 0.25)
+      out[j * w + i] = d <= 0.92 ? 1 : d >= 1 ? 0 : (1 - d) / 0.08
     }
   }
   return out
@@ -64,9 +65,51 @@ export function changedMask(orig: Uint8ClampedArray, painted: Uint8ClampedArray,
     const t = Math.min(1, Math.max(0, (avg[i] - lo) / (hi - lo)))
     keep[i] = t * t * (3 - 2 * t)
   }
-  // Grow a little (whole object, its edges and soft shadow), close small holes, soften.
+  // Grow a little (whole object, its edges and soft shadow).
   const grown = maxFilter(keep, w, h, Math.max(2, Math.round(Math.max(w, h) * 0.006)))
+  // Fill anything the new thing encloses (the inside of a lens, a ring, a frame), even where it
+  // happens to look like the photo.
+  fillEnclosed(grown, w, h)
   return boxBlur(grown, w, h, Math.max(1, Math.round(Math.max(w, h) * 0.004)))
+}
+
+/** Set to 1 every low pixel not connected to the border through other low pixels. */
+function fillEnclosed(m: Float32Array, w: number, h: number): void {
+  const seen = new Uint8Array(w * h)
+  const stack: number[] = []
+  const push = (i: number) => {
+    if (!seen[i] && m[i] < 0.5) {
+      seen[i] = 1
+      stack.push(i)
+    }
+  }
+  for (let i = 0; i < w; i++) { push(i); push((h - 1) * w + i) }
+  for (let j = 0; j < h; j++) { push(j * w); push(j * w + w - 1) }
+  while (stack.length) {
+    const i = stack.pop()!
+    const x = i % w
+    if (x > 0) push(i - 1)
+    if (x < w - 1) push(i + 1)
+    if (i >= w) push(i - w)
+    if (i < w * (h - 1)) push(i + w)
+  }
+  for (let i = 0; i < m.length; i++) if (!seen[i] && m[i] < 0.5) m[i] = 1
+}
+
+/**
+ * Whether the change mask found the new thing. A very low-contrast addition (a pale sticker on
+ * a pale wall) barely differs from the photo; then the whole painted area is kept instead of
+ * dropping the addition.
+ */
+export function changeFound(keep: Float32Array, inside: Uint8Array): boolean {
+  let n = 0
+  let k = 0
+  for (let i = 0; i < keep.length; i++) {
+    if (!inside[i]) continue
+    n++
+    k += keep[i]
+  }
+  return n > 0 && k / n > 0.04
 }
 
 function boxBlur(src: Float32Array, w: number, h: number, r: number): Float32Array {
@@ -433,7 +476,12 @@ export async function matchToPhoto(
       matched[o + ch] = v * a + Ob[o + ch] * (1 - a)
     }
   }
-  const keep = changedOnly ? changedMask(Ob, matched, W, H) : null
+  let keep = changedOnly ? changedMask(Ob, matched, W, H) : null
+  if (keep) {
+    const inside = new Uint8Array(W * H)
+    for (let i = 0; i < inside.length; i++) inside[i] = outside[i] ? 0 : 1
+    if (!changeFound(keep, inside)) keep = null
+  }
   for (let i = 0; i < W * H; i++) {
     const o = i * 4
     // Box-Muller luminance grain.
