@@ -40,3 +40,19 @@ export function redo(h: EditHistory, current: PhotoEdits): { h: EditHistory; edi
   const edits = h.future[h.future.length - 1]
   return { h: { past: [...h.past, current], future: h.future.slice(0, -1), lastAt: 0 }, edits }
 }
+
+/**
+ * A restored state can't wait for answers that were dropped when it was left: comments and AI
+ * edits still marked as running become errors the photographer can retry.
+ */
+export function normalizeRestored(e: PhotoEdits): PhotoEdits {
+  if (settled(e)) return e
+  return {
+    ...e,
+    points: e.points.map((p) => ({
+      ...p,
+      ...(p.status === 'thinking' ? { status: 'error' as const, error: 'Interrupted by undo. Send the comment again.' } : {}),
+      ...(p.gen?.status === 'working' ? { gen: { ...p.gen, status: 'error' as const, error: 'Interrupted by undo. Make another version.' } } : {})
+    }))
+  }
+}
