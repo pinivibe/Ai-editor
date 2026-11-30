@@ -5,6 +5,7 @@
 // into the raw file's `.xmp` sidecar so Lightroom picks the edits up.
 
 import { DEFAULT_BLEND } from '@shared/types'
+import { lookExtras } from '../shared/templates'
 import { promises as fs, existsSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -223,7 +224,7 @@ export async function saveEdits(photoPath: string, edits: PhotoEdits): Promise<v
 export async function syncLightroomSidecar(photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<string | null> {
   if (!isRaw(photoPath) || ext(photoPath) === 'dng') return null
   const sidecar = sidecarPathFor(photoPath)
-  const settings = toCrsSettings(effectiveGlobal(edits), { isRaw: true, asShotKelvin })
+  const settings = { ...lookExtras(edits.crs ?? {}), ...toCrsSettings(effectiveGlobal(edits), { isRaw: true, asShotKelvin }) }
   let xml: string
   if (existsSync(sidecar)) {
     const existing = await fs.readFile(sidecar, 'utf8')

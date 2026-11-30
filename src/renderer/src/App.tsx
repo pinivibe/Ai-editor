@@ -676,7 +676,7 @@ export default function App() {
     if (!loaded) return
     const e = editsByPath.current.get(loaded.path)
     if (!e) return
-    setTemplates(await api.saveTemplate({ name, adjustments: effectiveGlobal(e), source: 'mine' }))
+    setTemplates(await api.saveTemplate({ name, adjustments: effectiveGlobal(e), crs: e.crs, source: 'mine' }))
     flash(`Saved “${name}”. Apply it to any photo from Templates.`)
   }
 
@@ -711,7 +711,7 @@ export default function App() {
       if (all) setTemplateBusy(`Applying “${t.name}” to ${done + 1} of ${paths.length}…`)
       try {
         if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
-        mutate(path, (e) => ({ ...e, global: applyTemplate(e, t) }))
+        mutate(path, (e) => ({ ...e, global: applyTemplate(e, t), crs: t.crs }))
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
           exportPhotoRef.current(path, true).catch(() => undefined)

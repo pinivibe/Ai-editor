@@ -10,6 +10,12 @@ export interface StyleTemplate {
   name: string
   /** Slider values the template sets. Keys it leaves out keep the photo's current values. */
   adjustments: Partial<Adjustments>
+  /**
+   * Other Camera Raw settings from a Lightroom preset (colour mixer, tone curve points, colour
+   * grading, grain, profile...). The editor has no sliders for them, but they go into the
+   * full-quality Camera Raw render, so the exported file gets the preset's real look.
+   */
+  crs?: Record<string, string>
   source: 'mine' | 'learned' | 'imported'
   /** For learned templates: how many photos it was learned from. */
   learnedFrom?: number
@@ -22,6 +28,7 @@ export interface TemplateFile {
   version: 1
   name: string
   adjustments: Partial<Adjustments>
+  crs?: Record<string, string>
 }
 
 /** The typical look across several edits: the median of each slider. */
@@ -52,35 +59,135 @@ export function applyTemplate(edits: Parameters<typeof effectiveGlobal>[0], t: P
   return { ...out, ...clampAdjustments(out) }
 }
 
-/** Read a shared template: our own JSON format or a Lightroom / Camera Raw .xmp preset. */
-export function parseTemplateFile(text: string, fileName: string): { name: string; adjustments: Partial<Adjustments> } {
+// Camera Raw settings the editor manages itself (from its sliders), and preset bookkeeping that
+// isn't part of a look. Everything else in a preset is passed through to Camera Raw.
+const MANAGED = new Set([
+  'Exposure2012', 'Contrast2012', 'Highlights2012', 'Shadows2012', 'Whites2012', 'Blacks2012', 'Clarity2012', 'Dehaze', 'Texture',
+  'Vibrance', 'Saturation', 'Temperature', 'Tint', 'IncrementalTemperature', 'IncrementalTint', 'WhiteBalance', 'ProcessVersion',
+  'HasSettings', 'HasCrop', 'CropTop', 'CropLeft', 'CropBottom', 'CropRight', 'CropAngle', 'CropConstrainToWarp', 'AlreadyApplied'
+])
+const META = /^(PresetType|Cluster|UUID|Supports\w*|RequiresRGBTables|ShowIn\w*|CameraModelRestriction|Copyright|ContactInfo|Version|CompatibleVersion|Name|Group|Description|PresetName|SortName|RawFileName|Orientation)$/
+
+/** Keep only the look settings worth passing to Camera Raw (simple, safe values). */
+export function lookExtras(settings: Record<string, string>): Record<string, string> | undefined {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(settings)) {
+    if (!/^\w{1,64}$/.test(k) || MANAGED.has(k) || META.test(k) || typeof v !== 'string') continue
+    // Colour lookup tables (film looks) are large encoded strings, kept only with the reference
+    // that uses them.
+    if (/^Table_[0-9A-F]{32}$/.test(k)) {
+      if (v.length <= 4_000_000) out[k] = v
+      continue
+    }
+    if (v.length > 200 || /[<>]/.test(v)) continue
+    out[k] = v
+  }
+  if (out.RGBTable && !out[`Table_${out.RGBTable}`]) delete out.RGBTable
+  for (const k of Object.keys(out)) {
+    if (k.startsWith('Table_') && !Object.values(out).includes(k.slice(6))) delete out[k]
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** Slider values from Camera Raw settings (relative white balance where the preset has it). */
+function adjustmentsFrom(settings: Record<string, string>): Partial<Adjustments> {
+  const xml = Object.entries(settings)
+    .map(([k, v]) => `crs:${k}="${v.replace(/"/g, '')}"`)
+    .join(' ')
+  // Presets for JPEGs use relative white balance; raw presets an absolute Kelvin value, which is
+  // turned into a relative shift from daylight.
+  const adjustments = parseCrs(xml, { isRaw: false })
+  if (adjustments.temperature === undefined) {
+    const raw = parseCrs(xml, { isRaw: true, asShotKelvin: 5500 })
+    if (raw.temperature !== undefined) adjustments.temperature = raw.temperature
+    if (raw.tint !== undefined) adjustments.tint = raw.tint
+  }
+  return clampAdjustments(adjustments)
+}
+
+const decodeXml = (v: string): string =>
+  v.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);/gi, (m, e: string) => {
+    const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+    if (named[e.toLowerCase()]) return named[e.toLowerCase()]
+    const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)
+    return Number.isFinite(code) ? String.fromCodePoint(code) : m
+  })
+
+/** The simple crs:* attributes on an XMP preset's main description (nested parts are skipped). */
+function xmpSettings(xml: string): Record<string, string> {
+  const start = xml.search(/<rdf:Description\b/)
+  if (start < 0) return {}
+  const end = xml.indexOf('>', start)
+  const tag = xml.slice(start, end < 0 ? undefined : end)
+  const out: Record<string, string> = {}
+  for (const m of tag.matchAll(/crs:(\w+)="([^"]*)"/g)) out[m[1]] = decodeXml(m[2])
+  // Some presets write settings as elements: <crs:Exposure2012>+0.5</crs:Exposure2012>
+  for (const m of xml.matchAll(/<crs:(\w+)>([^<]*)<\/crs:\1>/g)) if (!(m[1] in out)) out[m[1]] = decodeXml(m[2].trim())
+  return out
+}
+
+/** The simple values in an older Lightroom .lrtemplate preset's `settings = { ... }` table. */
+function lrtemplateSettings(text: string): { settings: Record<string, string>; title?: string } {
+  const at = text.search(/\bsettings\s*=\s*\{/)
+  if (at < 0) return { settings: {} }
+  const out: Record<string, string> = {}
+  let depth = 0
+  let i = text.indexOf('{', at)
+  const body: string[] = []
+  for (; i < text.length; i++) {
+    const c = text[i]
+    if (c === '{') depth++
+    else if (c === '}') {
+      depth--
+      if (depth === 0) break
+    }
+    body.push(depth === 1 ? c : c === '\n' ? '\n' : ' ')
+  }
+  // Only top-level entries of the settings table (nested tables were blanked out above).
+  for (const m of body.join('').matchAll(/^\s*(\w+)\s*=\s*("([^"]*)"|true|false|[-+]?\d+(?:\.\d+)?)\s*,?\s*$/gm)) {
+    const v = m[3] !== undefined ? m[3] : m[2] === 'true' ? 'True' : m[2] === 'false' ? 'False' : m[2]
+    out[m[1]] = v
+  }
+  const title = /\btitle\s*=\s*"([^"]*)"/.exec(text)?.[1]
+  return { settings: out, title }
+}
+
+/** Read a shared template: our own file format, a Lightroom / Camera Raw .xmp preset, or an older Lightroom .lrtemplate. */
+export function parseTemplateFile(
+  text: string,
+  fileName: string
+): { name: string; adjustments: Partial<Adjustments>; crs?: Record<string, string> } {
   const base = fileName.replace(/\.[^.]+$/, '')
   const trimmed = text.trim()
   if (trimmed.startsWith('{')) {
     const j = JSON.parse(trimmed) as Partial<TemplateFile>
     const adjustments = clampAdjustments(j.adjustments ?? {})
-    if (!Object.keys(adjustments).length) throw new Error('This template has no slider values.')
-    return { name: typeof j.name === 'string' && j.name.trim() ? j.name.trim().slice(0, 80) : base, adjustments }
+    const crs = j.crs && typeof j.crs === 'object' ? lookExtras(j.crs) : undefined
+    if (!Object.keys(adjustments).length && !crs) throw new Error('This template has no settings.')
+    return { name: typeof j.name === 'string' && j.name.trim() ? j.name.trim().slice(0, 80) : base, adjustments, crs }
   }
-  if (!/crs:|camera-raw-settings/i.test(trimmed)) throw new Error('Not a template or Lightroom preset.')
-  // Presets for JPEGs use relative white balance; raw presets an absolute Kelvin value, which is
-  // turned into a relative shift from daylight.
-  const adjustments = parseCrs(trimmed, { isRaw: false })
-  if (adjustments.temperature === undefined) {
-    const raw = parseCrs(trimmed, { isRaw: true, asShotKelvin: 5500 })
-    if (raw.temperature !== undefined) adjustments.temperature = raw.temperature
-    if (raw.tint !== undefined) adjustments.tint = raw.tint
+  let settings: Record<string, string>
+  let name: string
+  if (/\bsettings\s*=\s*\{/.test(trimmed) && !/crs:/.test(trimmed)) {
+    // .lrtemplate titles are often copied between presets, so the file name is used instead.
+    settings = lrtemplateSettings(trimmed).settings
+    name = base
+  } else if (/crs:|camera-raw-settings/i.test(trimmed)) {
+    settings = xmpSettings(trimmed)
+    name =
+      /<crs:Name>\s*<rdf:Alt>\s*<rdf:li[^>]*>([^<]+)<\/rdf:li>/.exec(trimmed)?.[1] ??
+      /crs:PresetName="([^"]+)"/.exec(trimmed)?.[1] ??
+      /crs:Name="([^"]+)"/.exec(trimmed)?.[1] ??
+      base
+  } else {
+    throw new Error('Not a template or Lightroom preset.')
   }
-  const clamped = clampAdjustments(adjustments)
-  if (!Object.keys(clamped).length) throw new Error('This preset has no settings the editor supports (tone, colour and presence sliders).')
-  const name =
-    /<crs:Name>\s*<rdf:Alt>\s*<rdf:li[^>]*>([^<]+)<\/rdf:li>/.exec(trimmed)?.[1] ??
-    /crs:PresetName="([^"]+)"/.exec(trimmed)?.[1] ??
-    /crs:Name="([^"]+)"/.exec(trimmed)?.[1] ??
-    base
-  return { name: name.trim().slice(0, 80), adjustments: clamped }
+  const adjustments = adjustmentsFrom(settings)
+  const crs = lookExtras(settings)
+  if (!Object.keys(adjustments).length && !crs) throw new Error('This preset has no settings the editor can use.')
+  return { name: name.trim().slice(0, 80), adjustments, crs }
 }
 
 export function toTemplateFile(t: StyleTemplate): TemplateFile {
-  return { kind: 'ai-photo-editor-template', version: 1, name: t.name, adjustments: t.adjustments }
+  return { kind: 'ai-photo-editor-template', version: 1, name: t.name, adjustments: t.adjustments, crs: t.crs }
 }

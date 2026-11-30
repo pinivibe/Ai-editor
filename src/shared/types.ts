@@ -139,6 +139,8 @@ export interface PhotoEdits {
   global: Adjustments
   points: PointEdit[]
   updatedAt: string
+  /** Extra Camera Raw settings from an applied template or Lightroom preset (see StyleTemplate.crs). */
+  crs?: Record<string, string>
   /** Set once pins use blend edges (older files had tight default edges, converted on load). */
   blend?: boolean
 }

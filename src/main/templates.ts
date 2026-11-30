@@ -4,7 +4,7 @@ import { app, dialog, type BrowserWindow } from 'electron'
 import { promises as fs } from 'node:fs'
 import crypto from 'node:crypto'
 import path from 'node:path'
-import { parseTemplateFile, toTemplateFile, type StyleTemplate } from '../shared/templates'
+import { lookExtras, parseTemplateFile, toTemplateFile, type StyleTemplate } from '../shared/templates'
 import { clampAdjustments } from '../shared/types'
 import { writeAtomic } from './library'
 
@@ -30,6 +30,7 @@ export async function saveTemplate(t: Omit<StyleTemplate, 'id' | 'createdAt'> & 
     ...t,
     name: t.name.trim().slice(0, 80) || 'My look',
     adjustments: clampAdjustments(t.adjustments),
+    crs: t.crs ? lookExtras(t.crs) : undefined,
     id: t.id ?? crypto.randomUUID(),
     createdAt: new Date().toISOString()
   }
@@ -48,15 +49,15 @@ export async function importTemplates(win: BrowserWindow): Promise<{ list: Style
   const r = await dialog.showOpenDialog(win, {
     title: 'Import templates or Lightroom presets',
     properties: ['openFile', 'multiSelections'],
-    filters: [{ name: 'Templates and Lightroom presets', extensions: ['aitemplate', 'json', 'xmp'] }]
+    filters: [{ name: 'Templates and Lightroom presets', extensions: ['aitemplate', 'json', 'xmp', 'lrtemplate'] }]
   })
   const errors: string[] = []
   let list = await listTemplates()
   let added = 0
   for (const f of r.canceled ? [] : r.filePaths) {
     try {
-      const { name, adjustments } = parseTemplateFile(await fs.readFile(f, 'utf8'), path.basename(f))
-      list = await saveTemplate({ name, adjustments, source: 'imported' })
+      const { name, adjustments, crs } = parseTemplateFile(await fs.readFile(f, 'utf8'), path.basename(f))
+      list = await saveTemplate({ name, adjustments, crs, source: 'imported' })
       added++
     } catch (err) {
       errors.push(`${path.basename(f)}: ${err instanceof Error ? err.message : String(err)}`)

@@ -40,3 +40,44 @@ describe('templates', () => {
     expect(effectiveGlobal({ ...edits, global: applyTemplate(edits, t) }).exposure).toBe(1)
   })
 })
+
+describe('preset formats', () => {
+  it('reads an older Lightroom .lrtemplate, skipping nested tables', () => {
+    const lua = `s = {
+	id = "X", internalName = "Film", title = "Wrong title", type = "Develop",
+	value = {
+		settings = {
+			Blacks2012 = -16,
+			CameraProfile = "Adobe Standard",
+			ConvertToGrayscale = false,
+			Highlights2012 = -64,
+			SaturationAdjustmentGreen = -30,
+			ToneCurvePV2012 = {
+				0,
+				12,
+				255,
+				250,
+			},
+			Vibrance = 18,
+		},
+		uuid = "Y",
+	},
+	version = 0,
+}`
+    const t = parseTemplateFile(lua, 'Portra 800.lrtemplate')
+    expect(t.name).toBe('Portra 800')
+    expect(t.adjustments).toEqual({ blacks: -16, highlights: -64, vibrance: 18 })
+    expect(t.crs).toEqual({ CameraProfile: 'Adobe Standard', ConvertToGrayscale: 'False', SaturationAdjustmentGreen: '-30' })
+  })
+  it('keeps a colour table only together with its reference, and drops preset bookkeeping', () => {
+    const xmp = `<x:xmpmeta><rdf:RDF><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+      crs:PresetType="Look" crs:UUID="ABC" crs:RGBTable="372D4CAFBEDE83926D8931F9B7E6248E"
+      crs:Table_372D4CAFBEDE83926D8931F9B7E6248E="a&lt;b&amp;c" crs:GrainAmount="11">
+      <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Film Look</rdf:li></rdf:Alt></crs:Name></rdf:Description></rdf:RDF></x:xmpmeta>`
+    const t = parseTemplateFile(xmp, 'f.xmp')
+    expect(t.name).toBe('Film Look')
+    expect(t.crs).toEqual({ RGBTable: '372D4CAFBEDE83926D8931F9B7E6248E', Table_372D4CAFBEDE83926D8931F9B7E6248E: 'a<b&c', GrainAmount: '11' })
+    const orphan = parseTemplateFile(xmp.replace(/crs:Table_\w+="[^"]*"/, ''), 'f.xmp')
+    expect(orphan.crs).toEqual({ GrainAmount: '11' })
+  })
+})

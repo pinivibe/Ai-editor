@@ -45,6 +45,12 @@ export function TemplatesPanel(p: Props) {
               </option>
             ))}
           </select>
+          {t?.crs && (
+            <p className="muted small-text">
+              Includes Lightroom settings with no slider here (colour mixer, curves, film colour, grain). The exported file gets the full look; the
+              preview shows the main sliders only.
+            </p>
+          )}
           <div className="template-actions">
             <button className="small primary" disabled={!t || !!p.busy} onClick={() => t && p.onApply(t, false)} title="Apply to this photo">
               Apply
