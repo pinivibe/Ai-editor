@@ -101,3 +101,13 @@ describe('parseCrs element-form XMP (as embedded in DNG by exiftool/Lightroom)',
     expect(a.temperature).toBeGreaterThan(0)
   })
 })
+
+describe('mergeXmp removals', () => {
+  it('removes settings a previous template wrote, keeping others', () => {
+    const existing = `<x:xmpmeta><rdf:RDF><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ConvertToGrayscale="True" crs:Rating="3" crs:Exposure2012="0"/></rdf:RDF></x:xmpmeta>`
+    const out = mergeXmp(existing, { Exposure2012: '1' }, ['ConvertToGrayscale'])
+    expect(out).not.toContain('ConvertToGrayscale')
+    expect(out).toContain('crs:Rating="3"')
+    expect(out).toContain('crs:Exposure2012="1"')
+  })
+})

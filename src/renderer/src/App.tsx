@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ADJUSTMENT_KEYS,
   DEFAULT_BLEND,
   emptyEdits,
   type AdjustmentKey,
@@ -13,6 +14,8 @@ import { renderPreview, type PreviewLayer } from '@shared/preview'
 import { effectiveGlobal } from '@shared/xmp'
 import { api, type AppSettings, type ExportStatus } from './api'
 import { Filmstrip } from './components/Filmstrip'
+import { TemplatesPanel } from './components/TemplatesPanel'
+import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates'
 import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
@@ -241,6 +244,35 @@ export default function App() {
   // nearest one if it was removed.
   const reconcileRef = useRef<(entries: PhotoEntry[]) => void>(() => undefined)
 
+  /** Load a photo's preview, edits and masks into memory (used to open it, or to work on it in the background). */
+  const prepare = useCallback(async (path: string) => {
+    const info = await api.getPreview(path)
+    const img = await loadImage(info.url)
+    const canvas = toCanvas(img, WORKING_EDGE)
+    const base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+    const full = {
+      ...info,
+      fullWidth: info.fullWidth ?? img.naturalWidth,
+      fullHeight: info.fullHeight ?? img.naturalHeight,
+      workW: canvas.width,
+      workH: canvas.height
+    }
+    infoByPath.current.set(path, full)
+    let e = editsByPath.current.get(path)
+    if (!e) {
+      e = await api.loadEdits(path, info.asShotKelvin)
+      if (!editsByPath.current.has(path)) editsByPath.current.set(path, e)
+      e = editsByPath.current.get(path)!
+    }
+    // Decode stored masks at working resolution.
+    const maskMap = masksByPath.current.get(path) ?? new Map<string, Float32Array>()
+    for (const p of e.points) {
+      if (p.maskPng && !maskMap.has(p.id)) maskMap.set(p.id, await pngToMask(p.maskPng, canvas.width, canvas.height))
+    }
+    masksByPath.current.set(path, maskMap)
+    return { full, canvas, base, e }
+  }, [])
+
   const openIndex = useCallback(
     async (i: number, list = photos) => {
       const photo = list[i]
@@ -257,30 +289,7 @@ export default function App() {
       setLoadError(null)
       setRendered(null)
       try {
-        const info = await api.getPreview(photo.path)
-        const img = await loadImage(info.url)
-        if (currentPath.current !== photo.path) return
-        const canvas = toCanvas(img, WORKING_EDGE)
-        const base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
-        const full = {
-          ...info,
-          fullWidth: info.fullWidth ?? img.naturalWidth,
-          fullHeight: info.fullHeight ?? img.naturalHeight,
-          workW: canvas.width,
-          workH: canvas.height
-        }
-        infoByPath.current.set(photo.path, full)
-        let e = editsByPath.current.get(photo.path)
-        if (!e) {
-          e = await api.loadEdits(photo.path, info.asShotKelvin)
-          editsByPath.current.set(photo.path, e)
-        }
-        // Decode stored masks at working resolution.
-        const maskMap = masksByPath.current.get(photo.path) ?? new Map<string, Float32Array>()
-        for (const p of e.points) {
-          if (p.maskPng && !maskMap.has(p.id)) maskMap.set(p.id, await pngToMask(p.maskPng, canvas.width, canvas.height))
-        }
-        masksByPath.current.set(photo.path, maskMap)
+        const { full, canvas, base, e } = await prepare(photo.path)
         if (currentPath.current !== photo.path) return
         setLoaded({ path: photo.path, info: full, canvas, base })
         setEdits(e)
@@ -288,7 +297,7 @@ export default function App() {
         if (currentPath.current === photo.path) setLoadError(String(err))
       }
     },
-    [photos, settings?.autoExport, exportPhoto]
+    [photos, settings?.autoExport, exportPhoto, prepare]
   )
 
   reconcileRef.current = (entries: PhotoEntry[]) => {
@@ -655,6 +664,87 @@ export default function App() {
     setSelectedId(null)
   }
 
+  // ---------- style templates ----------
+
+  const [templates, setTemplates] = useState<StyleTemplate[]>([])
+  const [templateBusy, setTemplateBusy] = useState<string | null>(null)
+  useEffect(() => {
+    api.listTemplates().then(setTemplates).catch(() => undefined)
+  }, [])
+
+  const saveLookAsTemplate = async (name: string) => {
+    if (!loaded) return
+    const e = editsByPath.current.get(loaded.path)
+    if (!e) return
+    setTemplates(await api.saveTemplate({ name, adjustments: effectiveGlobal(e), crs: e.crs, source: 'mine' }))
+    flash(`Saved “${name}”. Apply it to any photo from Templates.`)
+  }
+
+  // Learn the typical look of every edited photo in the list (median of each slider).
+  const learnTemplate = async (name: string) => {
+    setTemplateBusy('Learning your style…')
+    try {
+      const looks: Adjustments[] = []
+      for (const p of photos.filter((x) => x.edited)) {
+        const e = editsByPath.current.get(p.path) ?? (await api.loadEdits(p.path).catch(() => null))
+        if (!e) continue
+        const look = effectiveGlobal(e)
+        if (ADJUSTMENT_KEYS.some((k) => Math.abs(look[k] ?? 0) > 1e-6)) looks.push(look)
+      }
+      if (looks.length < 2) throw new Error('Edit the whole-photo sliders on at least 2 photos first.')
+      setTemplates(await api.saveTemplate({ name, adjustments: learnStyle(looks), source: 'learned', learnedFrom: looks.length }))
+      flash(`Learned “${name}” from ${looks.length} edited photos.`)
+    } catch (err) {
+      flash(String(err).replace(/^Error: /, ''))
+    } finally {
+      setTemplateBusy(null)
+    }
+  }
+
+  // Apply a template to this photo or every photo. Each photo autosaves, and photos other than
+  // the open one are rendered into the edited folder when auto-export is on.
+  const applyTemplateTo = async (t: StyleTemplate, all: boolean) => {
+    const paths = all ? photos.map((p) => p.path) : loaded ? [loaded.path] : []
+    let done = 0
+    const failed: string[] = []
+    const limited = new Set<string>()
+    for (const path of paths) {
+      if (all) setTemplateBusy(`Applying “${t.name}” to ${done + 1} of ${paths.length}…`)
+      try {
+        if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
+        mutate(path, (e) => {
+          const { global, unreachable } = applyTemplate(e, t)
+          if (unreachable.length) limited.add(path.split(/[\\/]/).pop() ?? path)
+          const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(t.crs ?? {})])]
+          return { ...e, global, crs: t.crs, crsHistory }
+        })
+        if (path !== currentPath.current && autoExportRef.current) {
+          await saveNow(path)
+          exportPhotoRef.current(path, true).catch(() => undefined)
+        }
+        done++
+      } catch {
+        failed.push(path.split(/[\\/]/).pop() ?? path)
+      }
+    }
+    setTemplateBusy(null)
+    setShowOriginal(false)
+    const notes = [
+      failed.length ? `Couldn’t open: ${failed.slice(0, 3).join(', ')}.` : '',
+      limited.size
+        ? `On ${[...limited].slice(0, 3).join(', ')} a whole-photo AI edit pulls too far the other way for the sliders to match the template; turn that edit off for the exact look.`
+        : ''
+    ].filter(Boolean)
+    if (all || notes.length) flash([all ? `Applied “${t.name}” to ${done} photo${done === 1 ? '' : 's'}.` : '', ...notes].filter(Boolean).join(' '))
+  }
+
+  const importTemplatesFromFiles = async () => {
+    const r = await api.importTemplates()
+    setTemplates(r.list)
+    if (r.added) flash(`Imported ${r.added} template${r.added === 1 ? '' : 's'}.${r.errors.length ? ` Skipped: ${r.errors.join('; ')}` : ''}`)
+    else if (r.errors.length) flash(`Couldn’t import: ${r.errors.join('; ')}`)
+  }
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -900,6 +990,23 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+              )}
+              {edits && loaded && ready && (
+                <TemplatesPanel
+                  templates={templates}
+                  photoCount={photos.length}
+                  editedCount={photos.filter((p) => p.edited).length}
+                  busy={templateBusy}
+                  onSave={saveLookAsTemplate}
+                  onLearn={learnTemplate}
+                  onApply={applyTemplateTo}
+                  onImport={importTemplatesFromFiles}
+                  onShare={async (t) => {
+                    const f = await api.exportTemplate(t.id)
+                    if (f) flash(`Saved “${t.name}” to ${f}. Send that file to anyone using AI Photo Editor.`)
+                  }}
+                  onDelete={async (t) => setTemplates(await api.deleteTemplate(t.id))}
+                />
               )}
               <p className="muted tip">Tip: click on the photo to leave an edit comment at that spot.</p>
             </div>

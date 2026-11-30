@@ -18,6 +18,15 @@ A Windows photo editor where you click a spot on a photo, say what should change
 - **`edited` folder:** finished files are rendered into an `edited` folder next to the originals. By default this happens automatically when you move to another photo; there's also an *Export to edited* button. Output is a layered 16-bit PSD (each point edit is its own layer with an editable mask) plus a max-quality JPEG. You can switch formats, including TIFF, in Settings.
 - **Lightroom sync (optional, on by default):** for RAW files, whole-photo edits are merged into the `.xmp` sidecar so Lightroom Classic shows them (use *Metadata → Read Metadata from Files*). Your existing Lightroom settings are kept, and the original sidecar is backed up to `edited/.aiedit/` the first time.
 
+### Style templates
+
+Under *Templates* in the Whole photo panel:
+
+- **Save this look:** keeps the photo's whole-photo sliders as a named template.
+- **Learn my style:** builds a template from the typical look (median of each slider) of every edited photo in the list.
+- **Apply / Apply to all:** sets a template's sliders on this photo or every photo in the list. Point edits are kept, everything autosaves, and with auto-export on, the other photos are rendered into `edited` right away.
+- **Share / Import:** a template saves as an `.aitemplate` file you can send to someone. *Import* reads those files and Lightroom / Camera Raw `.xmp` presets (the tone, colour and presence sliders; other preset settings are ignored).
+
 ## Setup
 
 1. Install from the latest **Build Windows installer** run under the repository's *Actions* tab (download the `AI-Photo-Editor-Setup` artifact).
@@ -48,6 +57,5 @@ Layout:
 - The on-screen preview is a fast approximation on a 2048 px preview. The exported file is Adobe Camera Raw's real render.
 - Point edits are delivered as masked layers in the PSD and JPEG. Lightroom gets the whole-photo edits only, because Lightroom doesn't accept masks from outside apps.
 - PSD files can't be opened for editing, because Camera Raw doesn't process them. Use the raw, TIFF or JPEG.
-- Generative edits, like removing objects, aren't supported yet. The AI will say when a request needs one.
 - A rotated Lightroom crop isn't applied to exports (an unrotated crop is). The app shows a note when this happens.
 - On RAW photos, Camera Raw needs an absolute Tint once Temperature changes, and most raw files don't record Adobe's as-shot tint. If the photo was still on "As Shot", a warmth change starts Tint from 0, so set Tint by hand if the camera's tint was far off. If you already set a custom white balance in Lightroom, your tint is kept.

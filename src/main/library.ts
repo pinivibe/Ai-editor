@@ -5,6 +5,7 @@
 // into the raw file's `.xmp` sidecar so Lightroom picks the edits up.
 
 import { DEFAULT_BLEND } from '@shared/types'
+import { lookExtras } from '../shared/templates'
 import { promises as fs, existsSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -223,7 +224,7 @@ export async function saveEdits(photoPath: string, edits: PhotoEdits): Promise<v
 export async function syncLightroomSidecar(photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<string | null> {
   if (!isRaw(photoPath) || ext(photoPath) === 'dng') return null
   const sidecar = sidecarPathFor(photoPath)
-  const settings = toCrsSettings(effectiveGlobal(edits), { isRaw: true, asShotKelvin })
+  const settings = { ...lookExtras(edits.crs ?? {}), ...toCrsSettings(effectiveGlobal(edits), { isRaw: true, asShotKelvin }) }
   let xml: string
   if (existsSync(sidecar)) {
     const existing = await fs.readFile(sidecar, 'utf8')
@@ -232,7 +233,16 @@ export async function syncLightroomSidecar(photoPath: string, edits: PhotoEdits,
       await fs.mkdir(path.dirname(backup), { recursive: true })
       await fs.writeFile(backup, existing, 'utf8')
     }
-    xml = mergeXmp(existing, settings)
+    // Settings an earlier template wrote and the current one doesn't have go back to what
+    // Lightroom had before (from the backup), or are removed.
+    const stale = (edits.crsHistory ?? []).filter((k) => !(k in settings))
+    const original = existsSync(backup) ? await fs.readFile(backup, 'utf8') : ''
+    const restore: Record<string, string> = {}
+    for (const k of stale) {
+      const v = /^\w+$/.test(k) ? new RegExp(`crs:${k}="([^"]*)"`).exec(original)?.[1] : undefined
+      if (v !== undefined) restore[k] = v.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&amp;/g, '&')
+    }
+    xml = mergeXmp(existing, { ...restore, ...settings }, stale)
   } else {
     xml = buildXmp(settings)
   }

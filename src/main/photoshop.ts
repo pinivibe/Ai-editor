@@ -16,6 +16,7 @@ import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { exiftool } from 'exiftool-vendored'
 import type { ExportRequest, ExportResult, PointEdit } from '../shared/types'
+import { lookExtras } from '../shared/templates'
 import { buildXmp, effectiveGlobal, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
 import { embeddedXmp, isRaw, isSupported } from './library'
 
@@ -276,14 +277,14 @@ export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: num
   const jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-editor-job-'))
   try {
     const global = effectiveGlobal(req.edits)
-    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), toCrsSettings(global, { isRaw: raw, asShotKelvin }))
+    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), { ...lookExtras(req.edits.crs ?? {}), ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) })
     const layers: JsxLayer[] = []
     for (let i = 0; i < req.layers.length; i++) {
       const L = req.layers[i]
       const pins = L.pinIds.map((id) => req.edits.points.find((p) => p.id === id)).filter((p): p is PointEdit => !!p)
       if (!pins.length) continue
       const adj = pins.reduce((acc, p) => stackAdjustments(acc, p.adjustments), global)
-      const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), toCrsSettings(adj, { isRaw: raw, asShotKelvin }))
+      const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) })
       const maskFile = path.join(jobDir, `layer${i}-mask.png`)
       await fs.writeFile(maskFile, Buffer.from(L.maskPng.replace(/^data:image\/png;base64,/, ''), 'base64'))
       layers.push({ file, mask: maskFile, name: L.name })
