@@ -828,6 +828,33 @@ export default function App() {
     else if (r.errors.length) flash(`Couldn’t import: ${r.errors.join('; ')}`)
   }
 
+  // For an AI-painted pin, "Show mask" shows exactly the area the AI changed (the layer's alpha).
+  const [genArea, setGenArea] = useState<{ file: string; mask: Float32Array } | null>(null)
+  const selectedGenFile = edits?.points.find((p) => p.id === selectedId)?.gen
+  const genAreaFile = showMask && selectedGenFile?.status === 'ready' ? selectedGenFile.file : undefined
+  useEffect(() => {
+    if (!genAreaFile || !loaded || !genUrls[genAreaFile] || genArea?.file === genAreaFile) return
+    let cancelled = false
+    loadImage(genUrls[genAreaFile])
+      .then((img) => {
+        const w = loaded.canvas.width
+        const h = loaded.canvas.height
+        const c = document.createElement('canvas')
+        c.width = w
+        c.height = h
+        const ctx = c.getContext('2d')!
+        ctx.drawImage(img, 0, 0, w, h)
+        const d = ctx.getImageData(0, 0, w, h).data
+        const mask = new Float32Array(w * h)
+        for (let i = 0; i < mask.length; i++) mask[i] = d[i * 4 + 3] / 255
+        if (!cancelled) setGenArea({ file: genAreaFile, mask })
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [genAreaFile, loaded, genUrls, genArea])
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -1019,7 +1046,7 @@ export default function App() {
               genUrls={edits.points
                 .filter((p) => p.enabled && p.gen?.status === 'ready' && p.gen.file && genUrls[p.gen.file])
                 .map((p) => lookedGen[p.gen!.file!] ?? genUrls[p.gen!.file!])}
-              overlayMask={showMask && selectedId && !hidePins && !showOriginal ? featheredMasks.get(selectedId) ?? null : null}
+              overlayMask={showMask && selectedId && !hidePins && !showOriginal ? (genAreaFile && genArea?.file === genAreaFile ? genArea.mask : featheredMasks.get(selectedId) ?? null) : null}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
                 setDraft(null)
