@@ -150,3 +150,8 @@ input[type='range']::-webkit-slider-thumb { -webkit-appearance: none; width: 12p
 .template-name { display: flex; gap: 6px; margin-bottom: 6px; }
 .template-name input { flex: 1; min-width: 0; }
 .small-text { font-size: 12px; margin: 4px 0; }
+
+.panel-actions {
+  display: flex;
+  gap: 6px;
+}

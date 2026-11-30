@@ -6,7 +6,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
-import { ADJUSTMENT_RANGES, clampAdjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
+import { ADJUSTMENT_RANGES, clampAdjustments, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
 
@@ -91,6 +91,27 @@ How to decide:
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
 - Keep the explanation short and concrete, like a colleague: "Pulled the sky down 0.6 stop and added a little dehaze so the clouds hold detail."`
 
+const AUTO_SYSTEM = `You are a senior colourist and retoucher doing the first, neutral colour correction of a photograph, the way a top Lightroom / Camera Raw editor would before any creative look is applied. You see the photo exactly as it came out of the camera (no adjustments applied) and you set the whole-photo sliders.
+
+Goals, in order:
+1. White balance: neutral greys and whites, believable light. Keep the mood of the light (golden hour stays warm, blue hour stays cool, candlelight stays warm), only remove colour casts the eye would not see in person (green fluorescent, blue shade, orange tungsten that is too strong). Temperature and tint are relative shifts, usually within -30..+30.
+2. Skin tones: natural, healthy and consistent; no orange, grey, magenta or green skin. If there are people, skin wins over everything else when setting white balance.
+3. Exposure: the subject correctly exposed, midtones open, nothing important crushed or blown. Usually -1..+1 stop.
+4. Tonal range: recover highlight detail (highlights negative) and open shadows (shadows positive) only as much as the photo needs; set whites and blacks so the histogram fills the range without clipping. Keep it natural: no HDR look, no grey haze.
+5. Contrast and presence: modest contrast (-15..+25), clarity and texture usually 0..+15, dehaze only for real haze (0..+20).
+6. Colour: natural, clean colour. Prefer vibrance over saturation; saturation usually -5..+5, vibrance 0..+25. Never neon, never muddy.
+
+Rules:
+- A correction, not a style: someone should look at the result and think it is simply a well-shot photo.
+- If a slider is already right, leave it at 0. Small, precise moves beat big ones.
+- Never ask for anything generative; only the sliders.
+- Explanation: one short sentence for the photographer, in plain words, saying what you corrected (e.g. "Removed the green cast, lifted the shadows and brought back the sky").`
+
+const AutoSchema = z.object({
+  adjustments: AdjustmentSchema,
+  explanation: z.string()
+})
+
 export class ClaudeInterpreter {
   private client: Anthropic | null = null
   constructor(
@@ -105,6 +126,34 @@ export class ClaudeInterpreter {
       this.client = new Anthropic({ apiKey: key })
     }
     return this.client
+  }
+
+  /** A neutral, natural colour correction of the whole photo, as slider values. */
+  async autoCorrect(previewJpeg: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
+    const client = this.ensureClient()
+    const response = await client.beta.messages.parse({
+      model: this.getModel() || DEFAULT_MODEL,
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'medium', format: zodOutputFormat(AutoSchema) },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: AUTO_SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'The photo as shot, with no adjustments:' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
+            { type: 'text', text: 'Colour-correct it. Return the whole-photo slider values.' }
+          ]
+        }
+      ]
+    })
+    if (response.stop_reason === 'refusal') throw new Error('Claude declined to correct this photo.')
+    const parsed = response.parsed_output
+    if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
+    return { adjustments: clampAdjustments(parsed.adjustments), explanation: parsed.explanation }
   }
 
   async interpret(req: InterpretRequest): Promise<InterpretResult> {

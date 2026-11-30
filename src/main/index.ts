@@ -206,6 +206,11 @@ function registerIpc(): void {
         }
       : interpreter.interpret(req)
   )
+  ipcMain.handle('auto-correct', (_e, previewJpeg: string) =>
+    fake
+      ? { adjustments: { exposure: 0.35, temperature: 8, shadows: 20, vibrance: 10 }, explanation: 'Test: warmer and brighter.' }
+      : interpreter.autoCorrect(previewJpeg)
+  )
   ipcMain.handle('paint', (_e, req: PaintRequest) =>
     fake
       ? { ok: true, png: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' }

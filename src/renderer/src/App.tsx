@@ -504,6 +504,33 @@ export default function App() {
     [loaded, updatePin]
   )
 
+  // ---------- auto colour correction ----------
+  // Claude looks at the photo as shot and sets the whole-photo sliders for a neutral, natural
+  // correction. Point edits are kept; the sliders stay editable and autosave like any change.
+  const [autoBusy, setAutoBusy] = useState(false)
+  const autoColor = useCallback(async () => {
+    const ctx = loaded
+    if (!ctx || autoBusy) return
+    setAutoBusy(true)
+    try {
+      const W = ctx.canvas.width
+      const H = ctx.canvas.height
+      const c = document.createElement('canvas')
+      c.width = W
+      c.height = H
+      c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
+      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9))
+      setShowOriginal(false)
+      bumpQuality()
+      mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
+      flash(res.explanation || 'Colour corrected.')
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setAutoBusy(false)
+    }
+  }, [loaded, autoBusy, mutate])
+
   // ---------- generative changes (add / remove / replace) ----------
 
   // A newer request for the same pin wins; older results are dropped before they're saved.
@@ -973,13 +1000,18 @@ export default function App() {
               <div className="panel-header">
                 <span className="panel-title">Whole photo</span>
                 {edits && loaded && ready && (
-                  <button
-                    className="ghost small"
-                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
-                    title="Reset all sliders"
-                  >
-                    Reset
-                  </button>
+                  <span className="panel-actions">
+                    <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
+                      {autoBusy ? 'Correcting…' : 'Auto colour'}
+                    </button>
+                    <button
+                      className="ghost small"
+                      onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
+                      title="Reset all sliders"
+                    >
+                      Reset
+                    </button>
+                  </span>
                 )}
               </div>
               {edits && loaded && ready ? (
