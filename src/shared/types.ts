@@ -161,6 +161,8 @@ export interface PhotoEdits {
   crs?: Record<string, string>
   /** Every extra setting a template has written, so a later template can take it back out. */
   crsHistory?: string[]
+  /** The look (template) last applied, with the sliders from before it, so it can be removed in one click. */
+  look?: { id: string; name: string; before: Adjustments }
   /** Set once pins use blend edges (older files had tight default edges, converted on load). */
   blend?: boolean
 }
@@ -218,6 +220,8 @@ export interface PaintRequest {
   prompt: string
   width: number
   height: number
+  /** For cost tracking. */
+  photoPath?: string
 }
 
 export interface PaintResult {

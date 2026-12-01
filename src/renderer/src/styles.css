@@ -255,3 +255,25 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .project-row.missing .project-meta { color: var(--accent-2); }
 .project-actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
 .project-row:hover .project-actions, .project-row.missing .project-actions { opacity: 1; }
+
+/* Costs in Settings */
+.cost-total { display: flex; align-items: baseline; gap: 10px; margin: 8px 0 12px; }
+.cost-big { font-size: 26px; font-weight: 600; letter-spacing: -0.02em; }
+.cost-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 12px; }
+.cost-table td { padding: 6px 4px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+.cost-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* One-click remove / hide per edit, section resets, applied look */
+.pin-list-item { display: flex; align-items: center; gap: 2px; padding: 0; }
+.pin-list-item.off .pin-list-open { opacity: 0.45; }
+.pin-list-open { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center; text-align: left; background: transparent; border: none; box-shadow: none; padding: 6px 6px; }
+.pin-list-open:hover:not(:disabled) { background: transparent; }
+.pin-list-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.icon-button { background: transparent; border: none; box-shadow: none; color: var(--muted); padding: 4px 7px; border-radius: 6px; font-size: 12px; line-height: 1; opacity: 0.6; }
+.pin-list-item:hover .icon-button { opacity: 1; }
+.icon-button:hover:not(:disabled) { background: rgba(255,255,255,0.08); color: var(--text); }
+.icon-button.danger-hover:hover:not(:disabled) { color: #ff6b6b; }
+.slider-group-title { display: flex; justify-content: space-between; align-items: center; }
+.link-button { background: none; border: none; box-shadow: none; padding: 0; color: var(--accent, #0a84ff); font-size: 11px; cursor: pointer; text-transform: none; letter-spacing: 0; }
+.link-button:hover:not(:disabled) { background: none; text-decoration: underline; }
+.look-chip { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; margin-bottom: 12px; border-radius: 8px; background: rgba(255,255,255,0.05); font-size: 12px; }

@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StyleTemplate } from '../shared/templates'
 import type { Project } from '../shared/projects'
+import type { UsageSummary } from '../shared/usage'
 import type { Adjustments, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
@@ -12,6 +13,7 @@ export interface AppSettings {
   syncLightroom: boolean
   formats: Array<'psd' | 'tiff' | 'jpeg'>
   lastFolder?: string
+  imageEditCost: number
 }
 
 export interface ExportStatus extends Partial<ExportResult> {
@@ -39,8 +41,9 @@ const api = {
   saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
     ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
   interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
-  autoCorrect: (previewJpeg: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> =>
-    ipcRenderer.invoke('auto-correct', previewJpeg),
+  autoCorrect: (previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> =>
+    ipcRenderer.invoke('auto-correct', previewJpeg, photoPath),
+  usageSummary: (): Promise<UsageSummary> => ipcRenderer.invoke('usage-summary'),
   paint: (req: PaintRequest): Promise<PaintResult> => ipcRenderer.invoke('paint', req),
   saveGenPng: (photoPath: string, pinId: string, dataUrl: string): Promise<string> => ipcRenderer.invoke('save-gen-png', photoPath, pinId, dataUrl),
   setOpenAiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-openai-key', key),

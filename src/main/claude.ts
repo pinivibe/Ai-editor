@@ -116,11 +116,14 @@ const AutoSchema = z.object({
   explanation: z.string()
 })
 
+export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
+
 export class ClaudeInterpreter {
   private client: Anthropic | null = null
   constructor(
     private getKey: () => string | null,
-    private getModel: () => string
+    private getModel: () => string,
+    private onUsage: UsageHook = () => undefined
   ) {}
 
   private ensureClient(): Anthropic {
@@ -133,10 +136,11 @@ export class ClaudeInterpreter {
   }
 
   /** A neutral, natural colour correction of the whole photo, as slider values. */
-  async autoCorrect(previewJpeg: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
+  async autoCorrect(previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
     const client = this.ensureClient()
+    const model = this.getModel() || DEFAULT_MODEL
     const response = await client.beta.messages.parse({
-      model: this.getModel() || DEFAULT_MODEL,
+      model,
       max_tokens: 16000,
       thinking: { type: 'adaptive' },
       output_config: { effort: 'medium', format: zodOutputFormat(AutoSchema) },
@@ -154,6 +158,7 @@ export class ClaudeInterpreter {
         }
       ]
     })
+    this.onUsage('auto-colour', response.model ?? model, response.usage, photoPath)
     if (response.stop_reason === 'refusal') throw new Error('Claude declined to correct this photo.')
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
@@ -196,8 +201,9 @@ export class ClaudeInterpreter {
     }
     content.push({ type: 'text', text: context })
 
+    const model = this.getModel() || DEFAULT_MODEL
     const response = await client.beta.messages.parse({
-      model: this.getModel() || DEFAULT_MODEL,
+      model,
       max_tokens: 16000,
       thinking: { type: 'adaptive' },
       output_config: { effort: 'medium', format: zodOutputFormat(ResultSchema) },
@@ -208,6 +214,7 @@ export class ClaudeInterpreter {
       messages: [{ role: 'user', content }]
     })
 
+    this.onUsage('comment', response.model ?? model, response.usage, req.photoPath)
     if (response.stop_reason === 'refusal') {
       throw new Error('Claude declined this request. Try rewording the comment.')
     }

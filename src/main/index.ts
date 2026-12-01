@@ -8,6 +8,8 @@ import { exiftool } from 'exiftool-vendored'
 import type { ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter } from './claude'
+import { recordUsage, usageSummary } from './usage'
+import { claudeCost } from '../shared/usage'
 import { listProjects, locateProject, projectForFolder, removeProject, updateProject } from './projects'
 import {
   editedDirFor,
@@ -34,7 +36,18 @@ let watcher: FSWatcher | null = null
 const { autoUpdater } = electronUpdater
 const allowedFiles = new Set<string>()
 
-const interpreter = new ClaudeInterpreter(getApiKey, () => loadSettings().model)
+const interpreter = new ClaudeInterpreter(getApiKey, () => loadSettings().model, (kind, model, usage, photoPath) => {
+  void recordUsage({
+    kind,
+    model,
+    photoPath,
+    inputTokens: usage.input_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+    cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
+    cost: claudeCost(model, usage)
+  })
+})
 
 function createWindow(): void {
   win = new BrowserWindow({
@@ -216,16 +229,23 @@ function registerIpc(): void {
         }
       : interpreter.interpret(req)
   )
-  ipcMain.handle('auto-correct', (_e, previewJpeg: string) =>
+  ipcMain.handle('auto-correct', (_e, previewJpeg: string, photoPath?: string) =>
     fake
       ? { adjustments: { exposure: 0.35, temperature: 8, shadows: 20, vibrance: 10 }, explanation: 'Test: warmer and brighter.' }
-      : interpreter.autoCorrect(previewJpeg)
+      : interpreter.autoCorrect(previewJpeg, photoPath)
   )
   ipcMain.handle('paint', (_e, req: PaintRequest) =>
     fake
       ? { ok: true, png: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' }
-      : paintWithImageAi(req, getOpenAiKey(), loadSettings().imageModel)
+      : paintWithImageAi(req, getOpenAiKey(), loadSettings().imageModel).then((r) => {
+          if (r.ok) {
+            const s = loadSettings()
+            void recordUsage({ kind: 'image', model: s.imageModel, photoPath: req.photoPath, inputTokens: 0, outputTokens: 0, cost: s.imageEditCost })
+          }
+          return r
+        })
   )
+  ipcMain.handle('usage-summary', () => usageSummary())
   ipcMain.handle('save-gen-png', async (_e, photoPath: string, pinId: string, dataUrl: string) => {
     const file = newGenFile(photoPath, pinId)
     await fsp.mkdir(path.dirname(file), { recursive: true })

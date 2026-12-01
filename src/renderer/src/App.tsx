@@ -658,7 +658,7 @@ export default function App() {
       c.width = W
       c.height = H
       c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
-      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9))
+      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), ctx.path)
       setShowOriginal(false)
       bumpQuality()
       mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
@@ -741,7 +741,7 @@ export default function App() {
           }
         }
         const crop = await preparePaintCrop(info.url, area, W, H, baked, local, overlays)
-        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height })
+        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height, photoPath: path })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
         const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly)
@@ -899,7 +899,7 @@ export default function App() {
           const { global, unreachable } = applyTemplate(e, t)
           if (unreachable.length) limited.add(path.split(/[\\/]/).pop() ?? path)
           const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(t.crs ?? {})])]
-          return { ...e, global, crs: t.crs, crsHistory }
+          return { ...e, global, crs: t.crs, crsHistory, look: { id: t.id, name: t.name, before: e.look?.before ?? e.global } }
         })
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
@@ -1202,12 +1202,25 @@ export default function App() {
                 {edits.points.length ? (
                   <div className="pin-list">
                     {edits.points.map((p, i) => (
-                      <button key={p.id} className="pin-list-item" onClick={() => setSelectedId(p.id)}>
-                        <span className="pin-badge">{i + 1}</span>
-                        <span className="pin-list-text">{p.thread[0]?.text}</span>
-                        {p.gen && <span className="pin-kind">AI</span>}
-                        {(p.status === 'thinking' || p.gen?.status === 'working') && <span className="muted">…</span>}
-                      </button>
+                      <div key={p.id} className={p.enabled ? 'pin-list-item' : 'pin-list-item off'}>
+                        <button className="pin-list-open" onClick={() => setSelectedId(p.id)} title="Open this edit">
+                          <span className="pin-badge">{i + 1}</span>
+                          <span className="pin-list-text">{p.thread[0]?.text}</span>
+                          {p.gen && <span className="pin-kind">AI</span>}
+                          {(p.status === 'thinking' || p.gen?.status === 'working') && <span className="muted">…</span>}
+                        </button>
+                        <button
+                          className="icon-button"
+                          onClick={() => updatePin(loaded.path, p.id, (x) => ({ ...x, enabled: !x.enabled }))}
+                          title={p.enabled ? 'Hide this edit (keeps it, so you can turn it back on)' : 'Show this edit again'}
+                          aria-label={p.enabled ? 'Hide edit' : 'Show edit'}
+                        >
+                          {p.enabled ? '◉' : '○'}
+                        </button>
+                        <button className="icon-button danger-hover" onClick={() => deletePin(p.id)} title="Remove just this edit (Ctrl+Z brings it back)" aria-label="Remove edit">
+                          ✕
+                        </button>
+                      </div>
                     ))}
                   </div>
                 ) : (
@@ -1244,19 +1257,40 @@ export default function App() {
                   </button>
                   <button
                     className="ghost small"
-                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
-                    title="Reset all sliders"
+                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global, crs: undefined, look: undefined }))}
+                    title="Reset every whole-photo slider and remove the applied look (point edits stay)"
                   >
                     Reset
                   </button>
                 </span>
               </div>
+              {edits.look && (
+                <div className="look-chip">
+                  <span>
+                    Look: <b>{edits.look.name}</b>
+                  </span>
+                  <button
+                    className="link-button"
+                    onClick={() => {
+                      setShowOriginal(false)
+                      mutate(loaded.path, (e) => ({ ...e, global: e.look?.before ?? e.global, crs: undefined, look: undefined }))
+                    }}
+                    title="Take this look off and go back to your sliders from before it"
+                  >
+                    Remove look
+                  </button>
+                </div>
+              )}
               <Sliders
                 values={edits.global}
                 onChange={(k, v) => {
                   setShowOriginal(false)
                   bumpQuality()
                   mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))
+                }}
+                onReset={(ks) => {
+                  setShowOriginal(false)
+                  mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, ...Object.fromEntries(ks.map((k) => [k, 0])) } }))
                 }}
               />
             </div>
