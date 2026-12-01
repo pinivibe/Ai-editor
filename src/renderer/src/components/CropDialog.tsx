@@ -121,6 +121,7 @@ export function CropDialog({ url, width, height, initial, onApply, onClose }: Pr
     height: box.h,
     transform: `rotate(${angle}deg) scale(${1 / k})`
   }
+  const rectStyle = { left: `${crop.left * 100}%`, top: `${crop.top * 100}%`, width: `${(crop.right - crop.left) * 100}%`, height: `${(crop.bottom - crop.top) * 100}%` }
   const isFull = Math.abs(angle) < 0.01 && crop.left <= 0.0005 && crop.top <= 0.0005 && crop.right >= 0.9995 && crop.bottom >= 0.9995
 
   return (
@@ -128,13 +129,13 @@ export function CropDialog({ url, width, height, initial, onApply, onClose }: Pr
       <div className="modal crop-modal" onClick={(e) => e.stopPropagation()}>
         <h2>Crop &amp; straighten</h2>
         <div className="crop-stage" ref={boxRef} style={{ width: box.w, height: box.h }} onPointerMove={onMove} onPointerUp={onUp}>
-          <img src={url} alt="" draggable={false} style={imgStyle} className="crop-img" />
-          <div
-            className="crop-rect"
-            style={{ left: `${crop.left * 100}%`, top: `${crop.top * 100}%`, width: `${(crop.right - crop.left) * 100}%`, height: `${(crop.bottom - crop.top) * 100}%` }}
-            onPointerDown={onDown('move')}
-          >
-            <div className="crop-grid" />
+          <div className="crop-clip">
+            <img src={url} alt="" draggable={false} style={imgStyle} className="crop-img" />
+            <div className="crop-rect" style={rectStyle}>
+              <div className="crop-grid" />
+            </div>
+          </div>
+          <div className="crop-hit" style={rectStyle} onPointerDown={onDown('move')}>
             {(['nw', 'ne', 'sw', 'se', 'n', 's', 'e', 'w'] as Handle[]).map((h) => (
               <div key={h} className={`crop-handle ${h}`} onPointerDown={onDown(h)} />
             ))}

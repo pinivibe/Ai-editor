@@ -306,9 +306,11 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 
 /* Crop & straighten */
 .crop-modal { width: auto; max-width: calc(100vw - 80px); }
-.crop-stage { position: relative; overflow: hidden; margin: 8px auto 12px; background: #000; border-radius: 6px; touch-action: none; user-select: none; }
+.crop-stage { position: relative; overflow: visible; margin: 8px auto 12px; background: #000; border-radius: 6px; touch-action: none; user-select: none; }
 .crop-img { position: absolute; left: 0; top: 0; transform-origin: 50% 50%; pointer-events: none; }
-.crop-rect { position: absolute; box-shadow: 0 0 0 9999px rgba(0,0,0,0.55); outline: 1px solid rgba(255,255,255,0.85); cursor: move; }
+.crop-clip { position: absolute; inset: 0; overflow: hidden; border-radius: 6px; }
+.crop-rect { position: absolute; box-shadow: 0 0 0 9999px rgba(0,0,0,0.55); outline: 1px solid rgba(255,255,255,0.85); pointer-events: none; }
+.crop-hit { position: absolute; cursor: move; }
 .crop-grid { position: absolute; inset: 0; pointer-events: none;
   background-image: linear-gradient(to right, transparent calc(33.33% - 0.5px), rgba(255,255,255,0.35) calc(33.33% - 0.5px), rgba(255,255,255,0.35) calc(33.33% + 0.5px), transparent calc(33.33% + 0.5px), transparent calc(66.66% - 0.5px), rgba(255,255,255,0.35) calc(66.66% - 0.5px), rgba(255,255,255,0.35) calc(66.66% + 0.5px), transparent calc(66.66% + 0.5px)),
     linear-gradient(to bottom, transparent calc(33.33% - 0.5px), rgba(255,255,255,0.35) calc(33.33% - 0.5px), rgba(255,255,255,0.35) calc(33.33% + 0.5px), transparent calc(33.33% + 0.5px), transparent calc(66.66% - 0.5px), rgba(255,255,255,0.35) calc(66.66% - 0.5px), rgba(255,255,255,0.35) calc(66.66% + 0.5px), transparent calc(66.66% + 0.5px)); }
@@ -334,3 +336,4 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .suggest-list { display: flex; flex-direction: column; gap: 8px; }
 .suggest-item { display: flex; gap: 10px; align-items: center; justify-content: space-between; font-size: 12px; }
 .suggest-item .muted { font-size: 11px; margin-top: 2px; }
+.toolbar { position: relative; z-index: 30; }

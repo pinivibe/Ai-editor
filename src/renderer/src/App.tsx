@@ -1152,6 +1152,20 @@ export default function App() {
     else setIndex(next.findIndex((q) => q.path === currentPath.current))
   }
   const [photoMenu, setPhotoMenu] = useState(false)
+  useEffect(() => {
+    if (!photoMenu) return
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
+      if (e.type === 'pointerdown' && (e.target as HTMLElement).closest('.menu-anchor')) return
+      setPhotoMenu(false)
+    }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', close)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', close)
+    }
+  }, [photoMenu])
 
   // ---------- crop, straighten, lens ----------
   const [showCrop, setShowCrop] = useState<string | null>(null)
@@ -1353,7 +1367,7 @@ export default function App() {
                 Photo ▾
               </button>
               {photoMenu && (
-                <div className="menu" onMouseLeave={() => setPhotoMenu(false)} onClick={() => setPhotoMenu(false)}>
+                <div className="menu" onClick={() => setPhotoMenu(false)}>
                   <button onClick={copySettings}>
                     Copy settings <kbd>Ctrl+Shift+C</kbd>
                   </button>
