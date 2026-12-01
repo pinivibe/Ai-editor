@@ -558,7 +558,9 @@ export async function compositePaint(
   mh: number,
   fullW: number,
   fullH: number,
-  changedOnly = false
+  changedOnly = false,
+  /** Never let the soft edge reach outside `mask` (a kept person stays pixel-exact). */
+  insideOnly = false
 ): Promise<string> {
   const painted = await matchToPhoto(crop, await loadImage(paintedPng), mask, mw, mh, changedOnly)
   const px = Math.round(crop.u0 * fullW)
@@ -580,7 +582,7 @@ export async function compositePaint(
   const mctx = mc.getContext('2d')!
   const md = mctx.createImageData(mw, mh)
   for (let i = 0; i < soft.length; i++) {
-    md.data[i * 4 + 3] = Math.round(Math.min(1, soft[i]) * 255)
+    md.data[i * 4 + 3] = Math.round(Math.min(1, soft[i], insideOnly ? mask[i] : 1) * 255)
   }
   mctx.putImageData(md, 0, 0)
   pctx.globalCompositeOperation = 'destination-in'
