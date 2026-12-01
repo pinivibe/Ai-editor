@@ -26,6 +26,9 @@ export const RETOUCH_NOTE: Record<RetouchTool, string> = {
   teeth: 'Whitened the teeth (brighter, less yellow) without touching the lips. Drag the sliders to taste.'
 }
 
+/** The photo to retouch from: the original with earlier retouches on it, at the preview's size. */
+export type RetouchSource = HTMLCanvasElement
+
 const smooth = (x: number, a: number, b: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)))
   return t * t * (3 - 2 * t)
@@ -107,8 +110,12 @@ export function pickHealSource(px: Uint8ClampedArray, w: number, h: number, cx: 
   for (let dy = -1.6 * r; dy <= 1.6 * r; dy += step)
     for (let dx = -1.6 * r; dx <= 1.6 * r; dx += step) {
       const d = Math.hypot(dx, dy)
-      if (d >= 1.1 * r && d <= 1.6 * r) ring.push([dx, dy])
+      // Only samples around the target that are inside the photo (a spot near the edge).
+      const tx = Math.round(cx + dx)
+      const ty = Math.round(cy + dy)
+      if (d >= 1.1 * r && d <= 1.6 * r && tx >= 0 && ty >= 0 && tx < w && ty < h) ring.push([dx, dy])
     }
+  if (ring.length < 4) return null
   const at = (x: number, y: number, c: number) => px[(Math.round(y) * w + Math.round(x)) * 4 + c]
   const inside = (x: number, y: number) => x - 1.7 * r >= 0 && y - 1.7 * r >= 0 && x + 1.7 * r < w && y + 1.7 * r < h
   let best: { sx: number; sy: number; cost: number } | null = null
@@ -148,9 +155,9 @@ export function pickHealSource(px: Uint8ClampedArray, w: number, h: number, cx: 
  * surroundings and blend it in with a soft edge. Returns a full-frame transparent PNG at
  * fullW x fullH (the photo's own size), like an AI patch, or null if there's no room.
  */
-export async function healSpot(img: HTMLImageElement, x: number, y: number, rFrac: number, fullW: number, fullH: number): Promise<string | null> {
-  const iw = img.naturalWidth
-  const ih = img.naturalHeight
+export async function healSpot(img: RetouchSource, x: number, y: number, rFrac: number, fullW: number, fullH: number): Promise<string | null> {
+  const iw = img.width
+  const ih = img.height
   const r = Math.max(2, rFrac * Math.max(iw, ih))
   const cx = x * iw
   const cy = y * ih
@@ -180,7 +187,10 @@ export async function healSpot(img: HTMLImageElement, x: number, y: number, rFra
     for (let dx = -1.5 * r; dx <= 1.5 * r; dx++) {
       const d = Math.hypot(dx, dy)
       if (d < 1.1 * r || d > 1.5 * r) continue
-      const t = (Math.round(ly + dy) * w + Math.round(lx + dx)) * 4
+      const ty = Math.round(ly + dy)
+      const tx = Math.round(lx + dx)
+      if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue
+      const t = (ty * w + tx) * 4
       const s = (Math.round(sy + dy) * w + Math.round(sx + dx)) * 4
       for (let k = 0; k < 3; k++) shift[k] += src[t + k] - src[s + k]
       n++
@@ -254,7 +264,7 @@ function boxBlur(src: Float32Array, w: number, h: number, r: number): Float32Arr
  * still looks like skin. Only where `mask` (mw x mh, skin weights) says so. Returns a
  * full-frame transparent PNG at fullW x fullH, or null if the mask is empty.
  */
-export async function smoothSkin(img: HTMLImageElement, mask: Float32Array, mw: number, mh: number, fullW: number, fullH: number): Promise<string | null> {
+export async function smoothSkin(img: RetouchSource, mask: Float32Array, mw: number, mh: number, fullW: number, fullH: number): Promise<string | null> {
   let mx0 = mw
   let my0 = mh
   let mx1 = -1
@@ -268,8 +278,8 @@ export async function smoothSkin(img: HTMLImageElement, mask: Float32Array, mw: 
         if (j > my1) my1 = j
       }
   if (mx1 < 0) return null
-  const iw = img.naturalWidth
-  const ih = img.naturalHeight
+  const iw = img.width
+  const ih = img.height
   // Work at the photo's resolution, but no more than about 2400 px across the area.
   const bx0 = (mx0 / mw) * iw
   const by0 = (my0 / mh) * ih

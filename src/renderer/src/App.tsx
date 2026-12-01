@@ -600,9 +600,23 @@ export default function App() {
         { role: 'assistant', text: RETOUCH_NOTE[tool], at: now() }
       ]
       if (tool === 'heal' || tool === 'skin') {
-        const img = await fullImage(path, info.url)
-        const fw = info.fullWidth ?? img.naturalWidth
-        const fh = info.fullHeight ?? img.naturalHeight
+        const photo = await fullImage(path, info.url)
+        const fw = info.fullWidth ?? photo.naturalWidth
+        const fh = info.fullHeight ?? photo.naturalHeight
+        // Start from the photo with earlier heals and smoothing on it, so a new retouch over
+        // the same place keeps them (AI patches carry a baked look, so they're left out).
+        const img = document.createElement('canvas')
+        img.width = photo.naturalWidth
+        img.height = photo.naturalHeight
+        const ictx = img.getContext('2d')!
+        ictx.imageSmoothingQuality = 'high'
+        ictx.drawImage(photo, 0, 0)
+        for (const p of editsByPath.current.get(path)?.points ?? []) {
+          const g = p.gen
+          if (!p.enabled || g?.status !== 'ready' || !g.file || !g.baked || Object.values(g.baked).some((v) => v)) continue
+          const url = await api.genUrl(path, g.file)
+          if (url) ictx.drawImage(await fullImage(`${path}\n${g.file}`, url), 0, 0, img.width, img.height)
+        }
         let png: string | null
         if (tool === 'heal') {
           mask = discMask(W, H, x, y, brush * 1.4)
@@ -1317,6 +1331,7 @@ export default function App() {
       // 2. Claude rates them, a burst at a time where it fits, so it can compare the frames.
       const batches = burstBatches(groups, 8)
       const bestChosen = new Map<number, Array<{ i: number; stars: number }>>()
+      const savedMarks = new Map<string, CullMark>()
       let done = 0
       let withIssues = 0
       for (const batch of batches) {
@@ -1351,6 +1366,7 @@ export default function App() {
           if (best) bestChosen.set(groups[i], [...(bestChosen.get(groups[i]) ?? []), { i, stars: r.stars }])
           marks.set(todo[i].path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason, issues, burst: burstOf(i), best })
         })
+        for (const [k, m] of marks) savedMarks.set(k, m)
         // A rating someone set while the AI was working wins.
         await save(marks, (m, n) => (m.stars ? { ...m, issues: n.issues, burst: n.burst, best: n.best } : n))
         done += batch.length
@@ -1359,7 +1375,8 @@ export default function App() {
       for (const picks of bestChosen.values()) {
         if (picks.length < 2) continue
         const top = picks.reduce((a, b) => (b.stars > a.stars || (b.stars === a.stars && stats[b.i].sharp > stats[a.i].sharp) ? b : a))
-        const losers = new Map(picks.filter((p) => p !== top).map((p) => [todo[p.i].path, { best: false } as CullMark]))
+        // Full marks (not just best: false), since a photo in another project is saved as given.
+        const losers = new Map(picks.filter((p) => p !== top).map((p) => [todo[p.i].path, { ...(savedMarks.get(todo[p.i].path) ?? {}), best: false }]))
         await save(losers, (m) => ({ ...m, best: false }))
       }
       flash(
