@@ -1,3 +1,4 @@
+import type { Geometry, LensFixes } from './geometry'
 // Shared data model between main process, preload and renderer.
 
 /** Slider values in Lightroom / Camera Raw units. */
@@ -131,9 +132,12 @@ export interface GenerativeRequest {
   prompt?: string
   /**
    * "paint": object = repaint the thing the click selected; area = a round area at the click;
-   * region = a whole zone (sky, water, wall, background) grown from the click inside `box`.
+   * region = a whole zone (sky, water, wall) grown from the click inside `box`;
+   * background = everything except the people/subjects at `keep`.
    */
-  target?: 'object' | 'area' | 'region'
+  target?: 'object' | 'area' | 'region' | 'background'
+  /** "background": points (0-1) on each person or thing to keep untouched. */
+  keep?: Array<[number, number]>
   /** "region": the zone as [left, top, right, bottom], fractions of the photo. */
   box?: [number, number, number, number]
   /** "paint" with target "area": diameter of the area as a fraction of the long edge. */
@@ -163,6 +167,10 @@ export interface PhotoEdits {
   crsHistory?: string[]
   /** The look (template) last applied, with the sliders from before it, so it can be removed in one click. */
   look?: { id: string; name: string; before: Adjustments }
+  /** Crop and straighten, applied last at export (see shared/geometry). */
+  geometry?: Geometry
+  /** Lens corrections, applied by Camera Raw at export. */
+  lens?: LensFixes
   /** Set once pins use blend edges (older files had tight default edges, converted on load). */
   blend?: boolean
 }
@@ -177,6 +185,21 @@ export interface PhotoEntry {
   isRaw: boolean
   /** Whether a `.aiedit.json` sidecar exists. */
   edited: boolean
+  /** Virtual copy number (0 or missing for the master photo). */
+  copy?: number
+  /** Culling: 0-5 stars. */
+  stars?: number
+  flag?: CullFlag
+  /** Set when the stars/flag came from AI culling and nobody changed them since. */
+  cullReason?: string
+}
+
+export type CullFlag = 'pick' | 'reject'
+
+export interface CullMark {
+  stars?: number
+  flag?: CullFlag
+  reason?: string
 }
 
 export interface PreviewInfo {

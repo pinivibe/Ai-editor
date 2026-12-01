@@ -24,10 +24,10 @@ import { nextEncouragement } from './encouragement'
 import { ProjectsDialog } from './components/ProjectsDialog'
 import type { Project } from '@shared/projects'
 import { emptyHistory, normalizeRestored, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
-import { adjustGenImage, areaMask, boxAreaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
+import { adjustGenImage, areaMask, backgroundMask, boxAreaMask, compositePaint, maskCoverage, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
-import { radialMask, segmentAt, warmUp } from './sam'
+import { radialMask, segmentAt, segmentSubjects, warmUp } from './sam'
 
 const WORKING_EDGE = 2048
 const PROXY_EDGE = 640
@@ -46,6 +46,8 @@ export default function App() {
   const [photos, setPhotos] = useState<PhotoEntry[]>([])
   const [index, setIndex] = useState(-1)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
+  const loadedRef = useRef<Loaded | null>(null)
+  loadedRef.current = loaded
   const [loadError, setLoadError] = useState<string | null>(null)
   const [edits, setEdits] = useState<PhotoEdits | null>(null)
   const [rendered, setRendered] = useState<ImageData | null>(null)
@@ -697,8 +699,19 @@ export default function App() {
         // Removals grow the selection a little so edges and shadows go too.
         // The area to paint: a whole zone (sky, water...) grown from the click, the selected
         // object, or a round area for something new.
+        const canvas = loadedRef.current?.path === path ? loadedRef.current.canvas : null
         const area =
-          !removing && g.target === 'region'
+          !removing && g.target === 'background'
+            ? await (async () => {
+                if (!canvas || canvas.width !== W || canvas.height !== H) throw new Error('Open this photo to replace its background.')
+                if (!g.keep?.length) throw new Error('Claude didn’t mark who to keep. Send the comment again.')
+                const subject = await segmentSubjects(path, canvas, g.keep).catch((err) => {
+                  console.warn('Subject segmentation failed', err)
+                  throw new Error('Couldn’t find the person to keep, so nothing was changed (the cut-out model didn’t load). Check the internet connection and press Try again.')
+                })
+                return backgroundMask(subject, W, H)
+              })()
+            : !removing && g.target === 'region'
             ? await regionMask(info.url, W, H, pin.x, pin.y, g.box)
             : !removing && g.box && g.target !== 'object'
               ? boxAreaMask(W, H, g.box)
@@ -707,7 +720,11 @@ export default function App() {
                 : growMask(mask!, W, H, removing ? 0.008 : 0.004)
         // Adding something (sunglasses, a hat, a sticker): only pixels that really changed are
         // kept, so a face or anything else the image AI re-drew around it stays the original.
-        const addOnly = !removing && g.target !== 'region' && g.target !== 'object'
+        const addOnly = !removing && g.target !== 'region' && g.target !== 'object' && g.target !== 'background'
+        const coverage = maskCoverage(area)
+        if (g.target === 'background' && coverage < 0.15) {
+          throw new Error('The person to keep covers almost the whole photo, so there was too little background to replace.')
+        }
         const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
         // Strict instructions: the image AI changes only what was asked, inside the area.
         const keep =
@@ -747,7 +764,24 @@ export default function App() {
         const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly)
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
-        updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined } } : p))
+        // Say what really changed, measured from the pixels, not what was hoped for.
+        const pct = Math.max(1, Math.round(coverage * 100))
+        const report = removing
+          ? `Done: removed it and filled about ${pct}% of the photo around it.`
+          : g.target === 'background'
+            ? `Done: repainted ${pct}% of the photo, everything except who you’re keeping, who stays exactly as shot. Click “Show mask” to see the area.`
+            : addOnly
+              ? 'Done: added it. Only the pixels that changed were placed on the photo; click “Show mask” to see them.'
+              : `Done: repainted about ${pct}% of the photo. Click “Show mask” to see the area.`
+        updatePin(path, pinId, (p) =>
+          p.gen
+            ? {
+                ...p,
+                thread: [...p.thread, { role: 'assistant', text: report, at: now() }],
+                gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined }
+              }
+            : p
+        )
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
       } catch (err) {
         if (superseded()) return

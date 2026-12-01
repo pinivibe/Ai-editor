@@ -6,6 +6,8 @@
 
 import { DEFAULT_BLEND } from '@shared/types'
 import { lookExtras } from '../shared/templates'
+import { copyKey, copyNumber, realPath, stateStem } from '../shared/photoKey'
+import { lensSettings } from '../shared/geometry'
 import { promises as fs, existsSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -15,6 +17,7 @@ import {
   RAW_EXTENSIONS,
   SUPPORTED_EXTENSIONS,
   emptyEdits,
+  type CullMark,
   type PhotoEdits,
   type PhotoEntry,
   type PreviewInfo
@@ -31,18 +34,88 @@ export const isSupported = (p: string): boolean => SUPPORTED_EXTENSIONS.includes
 export const editedDirFor = (photoPath: string): string => path.join(path.dirname(photoPath), EDITED_DIR)
 /** Where generated content (transparent full-res PNGs) for a photo is kept. */
 export const genDirFor = (photoPath: string): string => path.join(editedDirFor(photoPath), STATE_DIR, 'gen')
-const statePathFor = (photoPath: string): string =>
-  path.join(editedDirFor(photoPath), STATE_DIR, path.basename(photoPath) + '.json')
+/** Edit state for a photo key (a file path, or a virtual copy "<path>|<n>"). */
+const statePathFor = (key: string): string => path.join(editedDirFor(realPath(key)), STATE_DIR, stateStem(key) + '.json')
+
+/** Virtual copy numbers of a photo, from the state files that exist. */
+async function copiesOf(file: string): Promise<number[]> {
+  const dir = path.join(editedDirFor(file), STATE_DIR)
+  const prefix = path.basename(file) + '.copy'
+  const names = await fs.readdir(dir).catch(() => [] as string[])
+  return names
+    .filter((n) => n.startsWith(prefix) && n.endsWith('.json'))
+    .map((n) => Number(n.slice(prefix.length, -'.json'.length)))
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b)
+}
+
+// ---------- culling (stars and flags), one small file per folder ----------
+
+const cullFileFor = (folder: string): string => path.join(folder, EDITED_DIR, STATE_DIR, 'culling.json')
+
+async function readCulling(folder: string): Promise<Record<string, CullMark>> {
+  try {
+    return JSON.parse(await fs.readFile(cullFileFor(folder), 'utf8')) as Record<string, CullMark>
+  } catch {
+    return {}
+  }
+}
+
+const cullChains = new Map<string, Promise<unknown>>()
+
+/** Set (or clear, with null) the stars/flag of several photos. Keys may be in different folders. */
+export async function setCulling(marks: Array<{ key: string; mark: CullMark | null }>): Promise<void> {
+  const byFolder = new Map<string, typeof marks>()
+  for (const m of marks) {
+    const folder = path.dirname(realPath(m.key))
+    byFolder.set(folder, [...(byFolder.get(folder) ?? []), m])
+  }
+  await Promise.all(
+    [...byFolder].map(([folder, ms]) => {
+      const run = (cullChains.get(folder) ?? Promise.resolve()).then(async () => {
+        const all = await readCulling(folder)
+        for (const { key, mark } of ms) {
+          const stem = stateStem(key)
+          const clean: CullMark = {}
+          if (mark?.stars) clean.stars = Math.max(0, Math.min(5, Math.round(mark.stars)))
+          if (mark?.flag) clean.flag = mark.flag
+          if (mark?.reason) clean.reason = mark.reason
+          if (Object.keys(clean).length) all[stem] = clean
+          else delete all[stem]
+        }
+        await writeAtomic(cullFileFor(folder), JSON.stringify(all, null, 2))
+      })
+      cullChains.set(folder, run.catch(() => undefined))
+      return run
+    })
+  )
+}
+
+async function entryFor(file: string, n: number, cull: Record<string, CullMark>): Promise<PhotoEntry> {
+  const key = copyKey(file, n)
+  const name = path.basename(file)
+  const m = cull[stateStem(key)] ?? {}
+  return {
+    path: key,
+    name: n ? `${name} (copy ${n})` : name,
+    isRaw: isRaw(file),
+    edited: existsSync(statePathFor(key)),
+    ...(n ? { copy: n } : {}),
+    ...(m.stars ? { stars: m.stars } : {}),
+    ...(m.flag ? { flag: m.flag } : {}),
+    ...(m.reason ? { cullReason: m.reason } : {})
+  }
+}
+
+async function entriesFor(file: string, cull: Record<string, CullMark>): Promise<PhotoEntry[]> {
+  return Promise.all([0, ...(await copiesOf(file))].map((n) => entryFor(file, n, cull)))
+}
 
 export async function listFolder(folder: string): Promise<PhotoEntry[]> {
   const names = await fs.readdir(folder)
   const photos = names.filter((n) => isSupported(n)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-  return Promise.all(
-    photos.map(async (name) => {
-      const p = path.join(folder, name)
-      return { path: p, name, isRaw: isRaw(p), edited: existsSync(statePathFor(p)) }
-    })
-  )
+  const cull = await readCulling(folder)
+  return (await Promise.all(photos.map((name) => entriesFor(path.join(folder, name), cull)))).flat()
 }
 
 export async function listPaths(paths: string[]): Promise<PhotoEntry[]> {
@@ -51,9 +124,25 @@ export async function listPaths(paths: string[]): Promise<PhotoEntry[]> {
     const st = await fs.stat(p).catch(() => null)
     if (!st) continue
     if (st.isDirectory()) out.push(...(await listFolder(p)))
-    else if (isSupported(p)) out.push({ path: p, name: path.basename(p), isRaw: isRaw(p), edited: existsSync(statePathFor(p)) })
+    else if (isSupported(p)) out.push(...(await entriesFor(p, await readCulling(path.dirname(p)))))
   }
   return out
+}
+
+/** Make a virtual copy of a photo starting from the given edits. Returns its library entry. */
+export async function createVirtualCopy(key: string, edits: PhotoEdits): Promise<PhotoEntry> {
+  const file = realPath(key)
+  const taken = await copiesOf(file)
+  const n = (taken[taken.length - 1] ?? 0) + 1
+  await saveEdits(copyKey(file, n), edits)
+  return entryFor(file, n, await readCulling(path.dirname(file)))
+}
+
+/** Remove a virtual copy (its edits). The master photo can't be removed this way. */
+export async function removeVirtualCopy(key: string): Promise<void> {
+  if (!copyNumber(key)) throw new Error('Only virtual copies can be removed.')
+  await fs.rm(statePathFor(key), { force: true })
+  await setCulling([{ key, mark: null }])
 }
 
 /** Watch a "connected" folder and report when photos are added or removed. */
@@ -158,6 +247,7 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
     /* no edits yet */
   }
   const edits = emptyEdits()
+  photoPath = realPath(photoPath)
   // Start from the photographer's existing Lightroom settings, if any.
   const sidecar = sidecarPathFor(photoPath)
   if (isRaw(photoPath) && existsSync(sidecar)) {
@@ -222,9 +312,14 @@ export async function saveEdits(photoPath: string, edits: PhotoEdits): Promise<v
  * touch an existing sidecar we keep a backup copy, so Lightroom edits are never lost.
  */
 export async function syncLightroomSidecar(photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<string | null> {
-  if (!isRaw(photoPath) || ext(photoPath) === 'dng') return null
+  // Lightroom has one sidecar per file, which belongs to the master photo, not a virtual copy.
+  if (copyNumber(photoPath) || !isRaw(photoPath) || ext(photoPath) === 'dng') return null
   const sidecar = sidecarPathFor(photoPath)
-  const settings = { ...lookExtras(edits.crs ?? {}), ...toCrsSettings(effectiveGlobal(edits), { isRaw: true, asShotKelvin }) }
+  const settings = {
+    ...lookExtras(edits.crs ?? {}),
+    ...lensSettings(edits.lens, edits.points.some((p) => p.enabled && p.scope === 'local')),
+    ...toCrsSettings(effectiveGlobal(edits), { isRaw: true, asShotKelvin })
+  }
   let xml: string
   if (existsSync(sidecar)) {
     const existing = await fs.readFile(sidecar, 'utf8')

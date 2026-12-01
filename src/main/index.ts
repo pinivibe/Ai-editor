@@ -219,7 +219,15 @@ function registerIpc(): void {
   // AI_EDITOR_FAKE=1 swaps both AIs for stand-ins, for automated tests without API keys.
   const fake = process.env.AI_EDITOR_FAKE === '1'
   ipcMain.handle('interpret', (_e, req: InterpretRequest) =>
-    fake
+    fake && /background/i.test(req.pin.thread[req.pin.thread.length - 1]?.text ?? '')
+      ? {
+          scope: 'local',
+          adjustments: {},
+          explanation: 'Test: painting a new background.',
+          needsGenerative: true,
+          generative: { kind: 'paint', description: 'New background', prompt: 'a jungle', target: 'background', keep: [[req.pin.x, req.pin.y]] }
+        }
+      : fake
       ? {
           scope: 'local',
           adjustments: {},

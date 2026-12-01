@@ -241,6 +241,55 @@ export async function regionMask(
   return resampleMask(closed, sw, sh, w, h)
 }
 
+/**
+ * Everything except the subjects: the area to repaint for "replace the background". Holes
+ * inside a subject (between an arm and the body stays background, but a gap in the hair
+ * doesn't) are filled, and the subject is grown by a hair so the new background never eats
+ * into its edge.
+ */
+export function backgroundMask(subject: Float32Array, w: number, h: number): Float32Array {
+  const solid = new Float32Array(subject)
+  fillSmallHoles(solid, w, h, 0.002)
+  const grown = maxFilter(solid, w, h, Math.max(1, Math.round(Math.max(w, h) * 0.003)))
+  const out = new Float32Array(w * h)
+  for (let i = 0; i < out.length; i++) out[i] = grown[i] > 0.5 ? 0 : 1
+  return out
+}
+
+/** Fill enclosed holes in a mask smaller than `maxFrac` of the frame (specks SAM missed). */
+function fillSmallHoles(m: Float32Array, w: number, h: number, maxFrac: number): void {
+  const seen = new Uint8Array(w * h)
+  const limit = w * h * maxFrac
+  for (let s = 0; s < m.length; s++) {
+    if (seen[s] || m[s] >= 0.5) continue
+    const comp: number[] = []
+    let border = false
+    const stack = [s]
+    seen[s] = 1
+    while (stack.length) {
+      const i = stack.pop()!
+      comp.push(i)
+      const x = i % w
+      const y = (i - x) / w
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) border = true
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) {
+        if (j >= 0 && !seen[j] && m[j] < 0.5) {
+          seen[j] = 1
+          stack.push(j)
+        }
+      }
+    }
+    if (!border && comp.length < limit) for (const i of comp) m[i] = 1
+  }
+}
+
+/** Fraction of the frame a mask covers. */
+export function maskCoverage(m: Float32Array): number {
+  let s = 0
+  for (let i = 0; i < m.length; i++) s += m[i] > 0.5 ? 1 : 0
+  return m.length ? s / m.length : 0
+}
+
 /** Grow a mask by roughly `frac` of the long edge (so edges and shadows are included). */
 export function growMask(mask: Float32Array, w: number, h: number, frac: number): Float32Array {
   const blurred = featherMask(mask, w, h, frac)

@@ -97,6 +97,49 @@ export async function segmentAt(key: string, canvas: HTMLCanvasElement, x: numbe
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
 }
 
+/**
+ * Segment one or more subjects (people) from points spread over them, for "replace the
+ * background". All points are given to the model together as one object, and the masks of
+ * the points on their own are added, so a whole person is found even where one prompt only
+ * picks up the sweater. Returns a 0..1 mask the size of `canvas`.
+ */
+export async function segmentSubjects(key: string, canvas: HTMLCanvasElement, points: Array<[number, number]>): Promise<Float32Array> {
+  const { model, processor } = await load()
+  const e = await embed(key, canvas)
+  const w = canvas.width
+  const h = canvas.height
+  const out = new Float32Array(w * h)
+  const pts = points.map(([x, y]) => [x * w, y * h])
+  const run = async (group: number[][]) => {
+    const attempts: Array<{ input_points: unknown; input_labels: unknown }> = [
+      { input_points: [[group]], input_labels: [[group.map(() => 1)]] },
+      { input_points: [group], input_labels: [group.map(() => 1)] }
+    ]
+    for (const a of attempts) {
+      try {
+        const prompt = (await processor(e.image, a)) as Record<string, unknown>
+        const res = (await model({ ...prompt, ...e.embeddings } as never)) as { pred_masks: unknown; iou_scores: { data: Float32Array } }
+        const masks = (await (processor as unknown as {
+          post_process_masks: (m: unknown, o: unknown, r: unknown) => Promise<Array<{ data: Uint8Array; dims: number[] }>>
+        }).post_process_masks(res.pred_masks, prompt.original_sizes, prompt.reshaped_input_sizes))[0]
+        const scores = res.iou_scores.data
+        let best = 0
+        for (let i = 1; i < scores.length; i++) if (scores[i] > scores[best]) best = i
+        const plane = w * h
+        for (let i = 0; i < plane; i++) if (masks.data[best * plane + i]) out[i] = 1
+        return true
+      } catch {
+        /* try the other layout */
+      }
+    }
+    return false
+  }
+  const together = await run(pts)
+  for (const p of pts) await run([p])
+  if (!together && !out.some((v) => v > 0)) throw new Error('Could not find the person to keep.')
+  return out
+}
+
 /** Fallback when the segmentation model is unavailable: a soft circle around the click. */
 export function radialMask(w: number, h: number, x: number, y: number, radiusFrac = 0.12): Float32Array {
   const out = new Float32Array(w * h)
