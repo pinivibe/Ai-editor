@@ -1176,10 +1176,10 @@ export default function App() {
   }, [photoMenu])
 
   // ---------- crop, straighten, lens ----------
-  const [showCrop, setShowCrop] = useState<string | null>(null)
+  const [showCrop, setShowCrop] = useState<{ path: string; url: string } | null>(null)
   const openCrop = () => {
     if (!loaded) return
-    setShowCrop(loaded.canvas.toDataURL('image/jpeg', 0.9))
+    setShowCrop({ path: loaded.path, url: loaded.canvas.toDataURL('image/jpeg', 0.9) })
   }
 
   // ---------- AI suggested look (Claude Sonnet) ----------
@@ -1252,6 +1252,7 @@ export default function App() {
         return
       }
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
+      if (showCrop) return
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
@@ -1735,13 +1736,13 @@ export default function App() {
           onClose={photos.length ? () => setShowProjects(false) : undefined}
         />
       )}
-      {showCrop && loaded && edits && (
+      {showCrop && loaded && edits && loaded.path === showCrop.path && (
         <CropDialog
-          url={showCrop}
+          url={showCrop.url}
           width={loaded.canvas.width}
           height={loaded.canvas.height}
           initial={edits.geometry}
-          onApply={(g) => mutate(loaded.path, (e) => ({ ...e, geometry: g }))}
+          onApply={(g) => mutate(showCrop.path, (e) => ({ ...e, geometry: g }))}
           onClose={() => setShowCrop(null)}
         />
       )}
