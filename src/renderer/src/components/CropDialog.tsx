@@ -96,7 +96,18 @@ export function CropDialog({ url, width, height, initial, onApply, onClose }: Pr
       if (d.handle.includes('n')) c.top = clamp(s.top + dy, 0, s.bottom - min)
       if (d.handle.includes('s')) c.bottom = clamp(s.bottom + dy, s.top + min, 1)
       const r = ratioFor(aspectId)
-      if (r) {
+      if (r && (d.handle === 'n' || d.handle === 's')) {
+        // Top or bottom edge: the height follows the drag and the width follows the height (centred).
+        const pxH = (c.bottom - c.top) * box.h
+        let newW = (pxH * r) / box.w
+        const cx = (s.left + s.right) / 2
+        newW = Math.min(newW, 2 * Math.min(cx, 1 - cx))
+        const newH = (newW * box.w) / r / box.h
+        c.left = cx - newW / 2
+        c.right = cx + newW / 2
+        if (d.handle === 'n') c.top = c.bottom - newH
+        else c.bottom = c.top + newH
+      } else if (r) {
         // Keep the ratio: width follows the dragged edge, height follows width (anchored on the fixed side).
         const pxW = (c.right - c.left) * box.w
         let pxH = pxW / r

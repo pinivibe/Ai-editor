@@ -1145,6 +1145,14 @@ export default function App() {
     const p = photos[i]
     if (!p?.copy) return
     if (!window.confirm(`Remove ${p.name}? Its edits are deleted; the original photo and its edits stay.`)) return
+    // Forget everything held in memory for it, so a later copy that reuses its number starts clean.
+    clearTimeout(saveTimers.current.get(p.path))
+    saveTimers.current.delete(p.path)
+    dirty.current.delete(p.path)
+    editsByPath.current.delete(p.path)
+    infoByPath.current.delete(p.path)
+    masksByPath.current.delete(p.path)
+    historyByPath.current.delete(p.path)
     await api.removeVirtualCopy(p.path)
     const next = photos.filter((_q, j) => j !== i)
     setPhotos(next)

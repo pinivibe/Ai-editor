@@ -26,6 +26,7 @@ describe('geometry', () => {
     expect(lensSettings({ profile: true, chromatic: true }, true).LensProfileDistortionScale).toBe('0')
     expect(lensSettings({ profile: true, chromatic: false }, false).LensProfileDistortionScale).toBe('100')
     expect(lensSettings(undefined, false)).toEqual({})
+    expect(lensSettings({ profile: false, chromatic: false }, false)).toEqual({ LensProfileEnable: '0', AutoLateralCA: '0' })
   })
 })
 

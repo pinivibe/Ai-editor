@@ -88,12 +88,15 @@ export function cropPixels(w: number, h: number, g: Geometry): { left: number; t
 export function lensSettings(lens: LensFixes | undefined, keepGeometry: boolean): Record<string, string> {
   if (!lens) return {}
   const out: Record<string, string> = {}
+  // Written explicitly when off too, so a setting synced to Lightroom earlier is turned off again.
   if (lens.profile) {
     out.LensProfileEnable = '1'
     out.LensProfileSetup = 'Auto'
     out.LensProfileVignettingScale = '100'
     out.LensProfileDistortionScale = keepGeometry ? '0' : '100'
+  } else {
+    out.LensProfileEnable = '0'
   }
-  if (lens.chromatic) out.AutoLateralCA = '1'
+  out.AutoLateralCA = lens.chromatic ? '1' : '0'
   return out
 }
