@@ -17,6 +17,10 @@ import { Filmstrip, passesFilter, type CullFilter } from './components/Filmstrip
 import { TemplatesPanel } from './components/TemplatesPanel'
 import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates'
 import { Viewer } from './components/Viewer'
+import { DetailView, type ZoomState } from './components/DetailView'
+import { renderRegion } from './detail'
+import { analyzeImage, blurryFlags, burstBatches, groupBursts, type PhotoStats } from './cullAnalysis'
+import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, teethWeight, type RetouchTool } from './retouch'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
@@ -50,6 +54,8 @@ export default function App() {
   const [index, setIndex] = useState(-1)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   const loadedRef = useRef<Loaded | null>(null)
+  const [update, setUpdate] = useState<{ state: 'downloading' | 'ready' | 'error'; version?: string; percent?: number } | null>(null)
+  const [previewBusy, setPreviewBusy] = useState(false)
   loadedRef.current = loaded
   const [loadError, setLoadError] = useState<string | null>(null)
   const [edits, setEdits] = useState<PhotoEdits | null>(null)
@@ -134,7 +140,9 @@ export default function App() {
       // Now and then, after a finished export, a kind word.
       if (s.state === 'done' && !warn && Date.now() - lastCheer.current > 10 * 60_000 && Math.random() < 0.35) showCheer()
     })
-    const offUpd = api.onUpdateReady((u) => flash(`Version ${u.version} is downloaded. It installs automatically the next time you close the app.`))
+    const offUpd = api.onUpdateStatus((u) =>
+      setUpdate((prev) => (u.state === 'error' ? (prev?.state === 'ready' ? prev : null) : { ...prev, ...u, version: u.version ?? prev?.version }))
+    )
     return () => {
       offLib()
       offExp()
@@ -529,6 +537,7 @@ export default function App() {
     pending.current = null
     const id = ++jobId.current
     busy.current = { id, w: job.w, h: job.h, path: job.path }
+    setPreviewBusy(true)
     w.postMessage({ id, pixels: job.pixels, layers: job.layers }, [job.pixels.buffer])
   }, [])
 
@@ -541,6 +550,7 @@ export default function App() {
       busy.current = null
       // Drop frames that belong to a photo we've since navigated away from.
       if (b.path === currentPath.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
+      if (!pending.current) setPreviewBusy(false)
       pump()
     }
     w.addEventListener('message', onMsg)
@@ -567,8 +577,100 @@ export default function App() {
 
   // ---------- point comments ----------
 
+  // ---------- one-click retouching ----------
+
+  const [retouch, setRetouch] = useState<RetouchTool | null>(null)
+  /** Brush size for healing, eyes and teeth, as a fraction of the long edge. */
+  const [brush, setBrush] = useState(0.012)
+  const [retouchBusy, setRetouchBusy] = useState(false)
+  const retouchAt = async (tool: RetouchTool, x: number, y: number) => {
+    if (!loaded) return
+    const { path, canvas, base } = loaded
+    const info = infoByPath.current.get(path)
+    if (!info) return
+    const W = canvas.width
+    const H = canvas.height
+    const id = uid()
+    setRetouchBusy(true)
+    try {
+      let pin: PointEdit
+      let mask: Float32Array
+      const thread: PointEdit['thread'] = [
+        { role: 'user', text: RETOUCH_LABEL[tool], at: now() },
+        { role: 'assistant', text: RETOUCH_NOTE[tool], at: now() }
+      ]
+      if (tool === 'heal' || tool === 'skin') {
+        const photo = await fullImage(path, info.url)
+        const fw = info.fullWidth ?? photo.naturalWidth
+        const fh = info.fullHeight ?? photo.naturalHeight
+        // Start from the photo with earlier heals and smoothing on it, so a new retouch over
+        // the same place keeps them (AI patches carry a baked look, so they're left out).
+        const img = document.createElement('canvas')
+        img.width = photo.naturalWidth
+        img.height = photo.naturalHeight
+        const ictx = img.getContext('2d')!
+        ictx.imageSmoothingQuality = 'high'
+        ictx.drawImage(photo, 0, 0)
+        for (const p of editsByPath.current.get(path)?.points ?? []) {
+          const g = p.gen
+          if (!p.enabled || g?.status !== 'ready' || !g.file || !g.baked || Object.values(g.baked).some((v) => v)) continue
+          const url = await api.genUrl(path, g.file)
+          if (url) ictx.drawImage(await fullImage(`${path}\n${g.file}`, url), 0, 0, img.width, img.height)
+        }
+        let png: string | null
+        if (tool === 'heal') {
+          mask = discMask(W, H, x, y, brush * 1.4)
+          png = await healSpot(img, x, y, brush, fw, fh)
+          if (!png) {
+            flash('That spot is too close to the edge to heal. Try a smaller brush.')
+            return
+          }
+        } else {
+          const sam = await segmentAt(path, canvas, x, y).catch(() => null)
+          const area = sam && maskSum(sam) > 50 ? sam : discMask(W, H, x, y, 0.12)
+          mask = multiplyMasks(area, skinWeight(base.data, W * H))
+          png = maskSum(mask) < 20 ? null : await smoothSkin(img, mask, W, H, fw, fh)
+          if (!png) {
+            flash('Couldn’t find skin there. Click on a cheek or forehead.')
+            return
+          }
+        }
+        const file = await api.saveGenPng(path, id, png)
+        pin = {
+          id, x, y, scope: 'local', thread, adjustments: {}, maskPng: maskToPng(mask, W, H), feather: 0, enabled: true, status: 'applied',
+          // Made from the unedited photo, so the whole look is applied on top (see patchLayers).
+          gen: { kind: 'remove', description: tool === 'heal' ? 'Healed spot' : 'Smoothed skin', status: 'ready', file, baked: { ...HEAL_BAKED }, bakedLocal: {} }
+        }
+      } else {
+        const sam = await segmentAt(path, canvas, x, y).catch(() => null)
+        // The clicked object (eye, mouth), limited to the brush so a whole face is never changed.
+        const disc = discMask(W, H, x, y, brush * (tool === 'eyes' ? 1.3 : 2.2))
+        const both = sam ? multiplyMasks(sam, disc) : null
+        const area = both && maskSum(both) > 10 ? both : disc
+        mask = tool === 'teeth' ? multiplyMasks(area, teethWeight(base.data, W * H)) : area
+        if (maskSum(mask) < 5) {
+          flash(tool === 'teeth' ? 'Couldn’t find teeth there. Click right on them, or make the brush bigger.' : 'Nothing to change there.')
+          return
+        }
+        pin = { id, x, y, scope: 'local', thread, adjustments: { ...RETOUCH_PRESET[tool as 'eyes' | 'teeth'] }, maskPng: maskToPng(mask, W, H), feather: 0.002, enabled: true, status: 'applied' }
+      }
+      masksByPath.current.get(path)?.set(id, mask)
+      mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
+      setMaskVersion((v) => v + 1)
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setRetouchBusy(false)
+    }
+  }
+
   const onClickImage = (x: number, y: number) => {
     if (!loaded) return
+    if (retouch) {
+      setSelectedId(null)
+      retouchAt(retouch, x, y)
+      return
+    }
     setSelectedId(null)
     setShowMask(false)
     setDraft({ x, y, masking: true })
@@ -835,6 +937,112 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, lookKey, genUrls, edits?.points, featheredMasks])
 
+  // ---------- zoom (100% and closer) and side-by-side compare ----------
+
+  /** Null: the normal editing view. Otherwise the close-up view, at `zoom` (null = fit). */
+  const [zoom, setZoom] = useState<ZoomState | null>(null)
+  /** Photos shown side by side (2 to 4), or null. */
+  const [compare, setCompare] = useState<string[] | null>(null)
+  const [comparePane, setComparePane] = useState(0)
+  const [compareTick, setCompareTick] = useState(0)
+  /** Size of each photo's full-resolution preview, once loaded. */
+  const [fullDims, setFullDims] = useState<Record<string, { w: number; h: number }>>({})
+  const fullImages = useRef(new Map<string, Promise<HTMLImageElement>>())
+  const fullImage = useCallback((key: string, url: string) => {
+    let p = fullImages.current.get(key)
+    if (!p) {
+      p = loadImage(url)
+      fullImages.current.set(key, p)
+      p.catch(() => fullImages.current.delete(key))
+      // Full-size previews are large: keep only the last few.
+      while (fullImages.current.size > 8) fullImages.current.delete(fullImages.current.keys().next().value!)
+    }
+    return p
+  }, [])
+  const featherCache = useRef(new Map<string, { raw: Float32Array; feather: number; out: Float32Array }>())
+  const renderDetail = useCallback(
+    async (path: string, original: boolean, u0: number, v0: number, u1: number, v1: number, w: number, h: number) => {
+      const e = editsByPath.current.get(path)
+      const info = infoByPath.current.get(path)
+      if (!e || !info) return null
+      const img = await fullImage(path, info.url)
+      const W = info.workW
+      const H = info.workH
+      const raw = masksByPath.current.get(path)
+      const featherFor = (q: PointEdit) => {
+        const m = raw?.get(q.id)
+        if (!m) return undefined
+        const k = `${path}\n${q.id}`
+        const c = featherCache.current.get(k)
+        if (c && c.raw === m && c.feather === q.feather) return c.out
+        const out = blendMask(m, W, H, q.feather)
+        featherCache.current.set(k, { raw: m, feather: q.feather, out })
+        if (featherCache.current.size > 64) featherCache.current.delete(featherCache.current.keys().next().value!)
+        return out
+      }
+      const layers: PreviewLayer[] = []
+      const overlays: Array<{ img: HTMLImageElement; layers: PreviewLayer[] | null }> = []
+      const look = effectiveGlobal(e)
+      if (!original) {
+        layers.push({ adjustments: e.global })
+        for (const p of e.points) {
+          if (!p.enabled) continue
+          if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
+          else {
+            const m = featherFor(p)
+            if (m) layers.push({ adjustments: p.adjustments, mask: m })
+          }
+        }
+        for (const p of e.points) {
+          if (!p.enabled || p.gen?.status !== 'ready' || !p.gen.file) continue
+          const url = await api.genUrl(path, p.gen.file)
+          if (!url) continue
+          overlays.push({ img: await fullImage(`${path}\n${p.gen.file}`, url), layers: patchLayers(e.points, p, look, featherFor) })
+        }
+      }
+      return renderRegion({
+        img, u0, v0, u1, v1, outW: w, outH: h, layers, mw: W, mh: H, overlays,
+        sharpening: original ? 0 : look.sharpening ?? 0,
+        noiseReduction: original ? 0 : look.noiseReduction ?? 0
+      })
+    },
+    [fullImage]
+  )
+  // Every change to a photo's edits makes a new object, so its identity says when to redraw.
+  const editIds = useRef(new WeakMap<object, number>())
+  const editSeq = useRef(0)
+  const editKey = (path: string): string => {
+    const e = editsByPath.current.get(path)
+    if (!e) return 'none'
+    let id = editIds.current.get(e)
+    if (id === undefined) {
+      id = ++editSeq.current
+      editIds.current.set(e, id)
+    }
+    return `${id}:${maskVersion}`
+  }
+  // The close-up needs each photo's full-size preview, its edits and masks.
+  const detailPaths = compare ?? (zoom && loaded ? [loaded.path] : [])
+  const detailPathsKey = detailPaths.join('\n')
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      for (const path of detailPaths) {
+        if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path).catch(() => undefined)
+        const info = infoByPath.current.get(path)
+        if (!info) continue
+        const img = await fullImage(path, info.url).catch(() => null)
+        if (cancelled) return
+        if (img) setFullDims((d) => (d[path]?.w === img.naturalWidth && d[path]?.h === img.naturalHeight ? d : { ...d, [path]: { w: img.naturalWidth, h: img.naturalHeight } }))
+      }
+      if (!cancelled) setCompareTick((t) => t + 1)
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailPathsKey])
+
   const runGenerativeRef = useRef(runGenerative)
   runGenerativeRef.current = runGenerative
 
@@ -1028,8 +1236,31 @@ export default function App() {
   }
   // The photos an action applies to: the selection when several are selected, else the open photo.
   const targets = (): string[] => {
+    // Comparing: stars and flags go to the photo you last clicked.
+    if (compare) return compare[comparePane] ? [compare[comparePane]] : []
     const keys = photos.filter((p) => selected.has(p.path)).map((p) => p.path)
     return keys.length > 1 ? keys : current ? [current.path] : []
+  }
+
+  // The pane you click is also the photo the side panel edits.
+  const activatePane = (i: number) => {
+    setComparePane(i)
+    const path = compare?.[i]
+    const at = path ? photos.findIndex((p) => p.path === path) : -1
+    if (at >= 0 && at !== index) openIndex(at)
+  }
+
+  const startCompare = () => {
+    const keys = photos.filter((p) => selected.has(p.path)).map((p) => p.path)
+    if (keys.length < 2) {
+      flash('Ctrl+click 2 to 4 photos in the strip, then press Compare (or C).')
+      return
+    }
+    setComparePane(0)
+    setZoom((z) => z ?? { zoom: null, cx: 0.5, cy: 0.5 })
+    setCompare(keys.slice(0, 4))
+    const first = photos.findIndex((p) => p.path === keys[0])
+    if (first >= 0 && first !== index) openIndex(first)
   }
 
   const photosRef = useRef(photos)
@@ -1039,9 +1270,9 @@ export default function App() {
       const updates: Array<{ key: string; mark: CullMark | null }> = []
       const next = photosRef.current.map((p) => {
         if (!keys.includes(p.path)) return p
-        const m = patch({ stars: p.stars, flag: p.flag, reason: p.cullReason }, p.path)
+        const m = patch({ stars: p.stars, flag: p.flag, reason: p.cullReason, issues: p.cullIssues, burst: p.burst, best: p.bestOfBurst }, p.path)
         updates.push({ key: p.path, mark: m })
-        return { ...p, stars: m.stars || undefined, flag: m.flag, cullReason: m.reason }
+        return { ...p, stars: m.stars || undefined, flag: m.flag, cullReason: m.reason, cullIssues: m.issues?.length ? m.issues : undefined, burst: m.burst, bestOfBurst: m.burst ? m.best : undefined }
       })
       photosRef.current = next
       setPhotos(next)
@@ -1052,49 +1283,115 @@ export default function App() {
   const rate = (keys: string[], stars: number) => setMarks(keys, (m) => ({ ...m, stars, reason: undefined }))
   const flagAs = (keys: string[], flag: CullFlag | undefined) => setMarks(keys, (m) => ({ ...m, flag, reason: undefined }))
 
-  // AI culling: Claude Sonnet rates every photo that has no stars yet, a few at a time.
+  // Culling: bursts and blurry shots found locally, then Claude Sonnet rates every photo without stars.
   const [cullBusy, setCullBusy] = useState<string | null>(null)
-  const smallJpeg = async (key: string): Promise<string> => {
-    const pv = await api.getPreview(key)
-    const img = await loadImage(pv.url)
-    return toCanvas(img, 640).toDataURL('image/jpeg', 0.8)
-  }
   const aiCull = async () => {
     if (cullBusy) return
-    if (!settings?.hasApiKey) {
-      flash('Add your Anthropic API key in Settings to use AI culling.')
-      return
-    }
     // Copies share the original's pixels: rate originals only.
     const todo = photos.filter((p) => !p.stars && !p.copy)
     if (!todo.length) {
-      flash('Every photo already has stars. Clear a rating (key 0) to have the AI rate it.')
+      flash('Every photo already has stars. Clear a rating (key 0) to have them checked again.')
       return
     }
-    const est = Math.max(0.01, todo.length * 0.004)
-    if (!window.confirm(`Let Claude Sonnet rate ${todo.length} photo${todo.length === 1 ? '' : 's'} without stars? About $${est.toFixed(2)}. You can change any rating afterwards.`)) return
-    const BATCH = 8
-    let done = 0
+    const useAi = !!settings?.hasApiKey
+    const est = Math.max(0.01, todo.length * 0.005)
+    const ask = useAi
+      ? `Cull ${todo.length} photo${todo.length === 1 ? '' : 's'} without stars? The editor first finds bursts and blurry shots on your computer (free), then Claude Sonnet rates them, spots closed eyes and picks the best of each burst. About $${est.toFixed(2)}. You can change any rating afterwards.`
+      : `Check ${todo.length} photo${todo.length === 1 ? '' : 's'} for bursts and blurry shots? This runs on your computer for free. Add an Anthropic API key in Settings to also get star ratings and closed-eye checks.`
+    if (!window.confirm(ask)) return
     try {
-      for (let b = 0; b < todo.length; b += BATCH) {
-        const group = todo.slice(b, b + BATCH)
-        setCullBusy(`Rating ${Math.min(done + group.length, todo.length)} of ${todo.length}…`)
-        const previews = []
-        for (const p of group) previews.push({ jpeg: await smallJpeg(p.path), path: p.path })
-        const res = await api.aiCull(previews)
-        const marks = new Map<string, CullMark>()
-        group.forEach((p, i) => {
-          const r = res[i]
-          if (r) marks.set(p.path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason })
-        })
-        // Saved even if another project was opened meanwhile; a rating someone set while the AI was working wins.
-        const shown = new Set(photosRef.current.map((p) => p.path))
-        const hidden = [...marks].filter(([k]) => !shown.has(k)).map(([key, mark]) => ({ key, mark }))
-        if (hidden.length) await api.setCulling(hidden)
-        setMarks([...marks.keys()].filter((k) => shown.has(k)), (m, key) => (m.stars ? m : (marks.get(key) ?? m)))
-        done += group.length
+      // 1. Local checks: sharpness and bursts (in shooting order, which is the list order).
+      const stats: PhotoStats[] = []
+      const jpegs: string[] = []
+      for (let i = 0; i < todo.length; i++) {
+        setCullBusy(`Checking ${i + 1} of ${todo.length}…`)
+        const pv = await api.getPreview(todo[i].path)
+        const img = await loadImage(pv.url)
+        stats.push(analyzeImage(img))
+        jpegs.push(useAi ? toCanvas(img, 640).toDataURL('image/jpeg', 0.8) : '')
       }
-      flash(`Rated ${done} photo${done === 1 ? '' : 's'}. Use the filter to see the picks.`)
+      const groups = groupBursts(stats)
+      const blurry = blurryFlags(stats)
+      // Burst numbers unique to this run, so bursts from different runs never merge.
+      const base = Math.floor(Date.now() / 1000) * 1000
+      const burstOf = (i: number) => (groups[i] >= 0 ? base + groups[i] + 1 : undefined)
+      const sharpestOf = (members: number[]) => members.reduce((a, b) => (stats[b].sharp > stats[a].sharp ? b : a))
+      const members = new Map<number, number[]>()
+      groups.forEach((g, i) => g >= 0 && members.set(g, [...(members.get(g) ?? []), i]))
+      const save = async (marks: Map<string, CullMark>, keep: (m: CullMark, next: CullMark) => CullMark) => {
+        // Saved even if another project was opened meanwhile.
+        const vis = new Set(photosRef.current.map((p) => p.path))
+        const hidden = [...marks].filter(([k]) => !vis.has(k)).map(([key, mark]) => ({ key, mark }))
+        if (hidden.length) await api.setCulling(hidden)
+        setMarks([...marks.keys()].filter((k) => vis.has(k)), (m, key) => keep(m, marks.get(key) ?? m))
+      }
+      const nBursts = members.size
+      const nBlurry = blurry.filter(Boolean).length
+      if (!useAi) {
+        const marks = new Map<string, CullMark>()
+        todo.forEach((p, i) => {
+          const g = groups[i]
+          marks.set(p.path, { issues: blurry[i] ? ['blurry'] : [], burst: burstOf(i), best: g >= 0 && sharpestOf(members.get(g)!) === i })
+        })
+        // Ratings someone set meanwhile stay; only the checks are added.
+        await save(marks, (m, n) => ({ ...m, issues: n.issues, burst: n.burst, best: n.best }))
+        flash(`Found ${nBursts} burst${nBursts === 1 ? '' : 's'} (the sharpest of each is marked Best) and ${nBlurry} blurry photo${nBlurry === 1 ? '' : 's'}.`)
+        return
+      }
+      // 2. Claude rates them, a burst at a time where it fits, so it can compare the frames.
+      const batches = burstBatches(groups, 8)
+      const bestChosen = new Map<number, Array<{ i: number; stars: number }>>()
+      const savedMarks = new Map<string, CullMark>()
+      let done = 0
+      let withIssues = 0
+      for (const batch of batches) {
+        setCullBusy(`Rating ${Math.min(done + batch.length, todo.length)} of ${todo.length}…`)
+        const previews = batch.map((i) => ({ jpeg: jpegs[i], path: todo[i].path, note: blurry[i] ? 'looks softer than the rest of the shoot' : undefined }))
+        const local = new Map<number, number[]>()
+        batch.forEach((i, k) => groups[i] >= 0 && local.set(groups[i], [...(local.get(groups[i]) ?? []), k]))
+        const res = await api.aiCull(previews, [...local.values()].filter((b) => b.length > 1))
+        // Exactly one best per burst: Claude's choice, or the best-rated and sharpest frame.
+        for (const ks of local.values()) {
+          const picked = ks.filter((k) => res[k]?.best)
+          const one =
+            picked.length === 1
+              ? picked[0]
+              : (picked.length ? picked : ks).reduce((a, b) => {
+                  const sa = res[a]?.stars ?? 0
+                  const sb = res[b]?.stars ?? 0
+                  return sb > sa || (sb === sa && stats[batch[b]].sharp > stats[batch[a]].sharp) ? b : a
+                })
+          for (const k of ks) {
+            const r = res[k]
+            if (r) r.best = k === one
+          }
+        }
+        const marks = new Map<string, CullMark>()
+        batch.forEach((i, k) => {
+          const r = res[k]
+          if (!r) return
+          const issues = [...new Set([...(r.issues ?? []), ...(blurry[i] && !r.issues?.includes('missed-focus') ? (['blurry'] as const) : [])])]
+          if (issues.length) withIssues++
+          const best = groups[i] >= 0 && r.best
+          if (best) bestChosen.set(groups[i], [...(bestChosen.get(groups[i]) ?? []), { i, stars: r.stars }])
+          marks.set(todo[i].path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason, issues, burst: burstOf(i), best })
+        })
+        for (const [k, m] of marks) savedMarks.set(k, m)
+        // A rating someone set while the AI was working wins.
+        await save(marks, (m, n) => (m.stars ? { ...m, issues: n.issues, burst: n.burst, best: n.best } : n))
+        done += batch.length
+      }
+      // A burst longer than one batch got a best per batch: keep only the top one.
+      for (const picks of bestChosen.values()) {
+        if (picks.length < 2) continue
+        const top = picks.reduce((a, b) => (b.stars > a.stars || (b.stars === a.stars && stats[b.i].sharp > stats[a.i].sharp) ? b : a))
+        // Full marks (not just best: false), since a photo in another project is saved as given.
+        const losers = new Map(picks.filter((p) => p !== top).map((p) => [todo[p.i].path, { ...(savedMarks.get(todo[p.i].path) ?? {}), best: false }]))
+        await save(losers, (m) => ({ ...m, best: false }))
+      }
+      flash(
+        `Rated ${done} photo${done === 1 ? '' : 's'}: ${nBursts} burst${nBursts === 1 ? '' : 's'} (best of each marked) and ${withIssues} with problems like closed eyes or blur. Use the filter to see them.`
+      )
     } catch (err) {
       flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
     } finally {
@@ -1227,6 +1524,25 @@ export default function App() {
     }))
   }
 
+  // What's in progress on this photo, shown on the photo so a change never seems to do nothing.
+  const [slowPreview, setSlowPreview] = useState(false)
+  useEffect(() => {
+    if (!previewBusy) {
+      setSlowPreview(false)
+      return
+    }
+    const t = setTimeout(() => setSlowPreview(true), 250)
+    return () => clearTimeout(t)
+  }, [previewBusy])
+  const busyLabel = (() => {
+    const pts = edits?.points ?? []
+    if (pts.some((p) => p.gen?.status === 'working')) return 'The image AI is painting… (about 20-60 seconds)'
+    if (pts.some((p) => p.status === 'thinking')) return 'Claude is working on your comment…'
+    if (autoBusy) return 'Colour correcting…'
+    if (suggestBusy) return 'Finding a look…'
+    return null
+  })()
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -1259,6 +1575,29 @@ export default function App() {
       if (showCrop) return
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
+      if (plain && (e.key === 'z' || e.key === 'Z') && current && !compare) {
+        setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))
+        return
+      }
+      if (plain && (e.key === 'c' || e.key === 'C') && current) {
+        if (compare) setCompare(null)
+        else startCompare()
+        return
+      }
+      if (compare && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+        e.preventDefault()
+        activatePane(Math.max(0, Math.min(compare.length - 1, comparePane + (e.key === 'ArrowRight' ? 1 : -1))))
+        return
+      }
+      if (e.key === 'Escape' && retouch && !compare && !zoom) {
+        setRetouch(null)
+        return
+      }
+      if (e.key === 'Escape' && (compare || zoom)) {
+        if (compare) setCompare(null)
+        else setZoom(null)
+        return
+      }
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
         const next = visible[pos + 1]
@@ -1423,6 +1762,21 @@ export default function App() {
               Redo
             </button>
             <button
+              className={zoom && !compare ? 'active' : ''}
+              onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
+              disabled={!ready || !!compare}
+              title="See the photo at 100% to check sharpness, noise and detail (Z)"
+            >
+              {zoom && !compare ? 'Back to editing' : 'Zoom 100%'}
+            </button>
+            <button
+              className={compare ? 'active' : ''}
+              onClick={() => (compare ? setCompare(null) : startCompare())}
+              title="Compare the selected photos side by side, zoomed together (C). Ctrl+click photos to select them."
+            >
+              {compare ? 'Close compare' : 'Compare'}
+            </button>
+            <button
               className={showOriginal ? 'active' : ''}
               onPointerDown={() => setShowOriginal(true)}
               onPointerUp={() => setShowOriginal(false)}
@@ -1443,6 +1797,19 @@ export default function App() {
               </button>
             )}
           </>
+        )}
+        {update?.state === 'downloading' && (
+          <span className="update-pill" title="A new version is downloading in the background. Keep working.">
+            <span className="spinner" /> Updating{update.version ? ` to ${update.version}` : ''}… {update.percent ? `${update.percent}%` : ''}
+            <span className="update-bar">
+              <span style={{ width: `${Math.max(4, update.percent ?? 0)}%` }} />
+            </span>
+          </span>
+        )}
+        {update?.state === 'ready' && (
+          <button className="update-ready" onClick={() => api.installUpdate()} title="Saves your work, installs the new version and opens the app again">
+            Restart to update{update.version ? ` (${update.version})` : ''}
+          </button>
         )}
         <button className="ghost" onClick={() => setShowSettings(true)}>
           Settings
@@ -1472,7 +1839,7 @@ export default function App() {
           )}
         </aside>
 
-        <section className="center">
+        <section className={retouch && !zoom && !compare ? "center retouching" : "center"}>
           {!current && (
             <div className="empty">
               <h1>Drop photos or a folder here</h1>
@@ -1484,7 +1851,54 @@ export default function App() {
             </div>
           )}
           {current && loadError && <div className="empty">Couldn’t open {current.name}: {loadError}</div>}
-          {current && loaded && edits && loaded.path === current.path && (
+          {compare && (
+            <div className={`compare-grid n${compare.length}`}>
+              {compare.map((path, i) => {
+                const entry = photos.find((p) => p.path === path)
+                const dims = fullDims[path]
+                if (!dims)
+                  return (
+                    <div key={path} className="detail-view">
+                      <div className="empty">
+                        <span className="spinner" /> Opening {entry?.name ?? 'photo'}…
+                      </div>
+                    </div>
+                  )
+                return (
+                  <DetailView
+                    key={path}
+                    fullW={dims.w}
+                    fullH={dims.h}
+                    view={zoom ?? { zoom: null, cx: 0.5, cy: 0.5 }}
+                    onView={setZoom}
+                    render={(u0, v0, u1, v1, w, h) => renderDetail(path, showOriginal, u0, v0, u1, v1, w, h)}
+                    renderKey={`${editKey(path)}:${showOriginal}:${compareTick}`}
+                    active={i === comparePane}
+                    onActivate={() => activatePane(i)}
+                    label={
+                      <>
+                        {entry?.name ?? path}
+                        {entry?.stars ? <span className="detail-stars"> {'★'.repeat(entry.stars)}</span> : null}
+                        {entry?.flag === 'pick' ? <span className="detail-pick"> ⚑ Pick</span> : entry?.flag === 'reject' ? <span className="detail-reject"> ✕ Reject</span> : null}
+                      </>
+                    }
+                  />
+                )
+              })}
+            </div>
+          )}
+          {!compare && zoom && current && loaded && edits && loaded.path === current.path && fullDims[current.path] && (
+            <DetailView
+              fullW={fullDims[current.path].w}
+              fullH={fullDims[current.path].h}
+              view={zoom}
+              onView={setZoom}
+              render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
+              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}`}
+              label="Click to zoom in or out · drag to move · Ctrl+scroll to zoom · Z to go back"
+            />
+          )}
+          {!compare && !zoom && current && loaded && edits && loaded.path === current.path && (
             <Viewer
               width={loaded.canvas.width}
               height={loaded.canvas.height}
@@ -1508,8 +1922,34 @@ export default function App() {
               onCancelDraft={() => setDraft(null)}
             />
           )}
-          {current && !loaded && !loadError && <div className="empty">Loading {current.name}…</div>}
-          {current && (
+          {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
+            <div className="empty">
+              <span className="spinner" /> Opening {current.name}…
+            </div>
+          )}
+          {!compare && !zoom && ready && (
+            <div className={retouch ? 'retouch-bar on' : 'retouch-bar'} role="toolbar" aria-label="Retouch">
+              <span className="retouch-title">Retouch</span>
+              {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
+                <button key={t} className={retouch === t ? 'active' : ''} onClick={() => setRetouch(retouch === t ? null : t)} title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}>
+                  {RETOUCH_LABEL[t]}
+                </button>
+              ))}
+              {(retouch === 'heal' || retouch === 'eyes' || retouch === 'teeth') && (
+                <label className="retouch-size" title="Brush size">
+                  Size
+                  <input type="range" min={0.003} max={0.05} step={0.001} value={brush} onChange={(e) => setBrush(Number(e.target.value))} />
+                </label>
+              )}
+              {retouch && <span className="retouch-hint">{retouchBusy ? <><span className="spinner" /> Working…</> : 'Click on the photo · Esc to stop'}</span>}
+            </div>
+          )}
+          {current && loaded?.path === current.path && (busyLabel || slowPreview) && (
+            <div className="busy-chip" role="status">
+              <span className="spinner" /> {busyLabel ?? 'Updating preview…'}
+            </div>
+          )}
+          {current && !compare && !zoom && (
             <div className="caption">
               {current.name} · {index + 1} of {photos.length}
               {loaded?.info.fullWidth ? ` · ${loaded.info.fullWidth}×${loaded.info.fullHeight}` : ''}

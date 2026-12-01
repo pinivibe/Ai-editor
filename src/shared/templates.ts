@@ -70,7 +70,7 @@ export function applyTemplate(
 // isn't part of a look. Everything else in a preset is passed through to Camera Raw.
 const MANAGED = new Set([
   'Exposure2012', 'Contrast2012', 'Highlights2012', 'Shadows2012', 'Whites2012', 'Blacks2012', 'Clarity2012', 'Dehaze', 'Texture',
-  'Vibrance', 'Saturation', 'ParametricHighlights', 'ParametricLights', 'ParametricDarks', 'ParametricShadows', 'Temperature', 'Tint', 'IncrementalTemperature', 'IncrementalTint', 'WhiteBalance', 'ProcessVersion',
+  'Vibrance', 'Saturation', 'ParametricHighlights', 'ParametricLights', 'ParametricDarks', 'ParametricShadows', 'Sharpness', 'LuminanceSmoothing', 'ColorNoiseReduction', 'Temperature', 'Tint', 'IncrementalTemperature', 'IncrementalTint', 'WhiteBalance', 'ProcessVersion',
   'HasSettings', 'HasCrop', 'CropTop', 'CropLeft', 'CropBottom', 'CropRight', 'CropAngle', 'CropConstrainToWarp', 'AlreadyApplied'
 ])
 const META = /^(PresetType|Cluster|UUID|Supports\w*|RequiresRGBTables|ShowIn\w*|CameraModelRestriction|Copyright|ContactInfo|Version|CompatibleVersion|Name|Group|Description|PresetName|SortName|RawFileName|Orientation)$/
@@ -109,6 +109,14 @@ function adjustmentsFrom(settings: Record<string, string>): Partial<Adjustments>
     if (raw.temperature !== undefined) adjustments.temperature = raw.temperature
     if (raw.tint !== undefined) adjustments.tint = raw.tint
   }
+  // Looks are mostly made for raw files: detail is relative to the raw defaults, and a preset
+  // that just carries the default values changes nothing.
+  const raw = parseCrs(xml, { isRaw: true, asShotKelvin: 5500 })
+  for (const k of ['sharpening', 'colorNoise'] as const) {
+    if (raw[k] !== undefined && raw[k] !== 0) adjustments[k] = raw[k]
+    else delete adjustments[k]
+  }
+  if (!adjustments.noiseReduction) delete adjustments.noiseReduction
   return clampAdjustments(adjustments)
 }
 

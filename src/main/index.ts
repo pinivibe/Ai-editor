@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { exiftool } from 'exiftool-vendored'
 import type { Adjustments, CullMark, ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
-import { ClaudeInterpreter } from './claude'
+import { ClaudeInterpreter, type CullInput } from './claude'
 import { recordUsage, usageSummary } from './usage'
 import { claudeCost } from '../shared/usage'
 import { realPath, stateStem } from '../shared/photoKey'
@@ -37,6 +37,8 @@ protocol.registerSchemesAsPrivileged([
 
 let win: BrowserWindow | null = null
 let watcher: FSWatcher | null = null
+/** Set by "Restart to update": after the window has saved and closed, install and relaunch. */
+let installOnClose = false
 const { autoUpdater } = electronUpdater
 const allowedFiles = new Set<string>()
 
@@ -258,11 +260,22 @@ function registerIpc(): void {
         })
   )
   ipcMain.handle('usage-summary', () => usageSummary())
+  // Restart into a downloaded update (the window saves first, through the usual close flow).
+  ipcMain.handle('install-update', () => {
+    installOnClose = true
+    win?.close()
+  })
   ipcMain.handle('set-culling', (_e, marks: Array<{ key: string; mark: CullMark | null }>) => setCulling(marks))
-  ipcMain.handle('ai-cull', async (_e, previews: Array<{ jpeg: string; path: string }>) =>
+  ipcMain.handle('ai-cull', async (_e, previews: CullInput[], bursts: number[][] = []) =>
     fake
-      ? previews.map((_p, i) => ({ stars: (i % 5) + 1, flag: i % 5 === 4 ? 'pick' : i % 5 === 0 ? 'reject' : 'none', reason: 'Test rating.' }))
-      : interpreter.cull(previews)
+      ? previews.map((_p, i) => ({
+          stars: (i % 5) + 1,
+          flag: i % 5 === 4 ? 'pick' : i % 5 === 0 ? 'reject' : 'none',
+          reason: 'Test rating.',
+          issues: i % 5 === 0 ? ['eyes-closed'] : [],
+          best: bursts.some((b) => b.length > 1 && b[b.length - 1] === i)
+        }))
+      : interpreter.cull(previews, bursts)
   )
   ipcMain.handle('suggest-look', (_e, previewJpeg: string, templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>, photoPath?: string) =>
     fake
@@ -347,8 +360,17 @@ function setupAutoUpdate(): void {
   if (!app.isPackaged) return
   autoUpdater.autoDownload = true
   autoUpdater.autoInstallOnAppQuit = true
-  autoUpdater.on('update-downloaded', (info) => send('update-ready', { version: info.version }))
-  autoUpdater.on('error', (e) => console.warn('Update check failed', e))
+  // Every step is shown in the app, so it's clear when a new version is on its way.
+  autoUpdater.on('update-available', (info) => send('update-status', { state: 'downloading', version: info.version, percent: 0 }))
+  autoUpdater.on('download-progress', (p) => send('update-status', { state: 'downloading', percent: Math.round(p.percent) }))
+  autoUpdater.on('update-downloaded', (info) => {
+    send('update-status', { state: 'ready', version: info.version })
+    send('update-ready', { version: info.version })
+  })
+  autoUpdater.on('error', (e) => {
+    console.warn('Update check failed', e)
+    send('update-status', { state: 'error' })
+  })
   const check = () => autoUpdater.checkForUpdates().catch(() => undefined)
   setTimeout(check, 5_000)
   setInterval(check, 4 * 60 * 60_000)
@@ -377,5 +399,9 @@ app.whenReady().then(() => {
 app.on('window-all-closed', async () => {
   watcher?.close()
   await exiftool.end()
+  if (installOnClose) {
+    autoUpdater.quitAndInstall(true, true)
+    return
+  }
   if (process.platform !== 'darwin') app.quit()
 })

@@ -15,7 +15,8 @@ const GROUPS: Array<{ title: string; keys: AdjustmentKey[] }> = [
   { title: 'Light', keys: ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks'] },
   { title: 'Color', keys: ['temperature', 'tint', 'vibrance', 'saturation'] },
   { title: 'Tone curve', keys: ['curveHighlights', 'curveLights', 'curveDarks', 'curveShadows'] },
-  { title: 'Presence', keys: ['texture', 'clarity', 'dehaze'] }
+  { title: 'Presence', keys: ['texture', 'clarity', 'dehaze'] },
+  { title: 'Detail', keys: ['sharpening', 'noiseReduction', 'colorNoise'] }
 ]
 
 function format(key: AdjustmentKey, v: number): string {
@@ -44,6 +45,7 @@ export function Sliders({ values, onChange, keys, compact, onReset }: Props) {
               </div>
             )}
             {!compact && g.title === 'Tone curve' && <ToneCurve values={values} />}
+            {!compact && g.title === 'Detail' && <div className="muted small-note detail-note">Zoom to 100% (Z) to see sharpening and noise reduction.</div>}
             {ks.map((k) => {
               const r = ADJUSTMENT_RANGES[k]
               const v = values[k] ?? 0

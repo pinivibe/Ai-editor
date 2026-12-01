@@ -337,3 +337,48 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .suggest-item { display: flex; gap: 10px; align-items: center; justify-content: space-between; font-size: 12px; }
 .suggest-item .muted { font-size: 11px; margin-top: 2px; }
 .toolbar { position: relative; z-index: 30; }
+
+/* Progress you can see: app updates, preview rendering, AI work */
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinner { display: inline-block; width: 11px; height: 11px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.25); border-top-color: #fff; animation: spin 0.8s linear infinite; vertical-align: -1px; margin-right: 4px; }
+.update-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 4px 10px; border-radius: 999px; background: rgba(10,132,255,0.16); color: #9ccaff; position: relative; overflow: hidden; }
+.update-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: rgba(255,255,255,0.08); }
+.update-bar > span { display: block; height: 100%; background: #0a84ff; transition: width 0.4s ease; }
+.update-ready { background: linear-gradient(180deg, #34c759, #248a3d); color: white; border: none; font-weight: 600; animation: pulse 2s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(52,199,89,0.5); } 50% { box-shadow: 0 0 0 6px rgba(52,199,89,0); } }
+.center { position: relative; }
+.busy-chip { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 5; display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 999px; font-size: 12px; background: rgba(30,30,34,0.85); backdrop-filter: blur(12px); box-shadow: 0 4px 16px rgba(0,0,0,0.35), 0 0 0 0.5px rgba(255,255,255,0.12); pointer-events: none; }
+
+/* Close-up (zoom to 100%) and side-by-side compare */
+.detail-view { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: #111; cursor: zoom-in; touch-action: none; user-select: none; }
+.detail-view.zoomed { cursor: grab; }
+.detail-view.dragging { cursor: grabbing; }
+.detail-view .empty { height: 100%; }
+.detail-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; image-rendering: auto; }
+.detail-view.zoomed .detail-canvas { image-rendering: pixelated; }
+.detail-label { position: absolute; left: 10px; top: 10px; max-width: calc(100% - 110px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: rgba(20,20,24,0.75); backdrop-filter: blur(10px); pointer-events: none; }
+.detail-zoom { position: absolute; right: 10px; bottom: 10px; display: inline-flex; gap: 6px; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-variant-numeric: tabular-nums; background: rgba(20,20,24,0.75); backdrop-filter: blur(10px); pointer-events: none; }
+.detail-stars { color: #ffcc4d; }
+.detail-pick { color: #6fd18a; }
+.detail-reject { color: #ff7a70; }
+.compare-grid { flex: 1; min-height: 0; display: grid; gap: 4px; background: #000; }
+.compare-grid.n2 { grid-template-columns: 1fr 1fr; }
+.compare-grid.n3 { grid-template-columns: 1fr 1fr 1fr; }
+.compare-grid.n4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.compare-grid .detail-view.active::after { content: ''; position: absolute; inset: 0; border: 2px solid var(--accent); pointer-events: none; }
+
+/* One-click retouching */
+.retouch-bar { position: absolute; top: 12px; left: 12px; z-index: 6; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; max-width: calc(100% - 24px); padding: 4px 6px; border-radius: 10px; font-size: 12px; background: rgba(30,30,34,0.82); backdrop-filter: blur(12px); box-shadow: 0 4px 16px rgba(0,0,0,0.3), 0 0 0 0.5px rgba(255,255,255,0.12); }
+.retouch-bar button { font-size: 12px; padding: 3px 9px; }
+.retouch-title { color: var(--muted, #999); padding: 0 4px; }
+.retouch-size { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted, #999); }
+.retouch-size input { width: 90px; }
+.retouch-hint { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted, #aaa); }
+.center.retouching .stage, .center.retouching .stage * { cursor: crosshair !important; }
+.center .busy-chip { top: 54px; }
+
+/* Culling chips: bursts and problems */
+.cull-chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
+.cull-chips .chip { font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 999px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.7); }
+.cull-chips .chip.burst.best { background: rgba(111,209,138,0.18); color: #8fe0a6; }
+.cull-chips .chip.issue { background: rgba(255,122,112,0.16); color: #ff9a90; }

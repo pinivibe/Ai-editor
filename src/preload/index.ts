@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StyleTemplate } from '../shared/templates'
 import type { Project } from '../shared/projects'
 import type { UsageSummary } from '../shared/usage'
-import type { Adjustments, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+import type { Adjustments, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
   hasApiKey: boolean
@@ -45,8 +45,11 @@ const api = {
     ipcRenderer.invoke('auto-correct', previewJpeg, photoPath),
   usageSummary: (): Promise<UsageSummary> => ipcRenderer.invoke('usage-summary'),
   setCulling: (marks: Array<{ key: string; mark: CullMark | null }>): Promise<void> => ipcRenderer.invoke('set-culling', marks),
-  aiCull: (previews: Array<{ jpeg: string; path: string }>): Promise<Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string } | null>> =>
-    ipcRenderer.invoke('ai-cull', previews),
+  aiCull: (
+    previews: Array<{ jpeg: string; path: string; note?: string }>,
+    bursts: number[][] = []
+  ): Promise<Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string; issues: CullIssue[]; best: boolean } | null>> =>
+    ipcRenderer.invoke('ai-cull', previews, bursts),
   suggestLook: (
     previewJpeg: string,
     templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>,
@@ -91,6 +94,14 @@ const api = {
     }
   },
   appVersion: (): Promise<string> => ipcRenderer.invoke('app-version'),
+  onUpdateStatus: (cb: (v: { state: 'downloading' | 'ready' | 'error'; version?: string; percent?: number }) => void) => {
+    const h = (_e: unknown, v: { state: 'downloading' | 'ready' | 'error'; version?: string; percent?: number }) => cb(v)
+    ipcRenderer.on('update-status', h)
+    return (): void => {
+      ipcRenderer.removeListener('update-status', h)
+    }
+  },
+  installUpdate: (): Promise<void> => ipcRenderer.invoke('install-update'),
   onUpdateReady: (cb: (v: { version: string }) => void) => {
     const h = (_e: unknown, v: { version: string }) => cb(v)
     ipcRenderer.on('update-ready', h)

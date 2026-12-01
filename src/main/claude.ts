@@ -6,7 +6,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
-import { ADJUSTMENT_RANGES, clampAdjustments, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
+import { ADJUSTMENT_RANGES, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
 
@@ -27,7 +27,10 @@ const AdjustmentSchema = z.object({
   curveHighlights: z.number().describe('Tone curve, brightest quarter of tones'),
   curveLights: z.number().describe('Tone curve, upper midtones'),
   curveDarks: z.number().describe('Tone curve, lower midtones'),
-  curveShadows: z.number().describe('Tone curve, darkest quarter of tones')
+  curveShadows: z.number().describe('Tone curve, darkest quarter of tones'),
+  sharpening: z.number().describe('-40..110, added to the default sharpening. Eyes, hair, fabric detail: 20-50. Skin: leave 0 or slightly negative.'),
+  noiseReduction: z.number().describe('0..100 luminance noise reduction, for grainy high-ISO or dark areas: 15-40.'),
+  colorNoise: z.number().describe('-25..75, added to the default colour noise reduction. Usually 0.')
 })
 
 const ResultSchema = z.object({
@@ -147,10 +150,36 @@ For each numbered photo, judge it the way a picky human editor would:
 - Story and emotion: real moments, connection and expression earn the top ratings.
 Stars: 5 = portfolio / hero shot, 4 = strong keeper, 3 = usable, 2 = weak, 1 = reject.
 Flag: "pick" for clear keepers (4-5 stars), "reject" for clear rejects (missed focus, eyes closed, unusable), otherwise "none".
-Reason: under 12 words, plain and kind (the editor reads these).`
+Reason: under 12 words, plain and kind (the editor reads these).
+Issues: list every problem you can actually see (eyes closed, blurry, missed focus, looking away, awkward expression, too dark, too bright, crooked, cut off). Leave it empty when there's nothing wrong. Only report what is visible; never guess.
+Bursts: when photos are listed as a burst (the same moment shot several times), compare them closely, frame by frame: eyes open, sharpest focus on the eyes, best expression. Mark exactly one of them best_in_burst (true), give it the highest rating of the burst, and rate the others in that burst at most 3 stars unless one is clearly a different, equally strong moment. A photo that is not in a burst has best_in_burst false.
+Some photos come with a note from a sharpness check; use it as a hint, but trust what you see.`
+
+export interface CullInput {
+  jpeg: string
+  path: string
+  /** A note from the local checks, e.g. "Looks softer than the rest of the shoot". */
+  note?: string
+}
+export interface CullResult {
+  stars: number
+  flag: 'pick' | 'reject' | 'none'
+  reason: string
+  issues: CullIssue[]
+  best: boolean
+}
 
 const CullSchema = z.object({
-  photos: z.array(z.object({ index: z.number().int(), stars: z.number().int(), flag: z.enum(['pick', 'reject', 'none']), reason: z.string() }))
+  photos: z.array(
+    z.object({
+      index: z.number().int(),
+      stars: z.number().int(),
+      flag: z.enum(['pick', 'reject', 'none']),
+      reason: z.string(),
+      issues: z.array(z.enum(CULL_ISSUES)),
+      best_in_burst: z.boolean()
+    })
+  )
 })
 
 export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
@@ -212,14 +241,18 @@ export class ClaudeInterpreter {
   }
 
   /** Rates a batch of photos (small previews, same order as given) with stars, a flag and a short reason (Sonnet). */
-  async cull(previews: Array<{ jpeg: string; path: string }>): Promise<Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string } | null>> {
+  async cull(previews: CullInput[], bursts: number[][] = []): Promise<Array<CullResult | null>> {
     const client = this.ensureClient()
     const content: Anthropic.Beta.BetaContentBlockParam[] = []
     previews.forEach((p, i) => {
-      content.push({ type: 'text', text: `Photo ${i + 1}:` })
+      content.push({ type: 'text', text: `Photo ${i + 1}:${p.note ? ` (sharpness check: ${p.note})` : ''}` })
       content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: p.jpeg.replace(/^data:image\/\w+;base64,/, '') } })
     })
-    content.push({ type: 'text', text: `Rate all ${previews.length} photos (index 1 to ${previews.length}).` })
+    const burstText = bursts
+      .filter((b) => b.length > 1)
+      .map((b) => `Photos ${b.map((i) => i + 1).join(', ')} are one burst: pick the best of them.`)
+      .join('\n')
+    content.push({ type: 'text', text: `${burstText ? burstText + '\n' : ''}Rate all ${previews.length} photos (index 1 to ${previews.length}).` })
     const response = await client.beta.messages.parse({
       model: SONNET_MODEL,
       max_tokens: 8000,
@@ -233,10 +266,11 @@ export class ClaudeInterpreter {
     this.onUsage('culling', response.model ?? SONNET_MODEL, response.usage, previews[0]?.path)
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
-    const out: Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string } | null> = previews.map(() => null)
+    const out: Array<CullResult | null> = previews.map(() => null)
     for (const r of parsed.photos) {
       const i = r.index - 1
-      if (i >= 0 && i < out.length) out[i] = { stars: Math.max(1, Math.min(5, Math.round(r.stars))), flag: r.flag, reason: r.reason }
+      if (i >= 0 && i < out.length)
+        out[i] = { stars: Math.max(1, Math.min(5, Math.round(r.stars))), flag: r.flag, reason: r.reason, issues: [...new Set(r.issues)], best: r.best_in_burst }
     }
     return out
   }

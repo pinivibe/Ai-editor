@@ -4,7 +4,7 @@
 // rendered files go to `<folder>/edited/`, and (optionally) Camera Raw settings are merged
 // into the raw file's `.xmp` sidecar so Lightroom picks the edits up.
 
-import { DEFAULT_BLEND } from '@shared/types'
+import { CULL_ISSUES, DEFAULT_BLEND } from '@shared/types'
 import { lookExtras } from '../shared/templates'
 import { copyKey, copyNumber, realPath, stateStem } from '../shared/photoKey'
 import { lensSettings } from '../shared/geometry'
@@ -80,6 +80,10 @@ export async function setCulling(marks: Array<{ key: string; mark: CullMark | nu
           if (mark?.stars) clean.stars = Math.max(0, Math.min(5, Math.round(mark.stars)))
           if (mark?.flag) clean.flag = mark.flag
           if (mark?.reason) clean.reason = mark.reason
+          const issues = (mark?.issues ?? []).filter((i) => (CULL_ISSUES as readonly string[]).includes(i))
+          if (issues.length) clean.issues = issues
+          if (mark?.burst && Number.isFinite(mark.burst)) clean.burst = Math.round(mark.burst)
+          if (mark?.burst && mark.best) clean.best = true
           if (Object.keys(clean).length) all[stem] = clean
           else delete all[stem]
         }
@@ -103,7 +107,10 @@ async function entryFor(file: string, n: number, cull: Record<string, CullMark>)
     ...(n ? { copy: n } : {}),
     ...(m.stars ? { stars: m.stars } : {}),
     ...(m.flag ? { flag: m.flag } : {}),
-    ...(m.reason ? { cullReason: m.reason } : {})
+    ...(m.reason ? { cullReason: m.reason } : {}),
+    ...(m.issues?.length ? { cullIssues: m.issues } : {}),
+    ...(m.burst ? { burst: m.burst } : {}),
+    ...(m.burst && m.best ? { bestOfBurst: true } : {})
   }
 }
 
