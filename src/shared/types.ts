@@ -25,6 +25,10 @@ export interface Adjustments {
   curveLights: number
   curveDarks: number
   curveShadows: number
+  /** Detail: sharpening added to Camera Raw's default (raw 40), noise reduction, colour noise. */
+  sharpening: number
+  noiseReduction: number
+  colorNoise: number
 }
 
 /** Default blend for new pins: wide enough that a local fix melts into the area around it. */
@@ -49,7 +53,10 @@ export const ADJUSTMENT_RANGES: Record<AdjustmentKey, { min: number; max: number
   curveHighlights: { min: -100, max: 100, step: 1, label: 'Highlights' },
   curveLights: { min: -100, max: 100, step: 1, label: 'Lights' },
   curveDarks: { min: -100, max: 100, step: 1, label: 'Darks' },
-  curveShadows: { min: -100, max: 100, step: 1, label: 'Shadows' }
+  curveShadows: { min: -100, max: 100, step: 1, label: 'Shadows' },
+  sharpening: { min: -40, max: 110, step: 1, label: 'Sharpening' },
+  noiseReduction: { min: 0, max: 100, step: 1, label: 'Noise reduction' },
+  colorNoise: { min: -25, max: 75, step: 1, label: 'Colour noise' }
 }
 
 export const ADJUSTMENT_KEYS = Object.keys(ADJUSTMENT_RANGES) as AdjustmentKey[]
@@ -71,7 +78,10 @@ export const ZERO_ADJUSTMENTS: Adjustments = {
   curveHighlights: 0,
   curveLights: 0,
   curveDarks: 0,
-  curveShadows: 0
+  curveShadows: 0,
+  sharpening: 0,
+  noiseReduction: 0,
+  colorNoise: 0
 }
 
 export function clampAdjustments(a: Partial<Adjustments>): Partial<Adjustments> {

@@ -27,7 +27,10 @@ const AdjustmentSchema = z.object({
   curveHighlights: z.number().describe('Tone curve, brightest quarter of tones'),
   curveLights: z.number().describe('Tone curve, upper midtones'),
   curveDarks: z.number().describe('Tone curve, lower midtones'),
-  curveShadows: z.number().describe('Tone curve, darkest quarter of tones')
+  curveShadows: z.number().describe('Tone curve, darkest quarter of tones'),
+  sharpening: z.number().describe('-40..110, added to the default sharpening. Eyes, hair, fabric detail: 20-50. Skin: leave 0 or slightly negative.'),
+  noiseReduction: z.number().describe('0..100 luminance noise reduction, for grainy high-ISO or dark areas: 15-40.'),
+  colorNoise: z.number().describe('-25..75, added to the default colour noise reduction. Usually 0.')
 })
 
 const ResultSchema = z.object({

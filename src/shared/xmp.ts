@@ -47,7 +47,11 @@ export function toCrsSettings(a: Adjustments, opts: CrsOptions): Record<string, 
     ParametricHighlights: round(a.curveHighlights ?? 0),
     ParametricLights: round(a.curveLights ?? 0),
     ParametricDarks: round(a.curveDarks ?? 0),
-    ParametricShadows: round(a.curveShadows ?? 0)
+    ParametricShadows: round(a.curveShadows ?? 0),
+    // Detail is relative to Camera Raw's defaults (raw files: sharpening 40, colour noise 25).
+    Sharpness: round(Math.max(0, Math.min(150, (opts.isRaw ? 40 : 0) + (a.sharpening ?? 0)))),
+    LuminanceSmoothing: round(Math.max(0, Math.min(100, a.noiseReduction ?? 0))),
+    ColorNoiseReduction: round(Math.max(0, Math.min(100, (opts.isRaw ? 25 : 0) + (a.colorNoise ?? 0))))
   }
   if (opts.isRaw) {
     if (a.temperature === 0 && a.tint === 0) {
@@ -155,6 +159,12 @@ export function parseCrs(xml: string, opts: CrsOptions): Partial<Adjustments> {
     const v = get(n)
     if (v !== undefined) out[k] = v
   }
+  const sharp = get('Sharpness')
+  if (sharp !== undefined) out.sharpening = sharp - (opts.isRaw ? 40 : 0)
+  const nr = get('LuminanceSmoothing')
+  if (nr !== undefined) out.noiseReduction = nr
+  const cn = get('ColorNoiseReduction')
+  if (cn !== undefined) out.colorNoise = cn - (opts.isRaw ? 25 : 0)
   if (opts.isRaw) {
     const kelvin = get('Temperature')
     const wb = (/crs:WhiteBalance="([^"]*)"/.exec(xml) ?? /<crs:WhiteBalance>([^<]*)<\/crs:WhiteBalance>/.exec(xml))?.[1]

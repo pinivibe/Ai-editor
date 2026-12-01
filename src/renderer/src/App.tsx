@@ -50,6 +50,8 @@ export default function App() {
   const [index, setIndex] = useState(-1)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   const loadedRef = useRef<Loaded | null>(null)
+  const [update, setUpdate] = useState<{ state: 'downloading' | 'ready' | 'error'; version?: string; percent?: number } | null>(null)
+  const [previewBusy, setPreviewBusy] = useState(false)
   loadedRef.current = loaded
   const [loadError, setLoadError] = useState<string | null>(null)
   const [edits, setEdits] = useState<PhotoEdits | null>(null)
@@ -134,7 +136,9 @@ export default function App() {
       // Now and then, after a finished export, a kind word.
       if (s.state === 'done' && !warn && Date.now() - lastCheer.current > 10 * 60_000 && Math.random() < 0.35) showCheer()
     })
-    const offUpd = api.onUpdateReady((u) => flash(`Version ${u.version} is downloaded. It installs automatically the next time you close the app.`))
+    const offUpd = api.onUpdateStatus((u) =>
+      setUpdate((prev) => (u.state === 'error' ? (prev?.state === 'ready' ? prev : null) : { ...prev, ...u, version: u.version ?? prev?.version }))
+    )
     return () => {
       offLib()
       offExp()
@@ -529,6 +533,7 @@ export default function App() {
     pending.current = null
     const id = ++jobId.current
     busy.current = { id, w: job.w, h: job.h, path: job.path }
+    setPreviewBusy(true)
     w.postMessage({ id, pixels: job.pixels, layers: job.layers }, [job.pixels.buffer])
   }, [])
 
@@ -541,6 +546,7 @@ export default function App() {
       busy.current = null
       // Drop frames that belong to a photo we've since navigated away from.
       if (b.path === currentPath.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
+      if (!pending.current) setPreviewBusy(false)
       pump()
     }
     w.addEventListener('message', onMsg)
@@ -1227,6 +1233,25 @@ export default function App() {
     }))
   }
 
+  // What's in progress on this photo, shown on the photo so a change never seems to do nothing.
+  const [slowPreview, setSlowPreview] = useState(false)
+  useEffect(() => {
+    if (!previewBusy) {
+      setSlowPreview(false)
+      return
+    }
+    const t = setTimeout(() => setSlowPreview(true), 250)
+    return () => clearTimeout(t)
+  }, [previewBusy])
+  const busyLabel = (() => {
+    const pts = edits?.points ?? []
+    if (pts.some((p) => p.gen?.status === 'working')) return 'The image AI is painting… (about 20-60 seconds)'
+    if (pts.some((p) => p.status === 'thinking')) return 'Claude is working on your comment…'
+    if (autoBusy) return 'Colour correcting…'
+    if (suggestBusy) return 'Finding a look…'
+    return null
+  })()
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -1444,6 +1469,19 @@ export default function App() {
             )}
           </>
         )}
+        {update?.state === 'downloading' && (
+          <span className="update-pill" title="A new version is downloading in the background. Keep working.">
+            <span className="spinner" /> Updating{update.version ? ` to ${update.version}` : ''}… {update.percent ? `${update.percent}%` : ''}
+            <span className="update-bar">
+              <span style={{ width: `${Math.max(4, update.percent ?? 0)}%` }} />
+            </span>
+          </span>
+        )}
+        {update?.state === 'ready' && (
+          <button className="update-ready" onClick={() => api.installUpdate()} title="Saves your work, installs the new version and opens the app again">
+            Restart to update{update.version ? ` (${update.version})` : ''}
+          </button>
+        )}
         <button className="ghost" onClick={() => setShowSettings(true)}>
           Settings
         </button>
@@ -1508,7 +1546,16 @@ export default function App() {
               onCancelDraft={() => setDraft(null)}
             />
           )}
-          {current && !loaded && !loadError && <div className="empty">Loading {current.name}…</div>}
+          {current && (!loaded || loaded.path !== current.path) && !loadError && (
+            <div className="empty">
+              <span className="spinner" /> Opening {current.name}…
+            </div>
+          )}
+          {current && loaded?.path === current.path && (busyLabel || slowPreview) && (
+            <div className="busy-chip" role="status">
+              <span className="spinner" /> {busyLabel ?? 'Updating preview…'}
+            </div>
+          )}
           {current && (
             <div className="caption">
               {current.name} · {index + 1} of {photos.length}

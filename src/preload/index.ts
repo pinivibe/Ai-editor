@@ -91,6 +91,14 @@ const api = {
     }
   },
   appVersion: (): Promise<string> => ipcRenderer.invoke('app-version'),
+  onUpdateStatus: (cb: (v: { state: 'downloading' | 'ready' | 'error'; version?: string; percent?: number }) => void) => {
+    const h = (_e: unknown, v: { state: 'downloading' | 'ready' | 'error'; version?: string; percent?: number }) => cb(v)
+    ipcRenderer.on('update-status', h)
+    return (): void => {
+      ipcRenderer.removeListener('update-status', h)
+    }
+  },
+  installUpdate: (): Promise<void> => ipcRenderer.invoke('install-update'),
   onUpdateReady: (cb: (v: { version: string }) => void) => {
     const h = (_e: unknown, v: { version: string }) => cb(v)
     ipcRenderer.on('update-ready', h)
