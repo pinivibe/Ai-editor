@@ -19,6 +19,7 @@ import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates
 import { Viewer } from './components/Viewer'
 import { DetailView, type ZoomState } from './components/DetailView'
 import { renderRegion } from './detail'
+import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, teethWeight, type RetouchTool } from './retouch'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
@@ -575,8 +576,86 @@ export default function App() {
 
   // ---------- point comments ----------
 
+  // ---------- one-click retouching ----------
+
+  const [retouch, setRetouch] = useState<RetouchTool | null>(null)
+  /** Brush size for healing, eyes and teeth, as a fraction of the long edge. */
+  const [brush, setBrush] = useState(0.012)
+  const [retouchBusy, setRetouchBusy] = useState(false)
+  const retouchAt = async (tool: RetouchTool, x: number, y: number) => {
+    if (!loaded) return
+    const { path, canvas, base } = loaded
+    const info = infoByPath.current.get(path)
+    if (!info) return
+    const W = canvas.width
+    const H = canvas.height
+    const id = uid()
+    setRetouchBusy(true)
+    try {
+      let pin: PointEdit
+      let mask: Float32Array
+      const thread: PointEdit['thread'] = [
+        { role: 'user', text: RETOUCH_LABEL[tool], at: now() },
+        { role: 'assistant', text: RETOUCH_NOTE[tool], at: now() }
+      ]
+      if (tool === 'heal' || tool === 'skin') {
+        const img = await fullImage(path, info.url)
+        const fw = info.fullWidth ?? img.naturalWidth
+        const fh = info.fullHeight ?? img.naturalHeight
+        let png: string | null
+        if (tool === 'heal') {
+          mask = discMask(W, H, x, y, brush * 1.4)
+          png = await healSpot(img, x, y, brush, fw, fh)
+          if (!png) {
+            flash('That spot is too close to the edge to heal. Try a smaller brush.')
+            return
+          }
+        } else {
+          const sam = await segmentAt(path, canvas, x, y).catch(() => null)
+          const area = sam && maskSum(sam) > 50 ? sam : discMask(W, H, x, y, 0.12)
+          mask = multiplyMasks(area, skinWeight(base.data, W * H))
+          png = maskSum(mask) < 20 ? null : await smoothSkin(img, mask, W, H, fw, fh)
+          if (!png) {
+            flash('Couldn’t find skin there. Click on a cheek or forehead.')
+            return
+          }
+        }
+        const file = await api.saveGenPng(path, id, png)
+        pin = {
+          id, x, y, scope: 'local', thread, adjustments: {}, maskPng: maskToPng(mask, W, H), feather: 0, enabled: true, status: 'applied',
+          // Made from the unedited photo, so the whole look is applied on top (see patchLayers).
+          gen: { kind: 'remove', description: tool === 'heal' ? 'Healed spot' : 'Smoothed skin', status: 'ready', file, baked: { ...HEAL_BAKED }, bakedLocal: {} }
+        }
+      } else {
+        const sam = await segmentAt(path, canvas, x, y).catch(() => null)
+        // The clicked object (eye, mouth), limited to the brush so a whole face is never changed.
+        const disc = discMask(W, H, x, y, brush * (tool === 'eyes' ? 1.3 : 2.2))
+        const both = sam ? multiplyMasks(sam, disc) : null
+        const area = both && maskSum(both) > 10 ? both : disc
+        mask = tool === 'teeth' ? multiplyMasks(area, teethWeight(base.data, W * H)) : area
+        if (maskSum(mask) < 5) {
+          flash(tool === 'teeth' ? 'Couldn’t find teeth there. Click right on them, or make the brush bigger.' : 'Nothing to change there.')
+          return
+        }
+        pin = { id, x, y, scope: 'local', thread, adjustments: { ...RETOUCH_PRESET[tool as 'eyes' | 'teeth'] }, maskPng: maskToPng(mask, W, H), feather: 0.002, enabled: true, status: 'applied' }
+      }
+      masksByPath.current.get(path)?.set(id, mask)
+      mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
+      setMaskVersion((v) => v + 1)
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setRetouchBusy(false)
+    }
+  }
+
   const onClickImage = (x: number, y: number) => {
     if (!loaded) return
+    if (retouch) {
+      setSelectedId(null)
+      retouchAt(retouch, x, y)
+      return
+    }
     setSelectedId(null)
     setShowMask(false)
     setDraft({ x, y, masking: true })
@@ -1419,6 +1498,10 @@ export default function App() {
         setComparePane((i) => Math.max(0, Math.min(compare.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1))))
         return
       }
+      if (e.key === 'Escape' && retouch && !compare && !zoom) {
+        setRetouch(null)
+        return
+      }
       if (e.key === 'Escape' && (compare || zoom)) {
         if (compare) setCompare(null)
         else setZoom(null)
@@ -1665,7 +1748,7 @@ export default function App() {
           )}
         </aside>
 
-        <section className="center">
+        <section className={retouch && !zoom && !compare ? "center retouching" : "center"}>
           {!current && (
             <div className="empty">
               <h1>Drop photos or a folder here</h1>
@@ -1751,6 +1834,23 @@ export default function App() {
           {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
             <div className="empty">
               <span className="spinner" /> Opening {current.name}…
+            </div>
+          )}
+          {!compare && !zoom && ready && (
+            <div className={retouch ? 'retouch-bar on' : 'retouch-bar'} role="toolbar" aria-label="Retouch">
+              <span className="retouch-title">Retouch</span>
+              {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
+                <button key={t} className={retouch === t ? 'active' : ''} onClick={() => setRetouch(retouch === t ? null : t)} title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}>
+                  {RETOUCH_LABEL[t]}
+                </button>
+              ))}
+              {(retouch === 'heal' || retouch === 'eyes' || retouch === 'teeth') && (
+                <label className="retouch-size" title="Brush size">
+                  Size
+                  <input type="range" min={0.003} max={0.05} step={0.001} value={brush} onChange={(e) => setBrush(Number(e.target.value))} />
+                </label>
+              )}
+              {retouch && <span className="retouch-hint">{retouchBusy ? <><span className="spinner" /> Working…</> : 'Click on the photo · Esc to stop'}</span>}
             </div>
           )}
           {current && loaded?.path === current.path && (busyLabel || slowPreview) && (
