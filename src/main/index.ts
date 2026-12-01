@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { exiftool } from 'exiftool-vendored'
 import type { Adjustments, CullMark, ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
-import { ClaudeInterpreter } from './claude'
+import { ClaudeInterpreter, type CullInput } from './claude'
 import { recordUsage, usageSummary } from './usage'
 import { claudeCost } from '../shared/usage'
 import { realPath, stateStem } from '../shared/photoKey'
@@ -266,10 +266,16 @@ function registerIpc(): void {
     win?.close()
   })
   ipcMain.handle('set-culling', (_e, marks: Array<{ key: string; mark: CullMark | null }>) => setCulling(marks))
-  ipcMain.handle('ai-cull', async (_e, previews: Array<{ jpeg: string; path: string }>) =>
+  ipcMain.handle('ai-cull', async (_e, previews: CullInput[], bursts: number[][] = []) =>
     fake
-      ? previews.map((_p, i) => ({ stars: (i % 5) + 1, flag: i % 5 === 4 ? 'pick' : i % 5 === 0 ? 'reject' : 'none', reason: 'Test rating.' }))
-      : interpreter.cull(previews)
+      ? previews.map((_p, i) => ({
+          stars: (i % 5) + 1,
+          flag: i % 5 === 4 ? 'pick' : i % 5 === 0 ? 'reject' : 'none',
+          reason: 'Test rating.',
+          issues: i % 5 === 0 ? ['eyes-closed'] : [],
+          best: bursts.some((b) => b.length > 1 && b[b.length - 1] === i)
+        }))
+      : interpreter.cull(previews, bursts)
   )
   ipcMain.handle('suggest-look', (_e, previewJpeg: string, templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>, photoPath?: string) =>
     fake

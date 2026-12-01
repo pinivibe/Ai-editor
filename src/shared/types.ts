@@ -202,6 +202,25 @@ export interface PhotoEntry {
   flag?: CullFlag
   /** Set when the stars/flag came from AI culling and nobody changed them since. */
   cullReason?: string
+  /** Problems culling found (eyes closed, blurry...). */
+  cullIssues?: CullIssue[]
+  /** Photos taken as one burst share a number; the best of each burst is marked. */
+  burst?: number
+  bestOfBurst?: boolean
+}
+
+export const CULL_ISSUES = ['eyes-closed', 'blurry', 'missed-focus', 'looking-away', 'awkward-expression', 'too-dark', 'too-bright', 'crooked', 'cut-off'] as const
+export type CullIssue = (typeof CULL_ISSUES)[number]
+export const CULL_ISSUE_LABEL: Record<CullIssue, string> = {
+  'eyes-closed': 'Eyes closed',
+  blurry: 'Blurry',
+  'missed-focus': 'Missed focus',
+  'looking-away': 'Looking away',
+  'awkward-expression': 'Awkward expression',
+  'too-dark': 'Too dark',
+  'too-bright': 'Too bright',
+  crooked: 'Crooked',
+  'cut-off': 'Cut off'
 }
 
 export type CullFlag = 'pick' | 'reject'
@@ -210,6 +229,9 @@ export interface CullMark {
   stars?: number
   flag?: CullFlag
   reason?: string
+  issues?: CullIssue[]
+  burst?: number
+  best?: boolean
 }
 
 export interface PreviewInfo {

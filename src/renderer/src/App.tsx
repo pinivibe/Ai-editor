@@ -19,6 +19,7 @@ import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates
 import { Viewer } from './components/Viewer'
 import { DetailView, type ZoomState } from './components/DetailView'
 import { renderRegion } from './detail'
+import { analyzeImage, blurryFlags, burstBatches, groupBursts, type PhotoStats } from './cullAnalysis'
 import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, teethWeight, type RetouchTool } from './retouch'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
@@ -1245,9 +1246,9 @@ export default function App() {
       const updates: Array<{ key: string; mark: CullMark | null }> = []
       const next = photosRef.current.map((p) => {
         if (!keys.includes(p.path)) return p
-        const m = patch({ stars: p.stars, flag: p.flag, reason: p.cullReason }, p.path)
+        const m = patch({ stars: p.stars, flag: p.flag, reason: p.cullReason, issues: p.cullIssues, burst: p.burst, best: p.bestOfBurst }, p.path)
         updates.push({ key: p.path, mark: m })
-        return { ...p, stars: m.stars || undefined, flag: m.flag, cullReason: m.reason }
+        return { ...p, stars: m.stars || undefined, flag: m.flag, cullReason: m.reason, cullIssues: m.issues?.length ? m.issues : undefined, burst: m.burst, bestOfBurst: m.burst ? m.best : undefined }
       })
       photosRef.current = next
       setPhotos(next)
@@ -1258,49 +1259,112 @@ export default function App() {
   const rate = (keys: string[], stars: number) => setMarks(keys, (m) => ({ ...m, stars, reason: undefined }))
   const flagAs = (keys: string[], flag: CullFlag | undefined) => setMarks(keys, (m) => ({ ...m, flag, reason: undefined }))
 
-  // AI culling: Claude Sonnet rates every photo that has no stars yet, a few at a time.
+  // Culling: bursts and blurry shots found locally, then Claude Sonnet rates every photo without stars.
   const [cullBusy, setCullBusy] = useState<string | null>(null)
-  const smallJpeg = async (key: string): Promise<string> => {
-    const pv = await api.getPreview(key)
-    const img = await loadImage(pv.url)
-    return toCanvas(img, 640).toDataURL('image/jpeg', 0.8)
-  }
   const aiCull = async () => {
     if (cullBusy) return
-    if (!settings?.hasApiKey) {
-      flash('Add your Anthropic API key in Settings to use AI culling.')
-      return
-    }
     // Copies share the original's pixels: rate originals only.
     const todo = photos.filter((p) => !p.stars && !p.copy)
     if (!todo.length) {
-      flash('Every photo already has stars. Clear a rating (key 0) to have the AI rate it.')
+      flash('Every photo already has stars. Clear a rating (key 0) to have them checked again.')
       return
     }
-    const est = Math.max(0.01, todo.length * 0.004)
-    if (!window.confirm(`Let Claude Sonnet rate ${todo.length} photo${todo.length === 1 ? '' : 's'} without stars? About $${est.toFixed(2)}. You can change any rating afterwards.`)) return
-    const BATCH = 8
-    let done = 0
+    const useAi = !!settings?.hasApiKey
+    const est = Math.max(0.01, todo.length * 0.005)
+    const ask = useAi
+      ? `Cull ${todo.length} photo${todo.length === 1 ? '' : 's'} without stars? The editor first finds bursts and blurry shots on your computer (free), then Claude Sonnet rates them, spots closed eyes and picks the best of each burst. About $${est.toFixed(2)}. You can change any rating afterwards.`
+      : `Check ${todo.length} photo${todo.length === 1 ? '' : 's'} for bursts and blurry shots? This runs on your computer for free. Add an Anthropic API key in Settings to also get star ratings and closed-eye checks.`
+    if (!window.confirm(ask)) return
     try {
-      for (let b = 0; b < todo.length; b += BATCH) {
-        const group = todo.slice(b, b + BATCH)
-        setCullBusy(`Rating ${Math.min(done + group.length, todo.length)} of ${todo.length}…`)
-        const previews = []
-        for (const p of group) previews.push({ jpeg: await smallJpeg(p.path), path: p.path })
-        const res = await api.aiCull(previews)
-        const marks = new Map<string, CullMark>()
-        group.forEach((p, i) => {
-          const r = res[i]
-          if (r) marks.set(p.path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason })
-        })
-        // Saved even if another project was opened meanwhile; a rating someone set while the AI was working wins.
-        const shown = new Set(photosRef.current.map((p) => p.path))
-        const hidden = [...marks].filter(([k]) => !shown.has(k)).map(([key, mark]) => ({ key, mark }))
-        if (hidden.length) await api.setCulling(hidden)
-        setMarks([...marks.keys()].filter((k) => shown.has(k)), (m, key) => (m.stars ? m : (marks.get(key) ?? m)))
-        done += group.length
+      // 1. Local checks: sharpness and bursts (in shooting order, which is the list order).
+      const stats: PhotoStats[] = []
+      const jpegs: string[] = []
+      for (let i = 0; i < todo.length; i++) {
+        setCullBusy(`Checking ${i + 1} of ${todo.length}…`)
+        const pv = await api.getPreview(todo[i].path)
+        const img = await loadImage(pv.url)
+        stats.push(analyzeImage(img))
+        jpegs.push(useAi ? toCanvas(img, 640).toDataURL('image/jpeg', 0.8) : '')
       }
-      flash(`Rated ${done} photo${done === 1 ? '' : 's'}. Use the filter to see the picks.`)
+      const groups = groupBursts(stats)
+      const blurry = blurryFlags(stats)
+      // Burst numbers unique to this run, so bursts from different runs never merge.
+      const base = Math.floor(Date.now() / 1000) * 1000
+      const burstOf = (i: number) => (groups[i] >= 0 ? base + groups[i] + 1 : undefined)
+      const sharpestOf = (members: number[]) => members.reduce((a, b) => (stats[b].sharp > stats[a].sharp ? b : a))
+      const members = new Map<number, number[]>()
+      groups.forEach((g, i) => g >= 0 && members.set(g, [...(members.get(g) ?? []), i]))
+      const save = async (marks: Map<string, CullMark>, keep: (m: CullMark, next: CullMark) => CullMark) => {
+        // Saved even if another project was opened meanwhile.
+        const vis = new Set(photosRef.current.map((p) => p.path))
+        const hidden = [...marks].filter(([k]) => !vis.has(k)).map(([key, mark]) => ({ key, mark }))
+        if (hidden.length) await api.setCulling(hidden)
+        setMarks([...marks.keys()].filter((k) => vis.has(k)), (m, key) => keep(m, marks.get(key) ?? m))
+      }
+      const nBursts = members.size
+      const nBlurry = blurry.filter(Boolean).length
+      if (!useAi) {
+        const marks = new Map<string, CullMark>()
+        todo.forEach((p, i) => {
+          const g = groups[i]
+          marks.set(p.path, { issues: blurry[i] ? ['blurry'] : [], burst: burstOf(i), best: g >= 0 && sharpestOf(members.get(g)!) === i })
+        })
+        // Ratings someone set meanwhile stay; only the checks are added.
+        await save(marks, (m, n) => ({ ...m, issues: n.issues, burst: n.burst, best: n.best }))
+        flash(`Found ${nBursts} burst${nBursts === 1 ? '' : 's'} (the sharpest of each is marked Best) and ${nBlurry} blurry photo${nBlurry === 1 ? '' : 's'}.`)
+        return
+      }
+      // 2. Claude rates them, a burst at a time where it fits, so it can compare the frames.
+      const batches = burstBatches(groups, 8)
+      const bestChosen = new Map<number, Array<{ i: number; stars: number }>>()
+      let done = 0
+      let withIssues = 0
+      for (const batch of batches) {
+        setCullBusy(`Rating ${Math.min(done + batch.length, todo.length)} of ${todo.length}…`)
+        const previews = batch.map((i) => ({ jpeg: jpegs[i], path: todo[i].path, note: blurry[i] ? 'looks softer than the rest of the shoot' : undefined }))
+        const local = new Map<number, number[]>()
+        batch.forEach((i, k) => groups[i] >= 0 && local.set(groups[i], [...(local.get(groups[i]) ?? []), k]))
+        const res = await api.aiCull(previews, [...local.values()].filter((b) => b.length > 1))
+        // Exactly one best per burst: Claude's choice, or the best-rated and sharpest frame.
+        for (const ks of local.values()) {
+          const picked = ks.filter((k) => res[k]?.best)
+          const one =
+            picked.length === 1
+              ? picked[0]
+              : (picked.length ? picked : ks).reduce((a, b) => {
+                  const sa = res[a]?.stars ?? 0
+                  const sb = res[b]?.stars ?? 0
+                  return sb > sa || (sb === sa && stats[batch[b]].sharp > stats[batch[a]].sharp) ? b : a
+                })
+          for (const k of ks) {
+            const r = res[k]
+            if (r) r.best = k === one
+          }
+        }
+        const marks = new Map<string, CullMark>()
+        batch.forEach((i, k) => {
+          const r = res[k]
+          if (!r) return
+          const issues = [...new Set([...(r.issues ?? []), ...(blurry[i] && !r.issues?.includes('missed-focus') ? (['blurry'] as const) : [])])]
+          if (issues.length) withIssues++
+          const best = groups[i] >= 0 && r.best
+          if (best) bestChosen.set(groups[i], [...(bestChosen.get(groups[i]) ?? []), { i, stars: r.stars }])
+          marks.set(todo[i].path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason, issues, burst: burstOf(i), best })
+        })
+        // A rating someone set while the AI was working wins.
+        await save(marks, (m, n) => (m.stars ? { ...m, issues: n.issues, burst: n.burst, best: n.best } : n))
+        done += batch.length
+      }
+      // A burst longer than one batch got a best per batch: keep only the top one.
+      for (const picks of bestChosen.values()) {
+        if (picks.length < 2) continue
+        const top = picks.reduce((a, b) => (b.stars > a.stars || (b.stars === a.stars && stats[b.i].sharp > stats[a.i].sharp) ? b : a))
+        const losers = new Map(picks.filter((p) => p !== top).map((p) => [todo[p.i].path, { best: false } as CullMark]))
+        await save(losers, (m) => ({ ...m, best: false }))
+      }
+      flash(
+        `Rated ${done} photo${done === 1 ? '' : 's'}: ${nBursts} burst${nBursts === 1 ? '' : 's'} (best of each marked) and ${withIssues} with problems like closed eyes or blur. Use the filter to see them.`
+      )
     } catch (err) {
       flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
     } finally {

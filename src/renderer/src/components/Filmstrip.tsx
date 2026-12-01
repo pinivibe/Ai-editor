@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react'
-import type { CullFlag, PhotoEntry } from '@shared/types'
+import { CULL_ISSUE_LABEL, type CullFlag, type PhotoEntry } from '@shared/types'
 import { api, type ExportStatus } from '../api'
 
-export type CullFilter = 'all' | 'picks' | 'rejected' | 'unflagged' | 'unrated' | '1' | '2' | '3' | '4' | '5'
+export type CullFilter = 'all' | 'picks' | 'best' | 'issues' | 'rejected' | 'unflagged' | 'unrated' | '1' | '2' | '3' | '4' | '5'
 
 export const FILTER_LABEL: Record<CullFilter, string> = {
   all: 'All photos',
   picks: 'Picks',
+  best: 'Best of each burst',
+  issues: 'Has problems',
   '5': '★★★★★',
   '4': '★★★★ and up',
   '3': '★★★ and up',
@@ -29,6 +31,11 @@ export function passesFilter(p: PhotoEntry, f: CullFilter): boolean {
       return !p.flag
     case 'unrated':
       return !p.stars
+    case 'best':
+      // Photos on their own, plus only the best frame of each burst.
+      return !p.burst || !!p.bestOfBurst
+    case 'issues':
+      return !!p.cullIssues?.length
     default:
       return (p.stars ?? 0) >= Number(f)
   }
@@ -100,7 +107,7 @@ export function Filmstrip({ photos, visible, index, selected, onSelect, onStars,
             </option>
           ))}
         </select>
-        <button className="small" onClick={onAiCull} disabled={!!cullBusy} title="Claude Sonnet rates every photo without stars: focus, eyes, expression, duplicates and moments. You can change any rating.">
+        <button className="small" onClick={onAiCull} disabled={!!cullBusy} title="Finds bursts and blurry shots (free, on your computer), then Claude Sonnet rates every photo without stars: focus, closed eyes, expression, and the best of each burst. You can change any rating.">
           {cullBusy ?? 'AI cull'}
         </button>
       </div>
@@ -164,6 +171,20 @@ export function Filmstrip({ photos, visible, index, selected, onSelect, onStars,
                   </button>
                 ) : null}
               </div>
+              {(!!p.burst || !!p.cullIssues?.length) && (
+                <div className="cull-chips">
+                  {p.burst ? (
+                    <span className={p.bestOfBurst ? 'chip burst best' : 'chip burst'} title={p.bestOfBurst ? 'The best frame of this burst' : 'Part of a burst; another frame is better'}>
+                      {p.bestOfBurst ? 'Best of burst' : 'Burst'}
+                    </span>
+                  ) : null}
+                  {p.cullIssues?.map((k) => (
+                    <span key={k} className="chip issue">
+                      {CULL_ISSUE_LABEL[k] ?? k}
+                    </span>
+                  ))}
+                </div>
+              )}
               {st && <div className={`thumb-status ${st.state}`}>{STATUS_LABEL[st.state]}</div>}
             </div>
           )

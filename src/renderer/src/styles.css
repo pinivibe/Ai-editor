@@ -376,3 +376,9 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .retouch-hint { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted, #aaa); }
 .center.retouching .stage, .center.retouching .stage * { cursor: crosshair !important; }
 .center .busy-chip { top: 54px; }
+
+/* Culling chips: bursts and problems */
+.cull-chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
+.cull-chips .chip { font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 999px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.7); }
+.cull-chips .chip.burst.best { background: rgba(111,209,138,0.18); color: #8fe0a6; }
+.cull-chips .chip.issue { background: rgba(255,122,112,0.16); color: #ff9a90; }
