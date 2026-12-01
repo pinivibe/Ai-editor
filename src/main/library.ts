@@ -130,7 +130,16 @@ export async function listPaths(paths: string[]): Promise<PhotoEntry[]> {
 }
 
 /** Make a virtual copy of a photo starting from the given edits. Returns its library entry. */
-export async function createVirtualCopy(key: string, edits: PhotoEdits): Promise<PhotoEntry> {
+let copyChain: Promise<unknown> = Promise.resolve()
+
+/** One at a time, so two quick requests never pick the same copy number. */
+export function createVirtualCopy(key: string, edits: PhotoEdits): Promise<PhotoEntry> {
+  const run = copyChain.then(() => createVirtualCopyNow(key, edits))
+  copyChain = run.catch(() => undefined)
+  return run
+}
+
+async function createVirtualCopyNow(key: string, edits: PhotoEdits): Promise<PhotoEntry> {
   const file = realPath(key)
   const taken = await copiesOf(file)
   const n = (taken[taken.length - 1] ?? 0) + 1

@@ -1118,7 +1118,7 @@ export default function App() {
         if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
         mutate(path, (e) => {
           const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(clip.crs ?? {})])]
-          return { ...e, global: { ...clip.global }, crs: clip.crs, crsHistory, look: clip.look, lens: clip.lens }
+          return { ...e, global: { ...clip.global }, crs: clip.crs, crsHistory, look: clip.look ? { ...clip.look, before: e.look?.before ?? e.global } : undefined, lens: clip.lens }
         })
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
