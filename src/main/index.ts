@@ -8,6 +8,7 @@ import { exiftool } from 'exiftool-vendored'
 import type { ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter } from './claude'
+import { listProjects, locateProject, projectForFolder, removeProject, updateProject } from './projects'
 import {
   editedDirFor,
   genDirFor,
@@ -257,7 +258,10 @@ function registerIpc(): void {
   })
   // Photos or folders passed on the command line ("Open with AI Photo Editor").
   ipcMain.handle('initial-paths', () =>
-    process.argv.slice(app.isPackaged ? 1 : 2).filter((a) => !a.startsWith('-') && existsSync(a))
+    process.argv
+      .slice(1)
+      .filter((a) => !a.startsWith('-') && existsSync(a) && path.resolve(a) !== path.resolve(app.getAppPath()) && path.resolve(a) !== path.resolve(process.execPath))
+      .map((a) => path.resolve(a))
   )
   ipcMain.handle('detect-photoshop', () => detectPhotoshop())
   ipcMain.handle('app-version', () => app.getVersion())
@@ -266,6 +270,11 @@ function registerIpc(): void {
   ipcMain.handle('templates-delete', (_e, id: string) => deleteTemplate(id))
   ipcMain.handle('templates-import', () => importTemplates(win!))
   ipcMain.handle('templates-export', (_e, id: string) => exportTemplate(win!, id))
+  ipcMain.handle('projects-list', () => listProjects())
+  ipcMain.handle('projects-for-folder', (_e, folder: string) => projectForFolder(folder))
+  ipcMain.handle('projects-update', (_e, id: string, patch: { name?: string; lastPhoto?: string }) => updateProject(id, patch))
+  ipcMain.handle('projects-remove', (_e, id: string) => removeProject(id))
+  ipcMain.handle('projects-locate', (_e, id: string) => locateProject(win!, id))
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
 }

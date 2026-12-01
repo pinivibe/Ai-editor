@@ -36,7 +36,7 @@ export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, on
     <div className="pin-panel">
       <div className="panel-header">
         <span className="pin-badge">{index + 1}</span>
-        <span className="panel-title">{pin.scope === 'local' ? 'Point edit' : 'Whole-photo edit'}</span>
+        <span className="panel-title">{pin.gen ? 'AI edit' : pin.scope === 'local' ? 'Point edit' : 'Whole-photo edit'}</span>
         <button className="ghost small" onClick={onClose} title="Close (Esc)">
           ✕
         </button>
@@ -116,10 +116,14 @@ export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, on
         )}
       </div>
 
-      <div className="section-title">What the AI set {keys.length ? '' : '(nothing yet)'}</div>
-      <Sliders values={pin.adjustments} onChange={onAdjust} keys={keys} compact />
+      {keys.length > 0 && (
+        <>
+          <div className="section-title">Light and colour in this area</div>
+          <Sliders values={pin.adjustments} onChange={onAdjust} keys={keys} compact />
+        </>
+      )}
       <details className="more-sliders">
-        <summary>All sliders for this edit</summary>
+        <summary>{keys.length ? 'More sliders for this area' : 'Adjust light and colour in this area'}</summary>
         <Sliders values={pin.adjustments} onChange={onAdjust} compact />
       </details>
 

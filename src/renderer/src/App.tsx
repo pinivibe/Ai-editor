@@ -20,6 +20,9 @@ import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
+import { nextEncouragement } from './encouragement'
+import { ProjectsDialog } from './components/ProjectsDialog'
+import type { Project } from '@shared/projects'
 import { emptyHistory, normalizeRestored, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
 import { adjustGenImage, areaMask, boxAreaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
@@ -49,6 +52,25 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<{ x: number; y: number; masking: boolean } | null>(null)
   const [showMask, setShowMask] = useState(false)
+  // Encouragement for Esther: one when the app opens, sometimes after an export.
+  const [cheer, setCheer] = useState<string | null>(null)
+  const lastCheer = useRef(0)
+  const cheerTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const showCheer = () => {
+    lastCheer.current = Date.now()
+    setCheer(nextEncouragement())
+    clearTimeout(cheerTimer.current)
+    cheerTimer.current = setTimeout(() => setCheer(null), 12_000)
+  }
+  useEffect(() => {
+    const t = setTimeout(showCheer, 1500)
+    return () => clearTimeout(t)
+  }, [])
+  // Right panel: whole-photo look, point edits, or saved looks (templates).
+  const [sideTab, setSideTab] = useState<'photo' | 'edits' | 'looks'>('photo')
+  useEffect(() => {
+    if (selectedId) setSideTab('edits')
+  }, [selectedId])
   const [showOriginal, setShowOriginal] = useState(false)
   // Hide the pin bubbles to see the photo clean (H). Remembered between sessions.
   const [hidePins, setHidePinsState] = useState(() => {
@@ -104,6 +126,8 @@ export default function App() {
       // Surface render warnings (rotated Lightroom crop, 8-bit Camera Raw output).
       const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit/.test(l)) : undefined
       if (warn) flash(warn)
+      // Now and then, after a finished export, a kind word.
+      if (s.state === 'done' && !warn && Date.now() - lastCheer.current > 10 * 60_000 && Math.random() < 0.35) showCheer()
     })
     const offUpd = api.onUpdateReady((u) => flash(`Version ${u.version} is downloaded. It installs automatically the next time you close the app.`))
     return () => {
@@ -377,15 +401,80 @@ export default function App() {
     [flash, openIndex]
   )
 
-  // Open whatever was passed on the command line, else reopen the last folder.
+  // ---------- projects ----------
+  // Work happens in connected folders ("projects"), remembered across launches.
+  const [projects, setProjects] = useState<Project[]>([])
+  const [project, setProject] = useState<Project | null>(null)
+  const [showProjects, setShowProjects] = useState(false)
+
+  const openProject = useCallback(
+    async (p: Project) => {
+      if (p.missing) return
+      const entries = await api.listPaths([p.folder])
+      const { project: fresh, list } = await api.projectForFolder(p.folder)
+      setProjects(list)
+      setProject(fresh)
+      setShowProjects(false)
+      await api.connectFolder(p.folder)
+      setConnected(p.folder)
+      setPhotos(entries)
+      if (!entries.length) {
+        currentPath.current = null
+        setIndex(-1)
+        setLoaded(null)
+        setEdits(null)
+        flash(`“${fresh.name}” has no photos yet. New ones appear here as soon as they're added to the folder.`)
+        return
+      }
+      const last = fresh.lastPhoto ? entries.findIndex((e) => e.path === fresh.lastPhoto) : -1
+      openIndex(last >= 0 ? last : 0, entries)
+    },
+    [flash, openIndex]
+  )
+
+  const addProject = useCallback(async () => {
+    const f = await api.pickFolder()
+    if (!f) return
+    const { project: p } = await api.projectForFolder(f)
+    await openProject(p)
+  }, [openProject])
+
+  const locateProject = useCallback(
+    async (p: Project) => {
+      const r = await api.locateProject(p.id)
+      setProjects(r.list)
+      if (r.project && !r.project.missing) await openProject(r.project)
+    },
+    [openProject]
+  )
+
+  // Remember the open photo, so the project reopens right where you left it.
+  const currentPhotoPath = photos[index]?.path
+  useEffect(() => {
+    if (project && currentPhotoPath && currentPhotoPath !== project.lastPhoto) {
+      setProject((p) => (p ? { ...p, lastPhoto: currentPhotoPath } : p))
+      api.updateProject(project.id, { lastPhoto: currentPhotoPath }).catch(() => undefined)
+    }
+  }, [project, currentPhotoPath])
+
+  // Open whatever was passed on the command line, else reopen the last project.
   const booted = useRef(false)
   useEffect(() => {
     if (booted.current || !settings) return
     booted.current = true
-    api.initialPaths().then((paths) => {
-      if (paths.length) openPaths(paths)
-    })
-  }, [settings, openPaths])
+    ;(async () => {
+      const paths = await api.initialPaths()
+      if (paths.length === 1 && !/\.[a-z0-9]{2,5}$/i.test(paths[0])) {
+        const { project: p } = await api.projectForFolder(paths[0])
+        return openProject(p)
+      }
+      if (paths.length) return openPaths(paths)
+      const list = await api.listProjects()
+      setProjects(list)
+      if (list[0] && !list[0].missing) await openProject(list[0])
+      else setShowProjects(true)
+    })().catch(() => setShowProjects(true))
+  }, [settings, openPaths, openProject])
 
   // ---------- preview rendering ----------
 
@@ -933,7 +1022,10 @@ export default function App() {
     const paths = Array.from(e.dataTransfer.files)
       .map((f) => api.pathForFile(f))
       .filter(Boolean)
-    openPaths(paths)
+    // A dropped folder becomes a project; loose photos just open.
+    if (paths.length === 1 && !/\.[a-z0-9]{2,5}$/i.test(paths[0])) {
+      api.projectForFolder(paths[0]).then(({ project: p }) => openProject(p))
+    } else openPaths(paths)
   }
 
   // ---------- render ----------
@@ -960,22 +1052,16 @@ export default function App() {
     >
       <header className="toolbar">
         <div className="brand">AI Photo Editor</div>
-        <button onClick={async () => openPaths(await api.pickFiles())}>Open photos</button>
-        <button onClick={async () => { const f = await api.pickFolder(); if (f) openPaths([f]) }}>Open folder</button>
         <button
-          className={connected ? 'active' : ''}
-          title="Watch a folder on this PC: new photos appear automatically"
+          className="project-switch"
           onClick={async () => {
-            if (connected) {
-              await api.connectFolder(null)
-              setConnected(null)
-              return
-            }
-            const f = await api.pickFolder()
-            if (f) openPaths([f], f)
+            setProjects(await api.listProjects())
+            setShowProjects(true)
           }}
+          title="Your projects: every folder you've worked in"
         >
-          {connected ? `Connected: ${connected.split(/[\\/]/).pop()}` : 'Connect folder'}
+          <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
+          <span className="chev">▾</span>
         </button>
         <div className="spacer" />
         {current && (
@@ -1080,90 +1166,126 @@ export default function App() {
         </section>
 
         <aside className="right">
-          {selectedPin && loaded && ready ? (
-            <PinPanel
-              pin={selectedPin}
-              index={selectedIndex}
-              onReply={onReply}
-              onAdjust={(k: AdjustmentKey, v) => {
-                setShowOriginal(false)
-                bumpQuality()
-                updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))
-              }}
-              onUpdate={(patch) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, ...patch }))}
-              onDelete={() => deletePin(selectedPin.id)}
-              onClose={() => setSelectedId(null)}
-              showMask={showMask}
-              onRegenerate={() => regenerate(selectedPin.id)}
-              onToggleMask={() => setShowMask((v) => !v)}
-            />
+          <div className="side-tabs" role="tablist">
+            <button role="tab" className={sideTab === 'photo' ? 'active' : ''} onClick={() => { setSideTab('photo'); setSelectedId(null) }}>
+              Whole photo
+            </button>
+            <button role="tab" className={sideTab === 'edits' ? 'active' : ''} onClick={() => setSideTab('edits')}>
+              Point edits{edits && edits.points.length ? ` (${edits.points.length})` : ''}
+            </button>
+            <button role="tab" className={sideTab === 'looks' ? 'active' : ''} onClick={() => { setSideTab('looks'); setSelectedId(null) }}>
+              Looks
+            </button>
+          </div>
+          {!ready || !edits || !loaded ? (
+            <p className="muted side-empty">{current ? 'Loading…' : 'Open a project to start.'}</p>
+          ) : sideTab === 'edits' ? (
+            selectedPin ? (
+              <PinPanel
+                pin={selectedPin}
+                index={selectedIndex}
+                onReply={onReply}
+                onAdjust={(k: AdjustmentKey, v) => {
+                  setShowOriginal(false)
+                  bumpQuality()
+                  updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))
+                }}
+                onUpdate={(patch) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, ...patch }))}
+                onDelete={() => deletePin(selectedPin.id)}
+                onClose={() => setSelectedId(null)}
+                showMask={showMask}
+                onRegenerate={() => regenerate(selectedPin.id)}
+                onToggleMask={() => setShowMask((v) => !v)}
+              />
+            ) : (
+              <div className="global-panel">
+                {edits.points.length ? (
+                  <div className="pin-list">
+                    {edits.points.map((p, i) => (
+                      <button key={p.id} className="pin-list-item" onClick={() => setSelectedId(p.id)}>
+                        <span className="pin-badge">{i + 1}</span>
+                        <span className="pin-list-text">{p.thread[0]?.text}</span>
+                        {p.gen && <span className="pin-kind">AI</span>}
+                        {(p.status === 'thinking' || p.gen?.status === 'working') && <span className="muted">…</span>}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">No point edits yet.</p>
+                )}
+                <p className="muted tip">Click anywhere on the photo and say what you want there: "brighten her face", "make this sky blue", "remove the sign".</p>
+              </div>
+            )
+          ) : sideTab === 'looks' ? (
+            <div className="global-panel">
+              <TemplatesPanel
+                templates={templates}
+                photoCount={photos.length}
+                editedCount={photos.filter((p) => p.edited).length}
+                busy={templateBusy}
+                onSave={saveLookAsTemplate}
+                onLearn={learnTemplate}
+                onApply={applyTemplateTo}
+                onImport={importTemplatesFromFiles}
+                onShare={async (t) => {
+                  const f = await api.exportTemplate(t.id)
+                  if (f) flash(`Saved “${t.name}” to ${f}. Send that file to anyone using AI Photo Editor.`)
+                }}
+                onDelete={async (t) => setTemplates(await api.deleteTemplate(t.id))}
+              />
+            </div>
           ) : (
             <div className="global-panel">
               <div className="panel-header">
-                <span className="panel-title">Whole photo</span>
-                {edits && loaded && ready && (
-                  <span className="panel-actions">
-                    <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
-                      {autoBusy ? 'Correcting…' : 'Auto colour'}
-                    </button>
-                    <button
-                      className="ghost small"
-                      onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
-                      title="Reset all sliders"
-                    >
-                      Reset
-                    </button>
-                  </span>
-                )}
+                <span className="panel-title">Light &amp; colour</span>
+                <span className="panel-actions">
+                  <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
+                    {autoBusy ? 'Correcting…' : 'Auto colour'}
+                  </button>
+                  <button
+                    className="ghost small"
+                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
+                    title="Reset all sliders"
+                  >
+                    Reset
+                  </button>
+                </span>
               </div>
-              {edits && loaded && ready ? (
-                <Sliders
-                  values={edits.global}
-                  onChange={(k, v) => {
-                    setShowOriginal(false)
-                    bumpQuality()
-                    mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))
-                  }}
-                />
-              ) : (
-                <p className="muted">{current ? 'Loading…' : 'Open a photo to start.'}</p>
-              )}
-              {ready && edits && edits.points.length > 0 && (
-                <div className="pin-list">
-                  <div className="section-title">Point edits</div>
-                  {edits.points.map((p, i) => (
-                    <button key={p.id} className="pin-list-item" onClick={() => setSelectedId(p.id)}>
-                      <span className="pin-badge">{i + 1}</span>
-                      <span className="pin-list-text">{p.thread[0]?.text}</span>
-                      {p.status === 'thinking' && <span className="muted">…</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {edits && loaded && ready && (
-                <TemplatesPanel
-                  templates={templates}
-                  photoCount={photos.length}
-                  editedCount={photos.filter((p) => p.edited).length}
-                  busy={templateBusy}
-                  onSave={saveLookAsTemplate}
-                  onLearn={learnTemplate}
-                  onApply={applyTemplateTo}
-                  onImport={importTemplatesFromFiles}
-                  onShare={async (t) => {
-                    const f = await api.exportTemplate(t.id)
-                    if (f) flash(`Saved “${t.name}” to ${f}. Send that file to anyone using AI Photo Editor.`)
-                  }}
-                  onDelete={async (t) => setTemplates(await api.deleteTemplate(t.id))}
-                />
-              )}
-              <p className="muted tip">Tip: click on the photo to leave an edit comment at that spot.</p>
+              <Sliders
+                values={edits.global}
+                onChange={(k, v) => {
+                  setShowOriginal(false)
+                  bumpQuality()
+                  mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))
+                }}
+              />
             </div>
           )}
         </aside>
       </div>
 
+      {showProjects && (
+        <ProjectsDialog
+          projects={projects}
+          activeId={project?.id ?? null}
+          onOpen={openProject}
+          onLocate={locateProject}
+          onAdd={addProject}
+          onRename={async (p, name) => {
+            const list = await api.updateProject(p.id, { name })
+            setProjects(list)
+            if (project?.id === p.id) setProject(list.find((x) => x.id === p.id) ?? project)
+          }}
+          onRemove={async (p) => setProjects(await api.removeProject(p.id))}
+          onClose={photos.length ? () => setShowProjects(false) : undefined}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
+      {cheer && (
+        <div className="cheer" role="status" onClick={() => setCheer(null)} title="Click to close">
+          <span className="cheer-heart">♥</span> {cheer}
+        </div>
+      )}
       {showSettings && settings && <SettingsDialog settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />}
     </div>
   )

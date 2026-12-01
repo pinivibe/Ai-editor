@@ -19,6 +19,11 @@ export interface Adjustments {
   clarity: number
   dehaze: number
   texture: number
+  /** Tone curve (Lightroom's parametric "region" curve), -100..+100 per region. */
+  curveHighlights: number
+  curveLights: number
+  curveDarks: number
+  curveShadows: number
 }
 
 /** Default blend for new pins: wide enough that a local fix melts into the area around it. */
@@ -39,7 +44,11 @@ export const ADJUSTMENT_RANGES: Record<AdjustmentKey, { min: number; max: number
   saturation: { min: -100, max: 100, step: 1, label: 'Saturation' },
   clarity: { min: -100, max: 100, step: 1, label: 'Clarity' },
   dehaze: { min: -100, max: 100, step: 1, label: 'Dehaze' },
-  texture: { min: -100, max: 100, step: 1, label: 'Texture' }
+  texture: { min: -100, max: 100, step: 1, label: 'Texture' },
+  curveHighlights: { min: -100, max: 100, step: 1, label: 'Highlights' },
+  curveLights: { min: -100, max: 100, step: 1, label: 'Lights' },
+  curveDarks: { min: -100, max: 100, step: 1, label: 'Darks' },
+  curveShadows: { min: -100, max: 100, step: 1, label: 'Shadows' }
 }
 
 export const ADJUSTMENT_KEYS = Object.keys(ADJUSTMENT_RANGES) as AdjustmentKey[]
@@ -57,7 +66,11 @@ export const ZERO_ADJUSTMENTS: Adjustments = {
   saturation: 0,
   clarity: 0,
   dehaze: 0,
-  texture: 0
+  texture: 0,
+  curveHighlights: 0,
+  curveLights: 0,
+  curveDarks: 0,
+  curveShadows: 0
 }
 
 export function clampAdjustments(a: Partial<Adjustments>): Partial<Adjustments> {

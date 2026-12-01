@@ -1,3 +1,4 @@
+import { ToneCurve } from './ToneCurve'
 import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, type AdjustmentKey, type Adjustments } from '@shared/types'
 
 interface Props {
@@ -11,6 +12,7 @@ interface Props {
 const GROUPS: Array<{ title: string; keys: AdjustmentKey[] }> = [
   { title: 'Light', keys: ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks'] },
   { title: 'Color', keys: ['temperature', 'tint', 'vibrance', 'saturation'] },
+  { title: 'Tone curve', keys: ['curveHighlights', 'curveLights', 'curveDarks', 'curveShadows'] },
   { title: 'Presence', keys: ['texture', 'clarity', 'dehaze'] }
 ]
 
@@ -29,6 +31,7 @@ export function Sliders({ values, onChange, keys, compact }: Props) {
         return (
           <div className="slider-group" key={g.title}>
             {!compact && <div className="slider-group-title">{g.title}</div>}
+            {!compact && g.title === 'Tone curve' && <ToneCurve values={values} />}
             {ks.map((k) => {
               const r = ADJUSTMENT_RANGES[k]
               const v = values[k] ?? 0

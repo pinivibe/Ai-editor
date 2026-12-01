@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StyleTemplate } from '../shared/templates'
+import type { Project } from '../shared/projects'
 import type { Adjustments, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
@@ -19,6 +20,11 @@ export interface ExportStatus extends Partial<ExportResult> {
 }
 
 const api = {
+  listProjects: (): Promise<Project[]> => ipcRenderer.invoke('projects-list'),
+  projectForFolder: (folder: string): Promise<{ project: Project; list: Project[] }> => ipcRenderer.invoke('projects-for-folder', folder),
+  updateProject: (id: string, patch: { name?: string; lastPhoto?: string }): Promise<Project[]> => ipcRenderer.invoke('projects-update', id, patch),
+  removeProject: (id: string): Promise<Project[]> => ipcRenderer.invoke('projects-remove', id),
+  locateProject: (id: string): Promise<{ list: Project[]; project?: Project }> => ipcRenderer.invoke('projects-locate', id),
   listTemplates: (): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-list'),
   saveTemplate: (t: Omit<StyleTemplate, 'id' | 'createdAt'> & { id?: string }): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-save', t),
   deleteTemplate: (id: string): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-delete', id),

@@ -23,7 +23,11 @@ const AdjustmentSchema = z.object({
   saturation: z.number(),
   clarity: z.number(),
   dehaze: z.number(),
-  texture: z.number()
+  texture: z.number(),
+  curveHighlights: z.number().describe('Tone curve, brightest quarter of tones'),
+  curveLights: z.number().describe('Tone curve, upper midtones'),
+  curveDarks: z.number().describe('Tone curve, lower midtones'),
+  curveShadows: z.number().describe('Tone curve, darkest quarter of tones')
 })
 
 const ResultSchema = z.object({
