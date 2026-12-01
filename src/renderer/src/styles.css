@@ -348,3 +348,21 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(52,199,89,0.5); } 50% { box-shadow: 0 0 0 6px rgba(52,199,89,0); } }
 .center { position: relative; }
 .busy-chip { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 5; display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 999px; font-size: 12px; background: rgba(30,30,34,0.85); backdrop-filter: blur(12px); box-shadow: 0 4px 16px rgba(0,0,0,0.35), 0 0 0 0.5px rgba(255,255,255,0.12); pointer-events: none; }
+
+/* Close-up (zoom to 100%) and side-by-side compare */
+.detail-view { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: #111; cursor: zoom-in; touch-action: none; user-select: none; }
+.detail-view.zoomed { cursor: grab; }
+.detail-view.dragging { cursor: grabbing; }
+.detail-view .empty { height: 100%; }
+.detail-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; image-rendering: auto; }
+.detail-view.zoomed .detail-canvas { image-rendering: pixelated; }
+.detail-label { position: absolute; left: 10px; top: 10px; max-width: calc(100% - 110px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: rgba(20,20,24,0.75); backdrop-filter: blur(10px); pointer-events: none; }
+.detail-zoom { position: absolute; right: 10px; bottom: 10px; display: inline-flex; gap: 6px; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-variant-numeric: tabular-nums; background: rgba(20,20,24,0.75); backdrop-filter: blur(10px); pointer-events: none; }
+.detail-stars { color: #ffcc4d; }
+.detail-pick { color: #6fd18a; }
+.detail-reject { color: #ff7a70; }
+.compare-grid { flex: 1; min-height: 0; display: grid; gap: 4px; background: #000; }
+.compare-grid.n2 { grid-template-columns: 1fr 1fr; }
+.compare-grid.n3 { grid-template-columns: 1fr 1fr 1fr; }
+.compare-grid.n4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.compare-grid .detail-view.active::after { content: ''; position: absolute; inset: 0; border: 2px solid var(--accent); pointer-events: none; }

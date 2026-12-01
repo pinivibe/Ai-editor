@@ -17,6 +17,8 @@ import { Filmstrip, passesFilter, type CullFilter } from './components/Filmstrip
 import { TemplatesPanel } from './components/TemplatesPanel'
 import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates'
 import { Viewer } from './components/Viewer'
+import { DetailView, type ZoomState } from './components/DetailView'
+import { renderRegion } from './detail'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
@@ -841,6 +843,112 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, lookKey, genUrls, edits?.points, featheredMasks])
 
+  // ---------- zoom (100% and closer) and side-by-side compare ----------
+
+  /** Null: the normal editing view. Otherwise the close-up view, at `zoom` (null = fit). */
+  const [zoom, setZoom] = useState<ZoomState | null>(null)
+  /** Photos shown side by side (2 to 4), or null. */
+  const [compare, setCompare] = useState<string[] | null>(null)
+  const [comparePane, setComparePane] = useState(0)
+  const [compareTick, setCompareTick] = useState(0)
+  /** Size of each photo's full-resolution preview, once loaded. */
+  const [fullDims, setFullDims] = useState<Record<string, { w: number; h: number }>>({})
+  const fullImages = useRef(new Map<string, Promise<HTMLImageElement>>())
+  const fullImage = useCallback((key: string, url: string) => {
+    let p = fullImages.current.get(key)
+    if (!p) {
+      p = loadImage(url)
+      fullImages.current.set(key, p)
+      p.catch(() => fullImages.current.delete(key))
+      // Full-size previews are large: keep only the last few.
+      while (fullImages.current.size > 8) fullImages.current.delete(fullImages.current.keys().next().value!)
+    }
+    return p
+  }, [])
+  const featherCache = useRef(new Map<string, { raw: Float32Array; feather: number; out: Float32Array }>())
+  const renderDetail = useCallback(
+    async (path: string, original: boolean, u0: number, v0: number, u1: number, v1: number, w: number, h: number) => {
+      const e = editsByPath.current.get(path)
+      const info = infoByPath.current.get(path)
+      if (!e || !info) return null
+      const img = await fullImage(path, info.url)
+      const W = info.workW
+      const H = info.workH
+      const raw = masksByPath.current.get(path)
+      const featherFor = (q: PointEdit) => {
+        const m = raw?.get(q.id)
+        if (!m) return undefined
+        const k = `${path}\n${q.id}`
+        const c = featherCache.current.get(k)
+        if (c && c.raw === m && c.feather === q.feather) return c.out
+        const out = blendMask(m, W, H, q.feather)
+        featherCache.current.set(k, { raw: m, feather: q.feather, out })
+        if (featherCache.current.size > 64) featherCache.current.delete(featherCache.current.keys().next().value!)
+        return out
+      }
+      const layers: PreviewLayer[] = []
+      const overlays: Array<{ img: HTMLImageElement; layers: PreviewLayer[] | null }> = []
+      const look = effectiveGlobal(e)
+      if (!original) {
+        layers.push({ adjustments: e.global })
+        for (const p of e.points) {
+          if (!p.enabled) continue
+          if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
+          else {
+            const m = featherFor(p)
+            if (m) layers.push({ adjustments: p.adjustments, mask: m })
+          }
+        }
+        for (const p of e.points) {
+          if (!p.enabled || p.gen?.status !== 'ready' || !p.gen.file) continue
+          const url = await api.genUrl(path, p.gen.file)
+          if (!url) continue
+          overlays.push({ img: await fullImage(`${path}\n${p.gen.file}`, url), layers: patchLayers(e.points, p, look, featherFor) })
+        }
+      }
+      return renderRegion({
+        img, u0, v0, u1, v1, outW: w, outH: h, layers, mw: W, mh: H, overlays,
+        sharpening: original ? 0 : look.sharpening ?? 0,
+        noiseReduction: original ? 0 : look.noiseReduction ?? 0
+      })
+    },
+    [fullImage]
+  )
+  // Every change to a photo's edits makes a new object, so its identity says when to redraw.
+  const editIds = useRef(new WeakMap<object, number>())
+  const editSeq = useRef(0)
+  const editKey = (path: string): string => {
+    const e = editsByPath.current.get(path)
+    if (!e) return 'none'
+    let id = editIds.current.get(e)
+    if (id === undefined) {
+      id = ++editSeq.current
+      editIds.current.set(e, id)
+    }
+    return `${id}:${maskVersion}`
+  }
+  // The close-up needs each photo's full-size preview, its edits and masks.
+  const detailPaths = compare ?? (zoom && loaded ? [loaded.path] : [])
+  const detailPathsKey = detailPaths.join('\n')
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      for (const path of detailPaths) {
+        if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path).catch(() => undefined)
+        const info = infoByPath.current.get(path)
+        if (!info) continue
+        const img = await fullImage(path, info.url).catch(() => null)
+        if (cancelled) return
+        if (img) setFullDims((d) => (d[path]?.w === img.naturalWidth && d[path]?.h === img.naturalHeight ? d : { ...d, [path]: { w: img.naturalWidth, h: img.naturalHeight } }))
+      }
+      if (!cancelled) setCompareTick((t) => t + 1)
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailPathsKey])
+
   const runGenerativeRef = useRef(runGenerative)
   runGenerativeRef.current = runGenerative
 
@@ -1034,8 +1142,21 @@ export default function App() {
   }
   // The photos an action applies to: the selection when several are selected, else the open photo.
   const targets = (): string[] => {
+    // Comparing: stars and flags go to the photo you last clicked.
+    if (compare) return compare[comparePane] ? [compare[comparePane]] : []
     const keys = photos.filter((p) => selected.has(p.path)).map((p) => p.path)
     return keys.length > 1 ? keys : current ? [current.path] : []
+  }
+
+  const startCompare = () => {
+    const keys = photos.filter((p) => selected.has(p.path)).map((p) => p.path)
+    if (keys.length < 2) {
+      flash('Ctrl+click 2 to 4 photos in the strip, then press Compare (or C).')
+      return
+    }
+    setComparePane(0)
+    setZoom((z) => z ?? { zoom: null, cx: 0.5, cy: 0.5 })
+    setCompare(keys.slice(0, 4))
   }
 
   const photosRef = useRef(photos)
@@ -1284,6 +1405,25 @@ export default function App() {
       if (showCrop) return
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
+      if (plain && (e.key === 'z' || e.key === 'Z') && current && !compare) {
+        setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))
+        return
+      }
+      if (plain && (e.key === 'c' || e.key === 'C') && current) {
+        if (compare) setCompare(null)
+        else startCompare()
+        return
+      }
+      if (compare && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+        e.preventDefault()
+        setComparePane((i) => Math.max(0, Math.min(compare.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1))))
+        return
+      }
+      if (e.key === 'Escape' && (compare || zoom)) {
+        if (compare) setCompare(null)
+        else setZoom(null)
+        return
+      }
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
         const next = visible[pos + 1]
@@ -1448,6 +1588,21 @@ export default function App() {
               Redo
             </button>
             <button
+              className={zoom && !compare ? 'active' : ''}
+              onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
+              disabled={!ready || !!compare}
+              title="See the photo at 100% to check sharpness, noise and detail (Z)"
+            >
+              {zoom && !compare ? 'Back to editing' : 'Zoom 100%'}
+            </button>
+            <button
+              className={compare ? 'active' : ''}
+              onClick={() => (compare ? setCompare(null) : startCompare())}
+              title="Compare the selected photos side by side, zoomed together (C). Ctrl+click photos to select them."
+            >
+              {compare ? 'Close compare' : 'Compare'}
+            </button>
+            <button
               className={showOriginal ? 'active' : ''}
               onPointerDown={() => setShowOriginal(true)}
               onPointerUp={() => setShowOriginal(false)}
@@ -1522,7 +1677,54 @@ export default function App() {
             </div>
           )}
           {current && loadError && <div className="empty">Couldn’t open {current.name}: {loadError}</div>}
-          {current && loaded && edits && loaded.path === current.path && (
+          {compare && (
+            <div className={`compare-grid n${compare.length}`}>
+              {compare.map((path, i) => {
+                const entry = photos.find((p) => p.path === path)
+                const dims = fullDims[path]
+                if (!dims)
+                  return (
+                    <div key={path} className="detail-view">
+                      <div className="empty">
+                        <span className="spinner" /> Opening {entry?.name ?? 'photo'}…
+                      </div>
+                    </div>
+                  )
+                return (
+                  <DetailView
+                    key={path}
+                    fullW={dims.w}
+                    fullH={dims.h}
+                    view={zoom ?? { zoom: null, cx: 0.5, cy: 0.5 }}
+                    onView={setZoom}
+                    render={(u0, v0, u1, v1, w, h) => renderDetail(path, showOriginal, u0, v0, u1, v1, w, h)}
+                    renderKey={`${editKey(path)}:${showOriginal}:${compareTick}`}
+                    active={i === comparePane}
+                    onActivate={() => setComparePane(i)}
+                    label={
+                      <>
+                        {entry?.name ?? path}
+                        {entry?.stars ? <span className="detail-stars"> {'★'.repeat(entry.stars)}</span> : null}
+                        {entry?.flag === 'pick' ? <span className="detail-pick"> ⚑ Pick</span> : entry?.flag === 'reject' ? <span className="detail-reject"> ✕ Reject</span> : null}
+                      </>
+                    }
+                  />
+                )
+              })}
+            </div>
+          )}
+          {!compare && zoom && current && loaded && edits && loaded.path === current.path && fullDims[current.path] && (
+            <DetailView
+              fullW={fullDims[current.path].w}
+              fullH={fullDims[current.path].h}
+              view={zoom}
+              onView={setZoom}
+              render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
+              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}`}
+              label="Click to zoom in or out · drag to move · Ctrl+scroll to zoom · Z to go back"
+            />
+          )}
+          {!compare && !zoom && current && loaded && edits && loaded.path === current.path && (
             <Viewer
               width={loaded.canvas.width}
               height={loaded.canvas.height}
@@ -1546,7 +1748,7 @@ export default function App() {
               onCancelDraft={() => setDraft(null)}
             />
           )}
-          {current && (!loaded || loaded.path !== current.path) && !loadError && (
+          {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
             <div className="empty">
               <span className="spinner" /> Opening {current.name}…
             </div>
@@ -1556,7 +1758,7 @@ export default function App() {
               <span className="spinner" /> {busyLabel ?? 'Updating preview…'}
             </div>
           )}
-          {current && (
+          {current && !compare && !zoom && (
             <div className="caption">
               {current.name} · {index + 1} of {photos.length}
               {loaded?.info.fullWidth ? ` · ${loaded.info.fullWidth}×${loaded.info.fullHeight}` : ''}
