@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import type { UsageSummary } from '@shared/usage'
 import { api, type AppSettings } from '../api'
 
 interface Props {
@@ -13,10 +14,25 @@ const FORMATS: Array<{ id: 'psd' | 'tiff' | 'jpeg'; label: string }> = [
   { id: 'jpeg', label: 'JPEG (max quality)' }
 ]
 
+const KIND_LABEL: Record<string, string> = {
+  comment: 'Pin comments (Claude)',
+  'auto-colour': 'Auto colour',
+  image: 'Image AI edits',
+  preset: 'Suggested looks',
+  culling: 'AI culling'
+}
+const money = (n: number) => (n < 0.01 && n > 0 ? '<$0.01' : '$' + n.toFixed(2))
+const monthName = (ym: string) => new Date(ym + '-15').toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+
 export function SettingsDialog({ settings, onChange, onClose }: Props) {
   const [key, setKey] = useState('')
   const [oaKey, setOaKey] = useState('')
   const [ps, setPs] = useState<string | null>(null)
+  const [usage, setUsage] = useState<UsageSummary | null>(null)
+  const [costTab, setCostTab] = useState<'month' | 'project' | 'kind'>('month')
+  useEffect(() => {
+    api.usageSummary().then(setUsage).catch(() => setUsage(null))
+  }, [])
 
   const patch = async (p: Partial<AppSettings>) => onChange(await api.updateSettings(p))
 
@@ -124,6 +140,65 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
               </label>
             ))}
           </div>
+        </section>
+
+        <section>
+          <h3>Costs</h3>
+          <p className="muted">
+            What the AI has cost so far, worked out from each call's token count and the published prices. Image AI edits use the estimate
+            below because OpenAI bills them per image. Your Anthropic and OpenAI bills are the final word.
+          </p>
+          {usage && usage.calls > 0 ? (
+            <>
+              <div className="cost-total">
+                <span className="cost-big">{money(usage.total)}</span>
+                <span className="muted">
+                  {usage.calls} AI {usage.calls === 1 ? 'call' : 'calls'} in total
+                </span>
+              </div>
+              <div className="side-tabs">
+                {(
+                  [
+                    ['month', 'By month'],
+                    ['project', 'By project'],
+                    ['kind', 'By feature']
+                  ] as const
+                ).map(([id, label]) => (
+                  <button key={id} className={costTab === id ? 'active' : ''} onClick={() => setCostTab(id)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <table className="cost-table">
+                <tbody>
+                  {(costTab === 'month'
+                    ? usage.byMonth.map((m) => ({ k: m.month, label: monthName(m.month), cost: m.cost, calls: m.calls }))
+                    : costTab === 'project'
+                      ? usage.byProject.map((p) => ({ k: p.projectId ?? '-', label: p.name, cost: p.cost, calls: p.calls }))
+                      : usage.byKind.map((x) => ({ k: x.kind, label: KIND_LABEL[x.kind] ?? x.kind, cost: x.cost, calls: x.calls }))
+                  ).map((r) => (
+                    <tr key={r.k}>
+                      <td>{r.label}</td>
+                      <td className="muted">{r.calls}</td>
+                      <td className="num">{money(r.cost)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          ) : (
+            <p className="muted">Nothing spent yet. Costs appear here after your first AI edit.</p>
+          )}
+          <label className="field">
+            Estimated cost per image AI edit (US$)
+            <input
+              type="number"
+              min={0}
+              step={0.01}
+              value={settings.imageEditCost}
+              onChange={(e) => patch({ imageEditCost: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
         </section>
 
         <section>

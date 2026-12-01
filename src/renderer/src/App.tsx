@@ -13,18 +13,24 @@ import {
 import { renderPreview, type PreviewLayer } from '@shared/preview'
 import { effectiveGlobal } from '@shared/xmp'
 import { api, type AppSettings, type ExportStatus } from './api'
-import { Filmstrip } from './components/Filmstrip'
+import { Filmstrip, passesFilter, type CullFilter } from './components/Filmstrip'
 import { TemplatesPanel } from './components/TemplatesPanel'
 import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates'
 import { Viewer } from './components/Viewer'
 import { PinPanel } from './components/PinPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
+import { CropDialog } from './components/CropDialog'
+import { cropCorners, isIdentity } from '@shared/geometry'
+import { nextEncouragement } from './encouragement'
+import { ProjectsDialog } from './components/ProjectsDialog'
+import type { Project } from '@shared/projects'
+import type { CullFlag, CullMark } from '@shared/types'
 import { emptyHistory, normalizeRestored, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
-import { adjustGenImage, areaMask, boxAreaMask, compositePaint, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
+import { adjustGenImage, areaMask, backgroundMask, boxAreaMask, compositePaint, maskCoverage, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
-import { radialMask, segmentAt, warmUp } from './sam'
+import { radialMask, segmentAt, segmentSubjects, warmUp } from './sam'
 
 const WORKING_EDGE = 2048
 const PROXY_EDGE = 640
@@ -43,12 +49,33 @@ export default function App() {
   const [photos, setPhotos] = useState<PhotoEntry[]>([])
   const [index, setIndex] = useState(-1)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
+  const loadedRef = useRef<Loaded | null>(null)
+  loadedRef.current = loaded
   const [loadError, setLoadError] = useState<string | null>(null)
   const [edits, setEdits] = useState<PhotoEdits | null>(null)
   const [rendered, setRendered] = useState<ImageData | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<{ x: number; y: number; masking: boolean } | null>(null)
   const [showMask, setShowMask] = useState(false)
+  // Encouragement for Esther: one when the app opens, sometimes after an export.
+  const [cheer, setCheer] = useState<string | null>(null)
+  const lastCheer = useRef(0)
+  const cheerTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const showCheer = () => {
+    lastCheer.current = Date.now()
+    setCheer(nextEncouragement())
+    clearTimeout(cheerTimer.current)
+    cheerTimer.current = setTimeout(() => setCheer(null), 12_000)
+  }
+  useEffect(() => {
+    const t = setTimeout(showCheer, 1500)
+    return () => clearTimeout(t)
+  }, [])
+  // Right panel: whole-photo look, point edits, or saved looks (templates).
+  const [sideTab, setSideTab] = useState<'photo' | 'edits' | 'looks'>('photo')
+  useEffect(() => {
+    if (selectedId) setSideTab('edits')
+  }, [selectedId])
   const [showOriginal, setShowOriginal] = useState(false)
   // Hide the pin bubbles to see the photo clean (H). Remembered between sessions.
   const [hidePins, setHidePinsState] = useState(() => {
@@ -104,6 +131,8 @@ export default function App() {
       // Surface render warnings (rotated Lightroom crop, 8-bit Camera Raw output).
       const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit/.test(l)) : undefined
       if (warn) flash(warn)
+      // Now and then, after a finished export, a kind word.
+      if (s.state === 'done' && !warn && Date.now() - lastCheer.current > 10 * 60_000 && Math.random() < 0.35) showCheer()
     })
     const offUpd = api.onUpdateReady((u) => flash(`Version ${u.version} is downloaded. It installs automatically the next time you close the app.`))
     return () => {
@@ -377,15 +406,80 @@ export default function App() {
     [flash, openIndex]
   )
 
-  // Open whatever was passed on the command line, else reopen the last folder.
+  // ---------- projects ----------
+  // Work happens in connected folders ("projects"), remembered across launches.
+  const [projects, setProjects] = useState<Project[]>([])
+  const [project, setProject] = useState<Project | null>(null)
+  const [showProjects, setShowProjects] = useState(false)
+
+  const openProject = useCallback(
+    async (p: Project) => {
+      if (p.missing) return
+      const entries = await api.listPaths([p.folder])
+      const { project: fresh, list } = await api.projectForFolder(p.folder)
+      setProjects(list)
+      setProject(fresh)
+      setShowProjects(false)
+      await api.connectFolder(p.folder)
+      setConnected(p.folder)
+      setPhotos(entries)
+      if (!entries.length) {
+        currentPath.current = null
+        setIndex(-1)
+        setLoaded(null)
+        setEdits(null)
+        flash(`“${fresh.name}” has no photos yet. New ones appear here as soon as they're added to the folder.`)
+        return
+      }
+      const last = fresh.lastPhoto ? entries.findIndex((e) => e.path === fresh.lastPhoto) : -1
+      openIndex(last >= 0 ? last : 0, entries)
+    },
+    [flash, openIndex]
+  )
+
+  const addProject = useCallback(async () => {
+    const f = await api.pickFolder()
+    if (!f) return
+    const { project: p } = await api.projectForFolder(f)
+    await openProject(p)
+  }, [openProject])
+
+  const locateProject = useCallback(
+    async (p: Project) => {
+      const r = await api.locateProject(p.id)
+      setProjects(r.list)
+      if (r.project && !r.project.missing) await openProject(r.project)
+    },
+    [openProject]
+  )
+
+  // Remember the open photo, so the project reopens right where you left it.
+  const currentPhotoPath = photos[index]?.path
+  useEffect(() => {
+    if (project && currentPhotoPath && currentPhotoPath !== project.lastPhoto) {
+      setProject((p) => (p ? { ...p, lastPhoto: currentPhotoPath } : p))
+      api.updateProject(project.id, { lastPhoto: currentPhotoPath }).catch(() => undefined)
+    }
+  }, [project, currentPhotoPath])
+
+  // Open whatever was passed on the command line, else reopen the last project.
   const booted = useRef(false)
   useEffect(() => {
     if (booted.current || !settings) return
     booted.current = true
-    api.initialPaths().then((paths) => {
-      if (paths.length) openPaths(paths)
-    })
-  }, [settings, openPaths])
+    ;(async () => {
+      const paths = await api.initialPaths()
+      if (paths.length === 1 && !/\.[a-z0-9]{2,5}$/i.test(paths[0])) {
+        const { project: p } = await api.projectForFolder(paths[0])
+        return openProject(p)
+      }
+      if (paths.length) return openPaths(paths)
+      const list = await api.listProjects()
+      setProjects(list)
+      if (list[0] && !list[0].missing) await openProject(list[0])
+      else setShowProjects(true)
+    })().catch(() => setShowProjects(true))
+  }, [settings, openPaths, openProject])
 
   // ---------- preview rendering ----------
 
@@ -569,7 +663,7 @@ export default function App() {
       c.width = W
       c.height = H
       c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
-      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9))
+      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), ctx.path)
       setShowOriginal(false)
       bumpQuality()
       mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
@@ -588,10 +682,11 @@ export default function App() {
   const genRevision = useRef(new Map<string, number>())
   const runGenerative = useCallback(
     async (path: string, pinId: string) => {
-      const rev = (genRevision.current.get(pinId) ?? 0) + 1
-      genRevision.current.set(pinId, rev)
+      const revKey = `${path}\n${pinId}`
+      const rev = (genRevision.current.get(revKey) ?? 0) + 1
+      genRevision.current.set(revKey, rev)
       const epoch = epochOf(path)
-      const superseded = () => genRevision.current.get(pinId) !== rev || epochOf(path) !== epoch
+      const superseded = () => genRevision.current.get(revKey) !== rev || epochOf(path) !== epoch
       const e = editsByPath.current.get(path)
       const pin = e?.points.find((p) => p.id === pinId)
       const info = infoByPath.current.get(path)
@@ -608,8 +703,19 @@ export default function App() {
         // Removals grow the selection a little so edges and shadows go too.
         // The area to paint: a whole zone (sky, water...) grown from the click, the selected
         // object, or a round area for something new.
+        const canvas = loadedRef.current?.path === path ? loadedRef.current.canvas : null
         const area =
-          !removing && g.target === 'region'
+          !removing && g.target === 'background'
+            ? await (async () => {
+                if (!canvas || canvas.width !== W || canvas.height !== H) throw new Error('Open this photo to replace its background.')
+                if (!g.keep?.length) throw new Error('Claude didn’t mark who to keep. Send the comment again.')
+                const subject = await segmentSubjects(path, canvas, g.keep).catch((err) => {
+                  console.warn('Subject segmentation failed', err)
+                  throw new Error('Couldn’t find the person to keep, so nothing was changed (the cut-out model didn’t load). Check the internet connection and press Try again.')
+                })
+                return backgroundMask(subject, W, H)
+              })()
+            : !removing && g.target === 'region'
             ? await regionMask(info.url, W, H, pin.x, pin.y, g.box)
             : !removing && g.box && g.target !== 'object'
               ? boxAreaMask(W, H, g.box)
@@ -618,7 +724,11 @@ export default function App() {
                 : growMask(mask!, W, H, removing ? 0.008 : 0.004)
         // Adding something (sunglasses, a hat, a sticker): only pixels that really changed are
         // kept, so a face or anything else the image AI re-drew around it stays the original.
-        const addOnly = !removing && g.target !== 'region' && g.target !== 'object'
+        const addOnly = !removing && g.target !== 'region' && g.target !== 'object' && g.target !== 'background'
+        const coverage = maskCoverage(area)
+        if (g.target === 'background' && coverage < 0.15) {
+          throw new Error('The person to keep covers almost the whole photo, so there was too little background to replace.')
+        }
         const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
         // Strict instructions: the image AI changes only what was asked, inside the area.
         const keep =
@@ -652,13 +762,30 @@ export default function App() {
           }
         }
         const crop = await preparePaintCrop(info.url, area, W, H, baked, local, overlays)
-        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height })
+        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height, photoPath: path })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
-        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly)
+        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly, g.target === 'background')
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
-        updatePin(path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined } } : p))
+        // Say what really changed, measured from the pixels, not what was hoped for.
+        const pct = Math.max(1, Math.round(coverage * 100))
+        const report = removing
+          ? `Done: removed it and filled about ${pct}% of the photo around it.`
+          : g.target === 'background'
+            ? `Done: repainted ${pct}% of the photo, everything except who you’re keeping, who stays exactly as shot. Click “Show mask” to see the area.`
+            : addOnly
+              ? 'Done: added it. Only the pixels that changed were placed on the photo; click “Show mask” to see them.'
+              : `Done: repainted about ${pct}% of the photo. Click “Show mask” to see the area.`
+        updatePin(path, pinId, (p) =>
+          p.gen
+            ? {
+                ...p,
+                thread: [...p.thread, { role: 'assistant', text: report, at: now() }],
+                gen: { ...p.gen, status: 'ready', file, baked, bakedLocal, error: undefined }
+              }
+            : p
+        )
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
       } catch (err) {
         if (superseded()) return
@@ -810,7 +937,7 @@ export default function App() {
           const { global, unreachable } = applyTemplate(e, t)
           if (unreachable.length) limited.add(path.split(/[\\/]/).pop() ?? path)
           const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(t.crs ?? {})])]
-          return { ...e, global, crs: t.crs, crsHistory }
+          return { ...e, global, crs: t.crs, crsHistory, look: { id: t.id, name: t.name, before: e.look?.before ?? e.global } }
         })
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
@@ -866,6 +993,240 @@ export default function App() {
     }
   }, [genAreaFile, loaded, genUrls, genArea])
 
+  // ---------- culling, selection, copy / paste / sync, virtual copies ----------
+
+  const [filter, setFilter] = useState<CullFilter>('all')
+  const visible = useMemo(() => photos.map((_p, i) => i).filter((i) => passesFilter(photos[i], filter) || i === index), [photos, filter, index])
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const lastClicked = useRef<number>(-1)
+  // A plain click opens a photo (and selects just it); Ctrl adds or removes, Shift a range.
+  const onFilmstripClick = (i: number, ev: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => {
+    const key = photos[i]?.path
+    if (!key) return
+    if (ev.ctrlKey || ev.metaKey) {
+      setSelected((s) => {
+        const n = new Set(s.size ? s : current ? [current.path] : [])
+        if (n.has(key)) n.delete(key)
+        else n.add(key)
+        return n
+      })
+      lastClicked.current = i
+      return
+    }
+    if (ev.shiftKey && lastClicked.current >= 0) {
+      const a = visible.indexOf(lastClicked.current)
+      const b = visible.indexOf(i)
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a]
+        setSelected(new Set(visible.slice(lo, hi + 1).map((j) => photos[j].path)))
+        return
+      }
+    }
+    lastClicked.current = i
+    setSelected(new Set([key]))
+    openIndex(i)
+  }
+  // The photos an action applies to: the selection when several are selected, else the open photo.
+  const targets = (): string[] => {
+    const keys = photos.filter((p) => selected.has(p.path)).map((p) => p.path)
+    return keys.length > 1 ? keys : current ? [current.path] : []
+  }
+
+  const photosRef = useRef(photos)
+  photosRef.current = photos
+  const setMarks = useCallback(
+    (keys: string[], patch: (m: CullMark, key: string) => CullMark) => {
+      const updates: Array<{ key: string; mark: CullMark | null }> = []
+      const next = photosRef.current.map((p) => {
+        if (!keys.includes(p.path)) return p
+        const m = patch({ stars: p.stars, flag: p.flag, reason: p.cullReason }, p.path)
+        updates.push({ key: p.path, mark: m })
+        return { ...p, stars: m.stars || undefined, flag: m.flag, cullReason: m.reason }
+      })
+      photosRef.current = next
+      setPhotos(next)
+      api.setCulling(updates).catch(() => flash('Couldn’t save the rating.'))
+    },
+    [flash]
+  )
+  const rate = (keys: string[], stars: number) => setMarks(keys, (m) => ({ ...m, stars, reason: undefined }))
+  const flagAs = (keys: string[], flag: CullFlag | undefined) => setMarks(keys, (m) => ({ ...m, flag, reason: undefined }))
+
+  // AI culling: Claude Sonnet rates every photo that has no stars yet, a few at a time.
+  const [cullBusy, setCullBusy] = useState<string | null>(null)
+  const smallJpeg = async (key: string): Promise<string> => {
+    const pv = await api.getPreview(key)
+    const img = await loadImage(pv.url)
+    return toCanvas(img, 640).toDataURL('image/jpeg', 0.8)
+  }
+  const aiCull = async () => {
+    if (cullBusy) return
+    if (!settings?.hasApiKey) {
+      flash('Add your Anthropic API key in Settings to use AI culling.')
+      return
+    }
+    // Copies share the original's pixels: rate originals only.
+    const todo = photos.filter((p) => !p.stars && !p.copy)
+    if (!todo.length) {
+      flash('Every photo already has stars. Clear a rating (key 0) to have the AI rate it.')
+      return
+    }
+    const est = Math.max(0.01, todo.length * 0.004)
+    if (!window.confirm(`Let Claude Sonnet rate ${todo.length} photo${todo.length === 1 ? '' : 's'} without stars? About $${est.toFixed(2)}. You can change any rating afterwards.`)) return
+    const BATCH = 8
+    let done = 0
+    try {
+      for (let b = 0; b < todo.length; b += BATCH) {
+        const group = todo.slice(b, b + BATCH)
+        setCullBusy(`Rating ${Math.min(done + group.length, todo.length)} of ${todo.length}…`)
+        const previews = []
+        for (const p of group) previews.push({ jpeg: await smallJpeg(p.path), path: p.path })
+        const res = await api.aiCull(previews)
+        const marks = new Map<string, CullMark>()
+        group.forEach((p, i) => {
+          const r = res[i]
+          if (r) marks.set(p.path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason })
+        })
+        // Saved even if another project was opened meanwhile; a rating someone set while the AI was working wins.
+        const shown = new Set(photosRef.current.map((p) => p.path))
+        const hidden = [...marks].filter(([k]) => !shown.has(k)).map(([key, mark]) => ({ key, mark }))
+        if (hidden.length) await api.setCulling(hidden)
+        setMarks([...marks.keys()].filter((k) => shown.has(k)), (m, key) => (m.stars ? m : (marks.get(key) ?? m)))
+        done += group.length
+      }
+      flash(`Rated ${done} photo${done === 1 ? '' : 's'}. Use the filter to see the picks.`)
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setCullBusy(null)
+    }
+  }
+
+  // Copy / paste / sync whole-photo settings (light & colour, look, lens; not point edits or crop).
+  const [clip, setClip] = useState<{ from: string; global: Adjustments; crs?: Record<string, string>; look?: PhotoEdits['look']; lens?: PhotoEdits['lens'] } | null>(null)
+  const copySettings = () => {
+    if (!loaded || !edits) return
+    setClip({ from: current?.name ?? '', global: { ...edits.global }, crs: edits.crs, look: edits.look, lens: edits.lens })
+    flash('Copied this photo’s light, colour, look and lens settings. Paste them on other photos with Ctrl+Shift+V.')
+  }
+  const pasteSettings = async (keys: string[], from = clip) => {
+    const clip = from
+    if (!clip || !keys.length) return
+    let n = 0
+    for (const path of keys) {
+      try {
+        if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
+        mutate(path, (e) => {
+          const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(clip.crs ?? {})])]
+          return { ...e, global: { ...clip.global }, crs: clip.crs, crsHistory, look: clip.look ? { ...clip.look, before: e.look?.before ?? e.global } : undefined, lens: clip.lens }
+        })
+        if (path !== currentPath.current && autoExportRef.current) {
+          await saveNow(path)
+          exportPhotoRef.current(path, true).catch(() => undefined)
+        }
+        n++
+      } catch {
+        /* skip photos that can't be opened */
+      }
+    }
+    setShowOriginal(false)
+    flash(n > 1 ? `Synced the settings to ${n} photos.` : 'Pasted the settings.')
+  }
+
+  const makeVirtualCopy = async () => {
+    if (!loaded || !edits || !current) return
+    await saveNow(loaded.path)
+    const entry = await api.createVirtualCopy(loaded.path, edits)
+    const master = current.path.split('|')[0]
+    let insertAt = photos.findIndex((p) => p.path === master) + 1
+    while (insertAt < photos.length && photos[insertAt].path.startsWith(master + '|')) insertAt++
+    const next = [...photos.slice(0, insertAt), entry, ...photos.slice(insertAt)]
+    setPhotos(next)
+    openIndex(insertAt, next)
+    flash(`Made ${entry.name}. Edit it any way you like; the original keeps its own edits.`)
+  }
+  const removeCopy = async (i: number) => {
+    const p = photos[i]
+    if (!p?.copy) return
+    if (!window.confirm(`Remove ${p.name}? Its edits are deleted; the original photo and its edits stay.`)) return
+    // Forget everything held in memory for it, so a later copy that reuses its number starts clean.
+    clearTimeout(saveTimers.current.get(p.path))
+    saveTimers.current.delete(p.path)
+    dirty.current.delete(p.path)
+    editsByPath.current.delete(p.path)
+    infoByPath.current.delete(p.path)
+    masksByPath.current.delete(p.path)
+    historyByPath.current.delete(p.path)
+    await api.removeVirtualCopy(p.path)
+    const next = photos.filter((_q, j) => j !== i)
+    setPhotos(next)
+    if (currentPath.current === p.path) openIndex(Math.max(0, i - 1), next)
+    else setIndex(next.findIndex((q) => q.path === currentPath.current))
+  }
+  const [photoMenu, setPhotoMenu] = useState(false)
+  useEffect(() => {
+    if (!photoMenu) return
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
+      if (e.type === 'pointerdown' && (e.target as HTMLElement).closest('.menu-anchor')) return
+      setPhotoMenu(false)
+    }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', close)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', close)
+    }
+  }, [photoMenu])
+
+  // ---------- crop, straighten, lens ----------
+  const [showCrop, setShowCrop] = useState<{ path: string; url: string } | null>(null)
+  const openCrop = () => {
+    if (!loaded) return
+    setShowCrop({ path: loaded.path, url: loaded.canvas.toDataURL('image/jpeg', 0.9) })
+  }
+
+  // ---------- AI suggested look (Claude Sonnet) ----------
+  const [suggestBusy, setSuggestBusy] = useState(false)
+  const [suggestion, setSuggestion] = useState<{
+    path: string
+    picks: Array<{ templateId: string; reason: string }>
+    custom: { name: string; adjustments: Partial<Adjustments>; explanation: string }
+  } | null>(null)
+  const suggestLook = async () => {
+    if (!loaded || suggestBusy) return
+    if (!settings?.hasApiKey) {
+      flash('Add your Anthropic API key in Settings to get look suggestions.')
+      return
+    }
+    setSuggestBusy(true)
+    const path = loaded.path
+    try {
+      const jpeg = toCanvas(loaded.canvas, 1024).toDataURL('image/jpeg', 0.85)
+      const res = await api.suggestLook(
+        jpeg,
+        templates.map((t) => ({ id: t.id, name: t.name, adjustments: t.adjustments })),
+        path
+      )
+      setSuggestion({ path, ...res })
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setSuggestBusy(false)
+    }
+  }
+  const applySuggestedCustom = () => {
+    if (!loaded || !suggestion || suggestion.path !== loaded.path) return
+    const c = suggestion.custom
+    setShowOriginal(false)
+    mutate(loaded.path, (e) => ({
+      ...e,
+      global: { ...emptyEdits().global, ...c.adjustments },
+      crs: undefined,
+      look: { id: 'suggested', name: c.name, before: e.look?.before ?? e.global }
+    }))
+  }
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -879,13 +1240,47 @@ export default function App() {
         stepHistory(current.path, e.key.toLowerCase() === 'y' || e.shiftKey ? 'redo' : 'undo')
         return
       }
+      if (!typing && mod && e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+        e.preventDefault()
+        copySettings()
+        return
+      }
+      if (!typing && mod && e.shiftKey && (e.key === 'v' || e.key === 'V')) {
+        e.preventDefault()
+        pasteSettings(targets())
+        return
+      }
+      if (!typing && mod && e.key === "'") {
+        e.preventDefault()
+        makeVirtualCopy()
+        return
+      }
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
+      if (showCrop) return
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey
+      const pos = visible.indexOf(index)
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault()
-        if (index < photos.length - 1) openIndex(index + 1)
+        const next = visible[pos + 1]
+        if (next !== undefined) {
+          setSelected(new Set([photos[next].path]))
+          openIndex(next)
+        }
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
         e.preventDefault()
-        if (index > 0) openIndex(index - 1)
+        const prev = visible[pos - 1]
+        if (prev !== undefined) {
+          setSelected(new Set([photos[prev].path]))
+          openIndex(prev)
+        }
+      } else if (plain && /^[0-5]$/.test(e.key) && current) {
+        rate(targets(), Number(e.key))
+      } else if (plain && (e.key === 'p' || e.key === 'P') && current) {
+        flagAs(targets(), 'pick')
+      } else if (plain && (e.key === 'x' || e.key === 'X') && current) {
+        flagAs(targets(), 'reject')
+      } else if (plain && (e.key === 'u' || e.key === 'U') && current) {
+        flagAs(targets(), undefined)
       } else if (e.key === 'Escape') {
         setDraft(null)
         setSelectedId(null)
@@ -933,7 +1328,10 @@ export default function App() {
     const paths = Array.from(e.dataTransfer.files)
       .map((f) => api.pathForFile(f))
       .filter(Boolean)
-    openPaths(paths)
+    // A dropped folder becomes a project; loose photos just open.
+    if (paths.length === 1 && !/\.[a-z0-9]{2,5}$/i.test(paths[0])) {
+      api.projectForFolder(paths[0]).then(({ project: p }) => openProject(p))
+    } else openPaths(paths)
   }
 
   // ---------- render ----------
@@ -960,28 +1358,54 @@ export default function App() {
     >
       <header className="toolbar">
         <div className="brand">AI Photo Editor</div>
-        <button onClick={async () => openPaths(await api.pickFiles())}>Open photos</button>
-        <button onClick={async () => { const f = await api.pickFolder(); if (f) openPaths([f]) }}>Open folder</button>
         <button
-          className={connected ? 'active' : ''}
-          title="Watch a folder on this PC: new photos appear automatically"
+          className="project-switch"
           onClick={async () => {
-            if (connected) {
-              await api.connectFolder(null)
-              setConnected(null)
-              return
-            }
-            const f = await api.pickFolder()
-            if (f) openPaths([f], f)
+            setProjects(await api.listProjects())
+            setShowProjects(true)
           }}
+          title="Your projects: every folder you've worked in"
         >
-          {connected ? `Connected: ${connected.split(/[\\/]/).pop()}` : 'Connect folder'}
+          <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
+          <span className="chev">▾</span>
         </button>
         <div className="spacer" />
         {current && (
           <>
             <span className={`save-state ${saveState}`}>
               {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
+            </span>
+            <span className="menu-anchor">
+              <button className={photoMenu ? 'active' : ''} onClick={() => setPhotoMenu((v) => !v)} disabled={!ready} title="Copy, paste and sync settings, virtual copies">
+                Photo ▾
+              </button>
+              {photoMenu && (
+                <div className="menu" onClick={() => setPhotoMenu(false)}>
+                  <button onClick={copySettings}>
+                    Copy settings <kbd>Ctrl+Shift+C</kbd>
+                  </button>
+                  <button onClick={() => pasteSettings(current ? [current.path] : [])} disabled={!clip}>
+                    Paste settings{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
+                  </button>
+                  <button
+                    onClick={() =>
+                      edits &&
+                      pasteSettings(
+                        targets().filter((k) => k !== current?.path),
+                        { from: current?.name ?? '', global: { ...edits.global }, crs: edits.crs, look: edits.look, lens: edits.lens }
+                      )
+                    }
+                    disabled={targets().length < 2}
+                  >
+                    {targets().length > 1 ? `Sync this photo’s settings to the other ${targets().length - 1} selected` : 'Sync settings to selected photos (Ctrl+click to select)'}
+                  </button>
+                  <div className="menu-sep" />
+                  <button onClick={makeVirtualCopy}>
+                    Make a virtual copy <kbd>Ctrl+'</kbd>
+                  </button>
+                  {current?.copy ? <button onClick={() => removeCopy(index)}>Remove this virtual copy</button> : null}
+                </div>
+              )}
             </span>
             <button
               onClick={() => stepHistory(current.path, 'undo')}
@@ -1028,7 +1452,21 @@ export default function App() {
       <div className="main">
         <aside className="left">
           {photos.length ? (
-            <Filmstrip photos={photos} index={index} onSelect={(i) => openIndex(i)} exportStatus={exportStatus} />
+            <Filmstrip
+              photos={photos}
+              visible={visible}
+              index={index}
+              selected={selected}
+              onSelect={(i, ev) => onFilmstripClick(i, ev)}
+              onStars={(i, n) => rate(selected.has(photos[i].path) && selected.size > 1 ? targets() : [photos[i].path], n)}
+              onFlag={(i, f) => flagAs(selected.has(photos[i].path) && selected.size > 1 ? targets() : [photos[i].path], f)}
+              onRemoveCopy={removeCopy}
+              exportStatus={exportStatus}
+              filter={filter}
+              onFilter={setFilter}
+              cullBusy={cullBusy}
+              onAiCull={aiCull}
+            />
           ) : (
             <div className="empty-side">No photos yet</div>
           )}
@@ -1059,6 +1497,7 @@ export default function App() {
               genUrls={edits.points
                 .filter((p) => p.enabled && p.gen?.status === 'ready' && p.gen.file && genUrls[p.gen.file])
                 .map((p) => lookedGen[p.gen!.file!] ?? genUrls[p.gen!.file!])}
+              crop={edits.geometry && !isIdentity(edits.geometry) && !showCrop ? cropCorners(loaded.canvas.width, loaded.canvas.height, edits.geometry) : null}
               overlayMask={showMask && selectedId && !hidePins && !showOriginal ? (genAreaFile && genArea?.file === genAreaFile ? genArea.mask : featheredMasks.get(selectedId) ?? null) : null}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
@@ -1080,90 +1519,243 @@ export default function App() {
         </section>
 
         <aside className="right">
-          {selectedPin && loaded && ready ? (
-            <PinPanel
-              pin={selectedPin}
-              index={selectedIndex}
-              onReply={onReply}
-              onAdjust={(k: AdjustmentKey, v) => {
-                setShowOriginal(false)
-                bumpQuality()
-                updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))
-              }}
-              onUpdate={(patch) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, ...patch }))}
-              onDelete={() => deletePin(selectedPin.id)}
-              onClose={() => setSelectedId(null)}
-              showMask={showMask}
-              onRegenerate={() => regenerate(selectedPin.id)}
-              onToggleMask={() => setShowMask((v) => !v)}
-            />
+          <div className="side-tabs" role="tablist">
+            <button role="tab" className={sideTab === 'photo' ? 'active' : ''} onClick={() => { setSideTab('photo'); setSelectedId(null) }}>
+              Whole photo
+            </button>
+            <button role="tab" className={sideTab === 'edits' ? 'active' : ''} onClick={() => setSideTab('edits')}>
+              Point edits{edits && edits.points.length ? ` (${edits.points.length})` : ''}
+            </button>
+            <button role="tab" className={sideTab === 'looks' ? 'active' : ''} onClick={() => { setSideTab('looks'); setSelectedId(null) }}>
+              Looks
+            </button>
+          </div>
+          {!ready || !edits || !loaded ? (
+            <p className="muted side-empty">{current ? 'Loading…' : 'Open a project to start.'}</p>
+          ) : sideTab === 'edits' ? (
+            selectedPin ? (
+              <PinPanel
+                pin={selectedPin}
+                index={selectedIndex}
+                onReply={onReply}
+                onAdjust={(k: AdjustmentKey, v) => {
+                  setShowOriginal(false)
+                  bumpQuality()
+                  updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, adjustments: { ...p.adjustments, [k]: v } }))
+                }}
+                onUpdate={(patch) => updatePin(loaded.path, selectedPin.id, (p) => ({ ...p, ...patch }))}
+                onDelete={() => deletePin(selectedPin.id)}
+                onClose={() => setSelectedId(null)}
+                showMask={showMask}
+                onRegenerate={() => regenerate(selectedPin.id)}
+                onToggleMask={() => setShowMask((v) => !v)}
+              />
+            ) : (
+              <div className="global-panel">
+                {edits.points.length ? (
+                  <div className="pin-list">
+                    {edits.points.map((p, i) => (
+                      <div key={p.id} className={p.enabled ? 'pin-list-item' : 'pin-list-item off'}>
+                        <button className="pin-list-open" onClick={() => setSelectedId(p.id)} title="Open this edit">
+                          <span className="pin-badge">{i + 1}</span>
+                          <span className="pin-list-text">{p.thread[0]?.text}</span>
+                          {p.gen && <span className="pin-kind">AI</span>}
+                          {(p.status === 'thinking' || p.gen?.status === 'working') && <span className="muted">…</span>}
+                        </button>
+                        <button
+                          className="icon-button"
+                          onClick={() => updatePin(loaded.path, p.id, (x) => ({ ...x, enabled: !x.enabled }))}
+                          title={p.enabled ? 'Hide this edit (keeps it, so you can turn it back on)' : 'Show this edit again'}
+                          aria-label={p.enabled ? 'Hide edit' : 'Show edit'}
+                        >
+                          {p.enabled ? '◉' : '○'}
+                        </button>
+                        <button className="icon-button danger-hover" onClick={() => deletePin(p.id)} title="Remove just this edit (Ctrl+Z brings it back)" aria-label="Remove edit">
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">No point edits yet.</p>
+                )}
+                <p className="muted tip">Click anywhere on the photo and say what you want there: "brighten her face", "make this sky blue", "remove the sign".</p>
+              </div>
+            )
+          ) : sideTab === 'looks' ? (
+            <div className="global-panel">
+              <div className="suggest-box">
+                <div className="panel-header">
+                  <span className="panel-title">Suggested for this photo</span>
+                  <button className="small" onClick={suggestLook} disabled={suggestBusy} title="Claude Sonnet looks at this photo and picks the best of your looks, plus one look made just for it">
+                    {suggestBusy ? 'Looking…' : suggestion && suggestion.path === loaded.path ? 'Suggest again' : 'Suggest a look'}
+                  </button>
+                </div>
+                {suggestion && suggestion.path === loaded.path ? (
+                  <div className="suggest-list">
+                    {suggestion.picks.map((p) => {
+                      const t = templates.find((x) => x.id === p.templateId)
+                      if (!t) return null
+                      return (
+                        <div key={p.templateId} className="suggest-item">
+                          <div>
+                            <b>{t.name}</b>
+                            <div className="muted">{p.reason}</div>
+                          </div>
+                          <button className="small" onClick={() => applyTemplateTo(t, false)}>
+                            Apply
+                          </button>
+                        </div>
+                      )
+                    })}
+                    <div className="suggest-item custom">
+                      <div>
+                        <b>{suggestion.custom.name}</b> <span className="pin-kind">New</span>
+                        <div className="muted">{suggestion.custom.explanation}</div>
+                      </div>
+                      <button className="small" onClick={applySuggestedCustom}>
+                        Apply
+                      </button>
+                    </div>
+                    {!suggestion.picks.length && templates.length > 0 && <p className="muted">None of your saved looks suits this one well.</p>}
+                  </div>
+                ) : (
+                  <p className="muted">Claude picks the best of your looks for this photo and designs one just for it. You can remove any look in one click.</p>
+                )}
+              </div>
+              <TemplatesPanel
+                templates={templates}
+                photoCount={photos.length}
+                editedCount={photos.filter((p) => p.edited).length}
+                busy={templateBusy}
+                onSave={saveLookAsTemplate}
+                onLearn={learnTemplate}
+                onApply={applyTemplateTo}
+                onImport={importTemplatesFromFiles}
+                onShare={async (t) => {
+                  const f = await api.exportTemplate(t.id)
+                  if (f) flash(`Saved “${t.name}” to ${f}. Send that file to anyone using AI Photo Editor.`)
+                }}
+                onDelete={async (t) => setTemplates(await api.deleteTemplate(t.id))}
+              />
+            </div>
           ) : (
             <div className="global-panel">
               <div className="panel-header">
-                <span className="panel-title">Whole photo</span>
-                {edits && loaded && ready && (
-                  <span className="panel-actions">
-                    <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
-                      {autoBusy ? 'Correcting…' : 'Auto colour'}
-                    </button>
-                    <button
-                      className="ghost small"
-                      onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global }))}
-                      title="Reset all sliders"
-                    >
-                      Reset
-                    </button>
-                  </span>
-                )}
+                <span className="panel-title">Light &amp; colour</span>
+                <span className="panel-actions">
+                  <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
+                    {autoBusy ? 'Correcting…' : 'Auto colour'}
+                  </button>
+                  <button
+                    className="ghost small"
+                    onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global, crs: undefined, look: undefined }))}
+                    title="Reset every whole-photo slider and remove the applied look (point edits stay)"
+                  >
+                    Reset
+                  </button>
+                </span>
               </div>
-              {edits && loaded && ready ? (
-                <Sliders
-                  values={edits.global}
-                  onChange={(k, v) => {
-                    setShowOriginal(false)
-                    bumpQuality()
-                    mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))
-                  }}
-                />
-              ) : (
-                <p className="muted">{current ? 'Loading…' : 'Open a photo to start.'}</p>
-              )}
-              {ready && edits && edits.points.length > 0 && (
-                <div className="pin-list">
-                  <div className="section-title">Point edits</div>
-                  {edits.points.map((p, i) => (
-                    <button key={p.id} className="pin-list-item" onClick={() => setSelectedId(p.id)}>
-                      <span className="pin-badge">{i + 1}</span>
-                      <span className="pin-list-text">{p.thread[0]?.text}</span>
-                      {p.status === 'thinking' && <span className="muted">…</span>}
-                    </button>
-                  ))}
+              {edits.look && (
+                <div className="look-chip">
+                  <span>
+                    Look: <b>{edits.look.name}</b>
+                  </span>
+                  <button
+                    className="link-button"
+                    onClick={() => {
+                      setShowOriginal(false)
+                      mutate(loaded.path, (e) => ({ ...e, global: e.look?.before ?? e.global, crs: undefined, look: undefined }))
+                    }}
+                    title="Take this look off and go back to your sliders from before it"
+                  >
+                    Remove look
+                  </button>
                 </div>
               )}
-              {edits && loaded && ready && (
-                <TemplatesPanel
-                  templates={templates}
-                  photoCount={photos.length}
-                  editedCount={photos.filter((p) => p.edited).length}
-                  busy={templateBusy}
-                  onSave={saveLookAsTemplate}
-                  onLearn={learnTemplate}
-                  onApply={applyTemplateTo}
-                  onImport={importTemplatesFromFiles}
-                  onShare={async (t) => {
-                    const f = await api.exportTemplate(t.id)
-                    if (f) flash(`Saved “${t.name}” to ${f}. Send that file to anyone using AI Photo Editor.`)
-                  }}
-                  onDelete={async (t) => setTemplates(await api.deleteTemplate(t.id))}
-                />
-              )}
-              <p className="muted tip">Tip: click on the photo to leave an edit comment at that spot.</p>
+              <div className="geo-box">
+                <div className="geo-row">
+                  <button className="small" onClick={openCrop}>
+                    Crop &amp; straighten…
+                  </button>
+                  {edits.geometry && !isIdentity(edits.geometry) && (
+                    <>
+                      <span className="muted">
+                        {Math.abs(edits.geometry.angle) >= 0.05 ? `${edits.geometry.angle > 0 ? '+' : ''}${edits.geometry.angle.toFixed(1)}°` : 'Cropped'}
+                      </span>
+                      <button className="link-button" onClick={() => mutate(loaded.path, (e) => ({ ...e, geometry: undefined }))}>
+                        Remove crop
+                      </button>
+                    </>
+                  )}
+                </div>
+                <label className="check" title="Camera Raw's lens profile: fixes the dark corners and, when there are no point edits, the barrel distortion of your lens">
+                  <input
+                    type="checkbox"
+                    checked={!!edits.lens?.profile}
+                    onChange={(e) => mutate(loaded.path, (x) => ({ ...x, lens: { profile: e.target.checked, chromatic: !!x.lens?.chromatic } }))}
+                  />
+                  Lens profile corrections
+                </label>
+                <label className="check" title="Removes purple and green fringes along high-contrast edges">
+                  <input
+                    type="checkbox"
+                    checked={!!edits.lens?.chromatic}
+                    onChange={(e) => mutate(loaded.path, (x) => ({ ...x, lens: { profile: !!x.lens?.profile, chromatic: e.target.checked } }))}
+                  />
+                  Remove colour fringing
+                </label>
+                {(edits.lens?.profile || edits.lens?.chromatic) && <p className="muted small-note">Lens fixes are applied by Camera Raw in the exported file.</p>}
+              </div>
+              <Sliders
+                values={edits.global}
+                onChange={(k, v) => {
+                  setShowOriginal(false)
+                  bumpQuality()
+                  mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, [k]: v } }))
+                }}
+                onReset={(ks) => {
+                  setShowOriginal(false)
+                  mutate(loaded.path, (e) => ({ ...e, global: { ...e.global, ...Object.fromEntries(ks.map((k) => [k, 0])) } }))
+                }}
+              />
             </div>
           )}
         </aside>
       </div>
 
+      {showProjects && (
+        <ProjectsDialog
+          projects={projects}
+          activeId={project?.id ?? null}
+          onOpen={openProject}
+          onLocate={locateProject}
+          onAdd={addProject}
+          onRename={async (p, name) => {
+            const list = await api.updateProject(p.id, { name })
+            setProjects(list)
+            if (project?.id === p.id) setProject(list.find((x) => x.id === p.id) ?? project)
+          }}
+          onRemove={async (p) => setProjects(await api.removeProject(p.id))}
+          onClose={photos.length ? () => setShowProjects(false) : undefined}
+        />
+      )}
+      {showCrop && loaded && edits && loaded.path === showCrop.path && (
+        <CropDialog
+          url={showCrop.url}
+          width={loaded.canvas.width}
+          height={loaded.canvas.height}
+          initial={edits.geometry}
+          onApply={(g) => mutate(showCrop.path, (e) => ({ ...e, geometry: g }))}
+          onClose={() => setShowCrop(null)}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
+      {cheer && (
+        <div className="cheer" role="status" onClick={() => setCheer(null)} title="Click to close">
+          <span className="cheer-heart">♥</span> {cheer}
+        </div>
+      )}
       {showSettings && settings && <SettingsDialog settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />}
     </div>
   )

@@ -43,7 +43,11 @@ export function toCrsSettings(a: Adjustments, opts: CrsOptions): Record<string, 
     Dehaze: round(a.dehaze),
     Texture: round(a.texture),
     Vibrance: round(a.vibrance),
-    Saturation: round(a.saturation)
+    Saturation: round(a.saturation),
+    ParametricHighlights: round(a.curveHighlights ?? 0),
+    ParametricLights: round(a.curveLights ?? 0),
+    ParametricDarks: round(a.curveDarks ?? 0),
+    ParametricShadows: round(a.curveShadows ?? 0)
   }
   if (opts.isRaw) {
     if (a.temperature === 0 && a.tint === 0) {
@@ -141,7 +145,11 @@ export function parseCrs(xml: string, opts: CrsOptions): Partial<Adjustments> {
     ['dehaze', 'Dehaze'],
     ['texture', 'Texture'],
     ['vibrance', 'Vibrance'],
-    ['saturation', 'Saturation']
+    ['saturation', 'Saturation'],
+    ['curveHighlights', 'ParametricHighlights'],
+    ['curveLights', 'ParametricLights'],
+    ['curveDarks', 'ParametricDarks'],
+    ['curveShadows', 'ParametricShadows']
   ]
   for (const [k, n] of map) {
     const v = get(n)

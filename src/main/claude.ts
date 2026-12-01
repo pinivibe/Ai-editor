@@ -23,7 +23,11 @@ const AdjustmentSchema = z.object({
   saturation: z.number(),
   clarity: z.number(),
   dehaze: z.number(),
-  texture: z.number()
+  texture: z.number(),
+  curveHighlights: z.number().describe('Tone curve, brightest quarter of tones'),
+  curveLights: z.number().describe('Tone curve, upper midtones'),
+  curveDarks: z.number().describe('Tone curve, lower midtones'),
+  curveShadows: z.number().describe('Tone curve, darkest quarter of tones')
 })
 
 const ResultSchema = z.object({
@@ -47,9 +51,14 @@ const ResultSchema = z.object({
           'For kind "paint": ONLY the requested change, never people or things the photographer didn\'t ask about. What should appear in the painted area, written for a photorealistic image model, matching the photo\'s light, perspective, grain and focus, e.g. "a real glossy yellow sun-shaped vinyl sticker stuck flat on the weathered bark, soft overcast daylight, slight shadow at its edge". Empty string for "remove".'
         ),
       target: z
-        .enum(['object', 'area', 'region'])
+        .enum(['object', 'area', 'region', 'background'])
         .describe(
-          'For kind "paint": object = repaint exactly the thing the click selected (replace that one object); area = a round area centred on the click (add something new there); region = a whole surface or zone of the scene such as the sky, water, a wall, the grass or the background, found from the click and limited by "box".'
+          'For kind "paint": object = repaint exactly the thing the click selected (replace that one object); area = a round area centred on the click (add something new there); region = one surface or zone of the scene such as the sky, water, a wall or the grass, found from the click and limited by "box"; background = replace EVERYTHING except the people / main subjects (the whole background, the whole scene behind someone, "put them in a jungle / on a beach").'
+        ),
+      keep_points: z
+        .array(z.array(z.number()))
+        .describe(
+          'For target "background": points [x, y] (fractions 0-1) on every person or subject to keep, 5-10 per subject spread over all of it (hair, face, torso, both arms/hands, legs, feet, anything they hold), so the whole subject is found. Empty array otherwise.'
         ),
       box: z
         .array(z.number())
@@ -85,9 +94,12 @@ How to decide:
   - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
   - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
   - Do exactly what was asked and nothing more. The prompt describes only the requested change (for "blue sunny sky" it describes only the sky), never people, faces, expressions or accessories the photographer did not ask about (when they ask for sunglasses, describe the sunglasses). Nothing else in the photo may change.
-  - Pick the target by the size of what changes. Replacing the sky, water, a wall, the background or any other large zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new, including putting something on a person (sunglasses, a hat, a necklace): "area" with a tight "box" for just that thing, never "object" (that would repaint the whole person). The person's face, eyes, expression and skin are kept pixel for pixel; only the new thing is laid over them.
+  - Replacing the whole background or setting ("change the background to a jungle", "put her on a beach", "entire background"): target "background" with keep_points covering every person / subject. Everything else in the frame is repainted; the subjects stay pixel for pixel.
+  - Pick the target by the size of what changes. Replacing the sky, water, a wall or another single zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new, including putting something on a person (sunglasses, a hat, a necklace): "area" with a tight "box" for just that thing, never "object" (that would repaint the whole person). The person's face, eyes, expression and skin are kept pixel for pixel; only the new thing is laid over them.
   - Never let a person or face be inside a paint area unless the request is about that person.
-  - Keep adjustments at 0 unless part of the request is also tonal. The explanation says what you made.
+  - Keep adjustments at 0 unless part of the request is also tonal.
+  - For generative changes the image AI paints AFTER you answer, and you cannot see its result. So the explanation says what you asked it to paint and where, in the present tense ("Painting a dense jungle behind her; she stays untouched."), never that it is done or that it worked. The editor reports what actually changed once it's painted.
+  - If the photographer says a previous attempt didn't work or only did part of it, believe them: choose a bigger target (usually "background" or a larger "region" box) rather than repeating the same one.
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
 - Keep the explanation short and concrete, like a colleague: "Pulled the sky down 0.6 stop and added a little dehaze so the clouds hold detail."`
 
@@ -112,11 +124,43 @@ const AutoSchema = z.object({
   explanation: z.string()
 })
 
+/** Lighter jobs (suggesting a look, culling) run on Sonnet: fast and half the price of Opus. */
+export const SONNET_MODEL = 'claude-sonnet-5-5'
+
+const SUGGEST_SYSTEM = `You are a senior photo editor helping a working photographer pick a look (preset) for a photo.
+You see the photo as it is now, plus the photographer's saved and imported looks, each with the slider values it sets.
+- Pick up to three of their looks that would suit THIS photo best (light, subject, mood, skin tones, season), best first, each with one short plain reason.
+- Only pick looks that genuinely fit. If none fit well, return no picks.
+- Also design one custom look for this photo: a tasteful, finished creative grade as whole-photo slider values (creative, not just a neutral correction; tone curve sliders welcome). Give it a short evocative name (2-3 words) and one sentence on the feeling.
+- Never suggest generative changes. Plain words, no jargon.`
+
+const SuggestSchema = z.object({
+  picks: z.array(z.object({ template_id: z.string(), reason: z.string() })).describe('Best first, at most three, only ids from the list'),
+  custom: z.object({ name: z.string(), adjustments: AdjustmentSchema, explanation: z.string() })
+})
+
+const CULL_SYSTEM = `You are a professional photo editor culling a shoot for a working photographer (families, portraits, events).
+For each numbered photo, judge it the way a picky human editor would:
+- Technical: focus on the eyes / subject, motion blur, exposure that can't be saved, framing.
+- People: closed eyes, awkward expressions, someone looking away when the others are engaged, cut-off limbs.
+- Duplicates: among near-identical frames, rate the best one higher and the rest lower.
+- Story and emotion: real moments, connection and expression earn the top ratings.
+Stars: 5 = portfolio / hero shot, 4 = strong keeper, 3 = usable, 2 = weak, 1 = reject.
+Flag: "pick" for clear keepers (4-5 stars), "reject" for clear rejects (missed focus, eyes closed, unusable), otherwise "none".
+Reason: under 12 words, plain and kind (the editor reads these).`
+
+const CullSchema = z.object({
+  photos: z.array(z.object({ index: z.number().int(), stars: z.number().int(), flag: z.enum(['pick', 'reject', 'none']), reason: z.string() }))
+})
+
+export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
+
 export class ClaudeInterpreter {
   private client: Anthropic | null = null
   constructor(
     private getKey: () => string | null,
-    private getModel: () => string
+    private getModel: () => string,
+    private onUsage: UsageHook = () => undefined
   ) {}
 
   private ensureClient(): Anthropic {
@@ -128,11 +172,81 @@ export class ClaudeInterpreter {
     return this.client
   }
 
-  /** A neutral, natural colour correction of the whole photo, as slider values. */
-  async autoCorrect(previewJpeg: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
+  /** Which of the photographer's looks suits this photo, plus one custom look designed for it (Sonnet). */
+  async suggestLook(
+    previewJpeg: string,
+    templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>,
+    photoPath?: string
+  ): Promise<{ picks: Array<{ templateId: string; reason: string }>; custom: { name: string; adjustments: Partial<Adjustments>; explanation: string } }> {
     const client = this.ensureClient()
+    const list = templates.length
+      ? templates.map((t) => `- id ${t.id}: "${t.name}" sets ${JSON.stringify(t.adjustments)}`).join('\n')
+      : '(The photographer has no saved looks yet.)'
     const response = await client.beta.messages.parse({
-      model: this.getModel() || DEFAULT_MODEL,
+      model: SONNET_MODEL,
+      max_tokens: 8000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'low', format: zodOutputFormat(SuggestSchema) },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: SUGGEST_SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
+            { type: 'text', text: `The photographer's looks:\n${list}\n\nSuggest the best looks for this photo, and design one custom look.` }
+          ]
+        }
+      ]
+    })
+    this.onUsage('preset', response.model ?? SONNET_MODEL, response.usage, photoPath)
+    if (response.stop_reason === 'refusal') throw new Error('Claude declined to suggest a look for this photo.')
+    const parsed = response.parsed_output
+    if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
+    const ids = new Set(templates.map((t) => t.id))
+    return {
+      picks: parsed.picks.filter((p) => ids.has(p.template_id)).slice(0, 3).map((p) => ({ templateId: p.template_id, reason: p.reason })),
+      custom: { name: parsed.custom.name, adjustments: clampAdjustments(parsed.custom.adjustments), explanation: parsed.custom.explanation }
+    }
+  }
+
+  /** Rates a batch of photos (small previews, same order as given) with stars, a flag and a short reason (Sonnet). */
+  async cull(previews: Array<{ jpeg: string; path: string }>): Promise<Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string } | null>> {
+    const client = this.ensureClient()
+    const content: Anthropic.Beta.BetaContentBlockParam[] = []
+    previews.forEach((p, i) => {
+      content.push({ type: 'text', text: `Photo ${i + 1}:` })
+      content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: p.jpeg.replace(/^data:image\/\w+;base64,/, '') } })
+    })
+    content.push({ type: 'text', text: `Rate all ${previews.length} photos (index 1 to ${previews.length}).` })
+    const response = await client.beta.messages.parse({
+      model: SONNET_MODEL,
+      max_tokens: 8000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'low', format: zodOutputFormat(CullSchema) },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: CULL_SYSTEM,
+      messages: [{ role: 'user', content }]
+    })
+    this.onUsage('culling', response.model ?? SONNET_MODEL, response.usage, previews[0]?.path)
+    const parsed = response.parsed_output
+    if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
+    const out: Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string } | null> = previews.map(() => null)
+    for (const r of parsed.photos) {
+      const i = r.index - 1
+      if (i >= 0 && i < out.length) out[i] = { stars: Math.max(1, Math.min(5, Math.round(r.stars))), flag: r.flag, reason: r.reason }
+    }
+    return out
+  }
+
+  /** A neutral, natural colour correction of the whole photo, as slider values. */
+  async autoCorrect(previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
+    const client = this.ensureClient()
+    const model = this.getModel() || DEFAULT_MODEL
+    const response = await client.beta.messages.parse({
+      model,
       max_tokens: 16000,
       thinking: { type: 'adaptive' },
       output_config: { effort: 'medium', format: zodOutputFormat(AutoSchema) },
@@ -150,6 +264,7 @@ export class ClaudeInterpreter {
         }
       ]
     })
+    this.onUsage('auto-colour', response.model ?? model, response.usage, photoPath)
     if (response.stop_reason === 'refusal') throw new Error('Claude declined to correct this photo.')
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
@@ -192,8 +307,9 @@ export class ClaudeInterpreter {
     }
     content.push({ type: 'text', text: context })
 
+    const model = this.getModel() || DEFAULT_MODEL
     const response = await client.beta.messages.parse({
-      model: this.getModel() || DEFAULT_MODEL,
+      model,
       max_tokens: 16000,
       thinking: { type: 'adaptive' },
       output_config: { effort: 'medium', format: zodOutputFormat(ResultSchema) },
@@ -204,6 +320,7 @@ export class ClaudeInterpreter {
       messages: [{ role: 'user', content }]
     })
 
+    this.onUsage('comment', response.model ?? model, response.usage, req.photoPath)
     if (response.stop_reason === 'refusal') {
       throw new Error('Claude declined this request. Try rewording the comment.')
     }
@@ -228,7 +345,14 @@ export class ClaudeInterpreter {
               prompt: parsed.generative.kind === 'paint' ? parsed.generative.prompt.trim() : undefined,
               target: parsed.generative.kind === 'paint' ? parsed.generative.target : undefined,
               size: Math.min(0.8, Math.max(0.02, parsed.generative.size || 0.15)),
-              box: validBox(parsed.generative.box)
+              box: validBox(parsed.generative.box),
+              keep:
+                parsed.generative.kind === 'paint' && parsed.generative.target === 'background'
+                  ? parsed.generative.keep_points
+                      .filter((p) => p.length === 2 && p.every((v) => Number.isFinite(v)))
+                      .map((p) => [Math.min(1, Math.max(0, p[0])), Math.min(1, Math.max(0, p[1]))] as [number, number])
+                      .slice(0, 40)
+                  : undefined
             }
           : undefined
     }

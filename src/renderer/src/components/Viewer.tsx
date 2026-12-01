@@ -13,6 +13,8 @@ interface Props {
   overlayMask: Float32Array | null
   /** Generated layers (full-frame transparent images), drawn over the photo in pin order. */
   genUrls: string[]
+  /** Crop outline (four corners in 0-1 photo coordinates); outside it is dimmed. */
+  crop?: Array<[number, number]> | null
   onClickImage: (x: number, y: number) => void
   onSelectPin: (id: string) => void
   onSubmitDraft: (text: string) => void
@@ -103,6 +105,16 @@ export function Viewer(props: Props) {
         <canvas ref={canvasRef} width={width} height={height} className="photo-canvas" />
         {!showOriginal && props.genUrls.map((u) => <img key={u} src={u} className="gen-layer" alt="" draggable={false} />)}
         <canvas ref={overlayRef} width={width} height={height} className="overlay-canvas" />
+        {props.crop && !showOriginal && (
+          <svg className="crop-shade" viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden>
+            <path
+              fillRule="evenodd"
+              d={`M0 0H1V1H0Z M${props.crop.map(([x, y]) => `${x} ${y}`).join(' L')} Z`}
+              fill="rgba(0,0,0,0.62)"
+            />
+            <polygon points={props.crop.map(([x, y]) => `${x},${y}`).join(' ')} fill="none" stroke="rgba(255,255,255,0.7)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+          </svg>
+        )}
         {pins.map((p, i) => (
           <button
             key={p.id}

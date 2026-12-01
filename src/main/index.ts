@@ -5,15 +5,22 @@ import path from 'node:path'
 import { existsSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { exiftool } from 'exiftool-vendored'
-import type { ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
+import type { Adjustments, CullMark, ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter } from './claude'
+import { recordUsage, usageSummary } from './usage'
+import { claudeCost } from '../shared/usage'
+import { realPath, stateStem } from '../shared/photoKey'
+import { listProjects, locateProject, projectForFolder, removeProject, updateProject } from './projects'
 import {
   editedDirFor,
   genDirFor,
   getPreview,
+  createVirtualCopy,
   listPaths,
   loadEdits,
+  removeVirtualCopy,
+  setCulling,
   saveEdits,
   syncLightroomSidecar,
   watchFolder
@@ -33,7 +40,18 @@ let watcher: FSWatcher | null = null
 const { autoUpdater } = electronUpdater
 const allowedFiles = new Set<string>()
 
-const interpreter = new ClaudeInterpreter(getApiKey, () => loadSettings().model)
+const interpreter = new ClaudeInterpreter(getApiKey, () => loadSettings().model, (kind, model, usage, photoPath) => {
+  void recordUsage({
+    kind,
+    model,
+    photoPath,
+    inputTokens: usage.input_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+    cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
+    cost: claudeCost(model, usage)
+  })
+})
 
 function createWindow(): void {
   win = new BrowserWindow({
@@ -133,7 +151,7 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
   })
 }
 
-const genStem = (photoPath: string, pinId: string): string => `${path.basename(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
+const genStem = (photoPath: string, pinId: string): string => `${stateStem(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
 
 /** How many generated versions of a pin are kept, so undo can bring an earlier one back. */
 const GEN_VERSIONS_KEPT = 8
@@ -192,7 +210,7 @@ function registerIpc(): void {
     return true
   })
   ipcMain.handle('get-preview', async (_e, photoPath: string) => {
-    const p = await getPreview(photoPath)
+    const p = await getPreview(realPath(photoPath))
     allowedFiles.add(path.resolve(p.file))
     return { ...p, url: 'aiphoto://file/' + encodeURIComponent(p.file) }
   })
@@ -205,7 +223,15 @@ function registerIpc(): void {
   // AI_EDITOR_FAKE=1 swaps both AIs for stand-ins, for automated tests without API keys.
   const fake = process.env.AI_EDITOR_FAKE === '1'
   ipcMain.handle('interpret', (_e, req: InterpretRequest) =>
-    fake
+    fake && /background/i.test(req.pin.thread[req.pin.thread.length - 1]?.text ?? '')
+      ? {
+          scope: 'local',
+          adjustments: {},
+          explanation: 'Test: painting a new background.',
+          needsGenerative: true,
+          generative: { kind: 'paint', description: 'New background', prompt: 'a jungle', target: 'background', keep: [[req.pin.x, req.pin.y]] }
+        }
+      : fake
       ? {
           scope: 'local',
           adjustments: {},
@@ -215,16 +241,51 @@ function registerIpc(): void {
         }
       : interpreter.interpret(req)
   )
-  ipcMain.handle('auto-correct', (_e, previewJpeg: string) =>
+  ipcMain.handle('auto-correct', (_e, previewJpeg: string, photoPath?: string) =>
     fake
       ? { adjustments: { exposure: 0.35, temperature: 8, shadows: 20, vibrance: 10 }, explanation: 'Test: warmer and brighter.' }
-      : interpreter.autoCorrect(previewJpeg)
+      : interpreter.autoCorrect(previewJpeg, photoPath)
   )
   ipcMain.handle('paint', (_e, req: PaintRequest) =>
     fake
       ? { ok: true, png: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' }
-      : paintWithImageAi(req, getOpenAiKey(), loadSettings().imageModel)
+      : paintWithImageAi(req, getOpenAiKey(), loadSettings().imageModel).then((r) => {
+          if (r.ok) {
+            const s = loadSettings()
+            void recordUsage({ kind: 'image', model: s.imageModel, photoPath: req.photoPath, inputTokens: 0, outputTokens: 0, cost: s.imageEditCost })
+          }
+          return r
+        })
   )
+  ipcMain.handle('usage-summary', () => usageSummary())
+  ipcMain.handle('set-culling', (_e, marks: Array<{ key: string; mark: CullMark | null }>) => setCulling(marks))
+  ipcMain.handle('ai-cull', async (_e, previews: Array<{ jpeg: string; path: string }>) =>
+    fake
+      ? previews.map((_p, i) => ({ stars: (i % 5) + 1, flag: i % 5 === 4 ? 'pick' : i % 5 === 0 ? 'reject' : 'none', reason: 'Test rating.' }))
+      : interpreter.cull(previews)
+  )
+  ipcMain.handle('suggest-look', (_e, previewJpeg: string, templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>, photoPath?: string) =>
+    fake
+      ? { picks: templates.slice(0, 1).map((t) => ({ templateId: t.id, reason: 'Test pick.' })), custom: { name: 'Test glow', adjustments: { exposure: 0.2, vibrance: 15 }, explanation: 'Test look.' } }
+      : interpreter.suggestLook(previewJpeg, templates, photoPath)
+  )
+  ipcMain.handle('create-virtual-copy', async (_e, key: string, edits: PhotoEdits) => {
+    // Generated layers are copied too, so later edits to either version never delete the other's.
+    const entry0 = { ...edits, points: [] }
+    const entry = await createVirtualCopy(key, entry0)
+    const copied = await Promise.all(
+      edits.points.map(async (p) => {
+        if (!p.gen?.file || !isInside(p.gen.file, genDirFor(key)) || !existsSync(p.gen.file)) return p
+        const file = newGenFile(entry.path, p.id)
+        await fsp.mkdir(path.dirname(file), { recursive: true })
+        await fsp.copyFile(p.gen.file, file)
+        return { ...p, gen: { ...p.gen, file } }
+      })
+    )
+    await saveEdits(entry.path, { ...edits, points: copied })
+    return entry
+  })
+  ipcMain.handle('remove-virtual-copy', (_e, key: string) => removeVirtualCopy(key))
   ipcMain.handle('save-gen-png', async (_e, photoPath: string, pinId: string, dataUrl: string) => {
     const file = newGenFile(photoPath, pinId)
     await fsp.mkdir(path.dirname(file), { recursive: true })
@@ -257,7 +318,10 @@ function registerIpc(): void {
   })
   // Photos or folders passed on the command line ("Open with AI Photo Editor").
   ipcMain.handle('initial-paths', () =>
-    process.argv.slice(app.isPackaged ? 1 : 2).filter((a) => !a.startsWith('-') && existsSync(a))
+    process.argv
+      .slice(1)
+      .filter((a) => !a.startsWith('-') && existsSync(a) && path.resolve(a) !== path.resolve(app.getAppPath()) && path.resolve(a) !== path.resolve(process.execPath))
+      .map((a) => path.resolve(a))
   )
   ipcMain.handle('detect-photoshop', () => detectPhotoshop())
   ipcMain.handle('app-version', () => app.getVersion())
@@ -266,6 +330,11 @@ function registerIpc(): void {
   ipcMain.handle('templates-delete', (_e, id: string) => deleteTemplate(id))
   ipcMain.handle('templates-import', () => importTemplates(win!))
   ipcMain.handle('templates-export', (_e, id: string) => exportTemplate(win!, id))
+  ipcMain.handle('projects-list', () => listProjects())
+  ipcMain.handle('projects-for-folder', (_e, folder: string) => projectForFolder(folder))
+  ipcMain.handle('projects-update', (_e, id: string, patch: { name?: string; lastPhoto?: string }) => updateProject(id, patch))
+  ipcMain.handle('projects-remove', (_e, id: string) => removeProject(id))
+  ipcMain.handle('projects-locate', (_e, id: string) => locateProject(win!, id))
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
 }

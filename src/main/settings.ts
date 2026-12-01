@@ -18,6 +18,8 @@ export interface StoredSettings {
   syncLightroom: boolean
   formats: Array<'psd' | 'tiff' | 'jpeg'>
   lastFolder?: string
+  /** Estimated US dollars per image AI edit (OpenAI bills these per image, not per token). */
+  imageEditCost: number
 }
 
 const DEFAULTS: StoredSettings = {
@@ -25,7 +27,8 @@ const DEFAULTS: StoredSettings = {
   imageModel: 'gpt-image-2.6-sunburst',
   autoExport: true,
   syncLightroom: true,
-  formats: ['psd', 'jpeg']
+  formats: ['psd', 'jpeg'],
+  imageEditCost: 0.2
 }
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')

@@ -20,6 +20,17 @@ const smooth = (e0: number, e1: number, x: number): number => {
   return t * t * (3 - 2 * t)
 }
 
+const bump = (x: number, c: number): number => {
+  const d = Math.abs(x - c) / 0.3
+  return d >= 1 ? 0 : 0.5 + 0.5 * Math.cos(Math.PI * d)
+}
+
+/** How far the parametric tone curve moves a tone L (0..1); amounts are -100..100. */
+export function curveOffset(L: number, shadows: number, darks: number, lights: number, highlights: number): number {
+  const ends = Math.sin(Math.PI * Math.min(1, Math.max(0, L)))
+  return (0.18 / 100) * ends * (shadows * bump(L, 0.125) + darks * bump(L, 0.375) + lights * bump(L, 0.625) + highlights * bump(L, 0.875))
+}
+
 /** Returns true when every value is zero (nothing to do). */
 export function isNeutral(a: Partial<Adjustments>): boolean {
   return Object.values(a).every((v) => !v)
@@ -69,6 +80,14 @@ export function adjustPixel(r: number, g: number, b: number, a: Partial<Adjustme
   if (wh) addAll(wh * 0.2 * smooth(0.65, 1, L))
   const bl = (a.blacks ?? 0) / 100
   if (bl) addAll(bl * 0.2 * (1 - smooth(0, 0.35, L)))
+
+  // Tone curve regions (Lightroom's parametric curve): each lifts or lowers one quarter of the
+  // tonal range, with the ends of the curve held fixed.
+  const ch = a.curveHighlights ?? 0
+  const cli = a.curveLights ?? 0
+  const cd = a.curveDarks ?? 0
+  const cs = a.curveShadows ?? 0
+  if (ch || cli || cd || cs) addAll(curveOffset(lum(), cs, cd, cli, ch))
 
   const c = (a.contrast ?? 0) / 100
   if (c) {
