@@ -1242,6 +1242,14 @@ export default function App() {
     return keys.length > 1 ? keys : current ? [current.path] : []
   }
 
+  // The pane you click is also the photo the side panel edits.
+  const activatePane = (i: number) => {
+    setComparePane(i)
+    const path = compare?.[i]
+    const at = path ? photos.findIndex((p) => p.path === path) : -1
+    if (at >= 0 && at !== index) openIndex(at)
+  }
+
   const startCompare = () => {
     const keys = photos.filter((p) => selected.has(p.path)).map((p) => p.path)
     if (keys.length < 2) {
@@ -1251,6 +1259,8 @@ export default function App() {
     setComparePane(0)
     setZoom((z) => z ?? { zoom: null, cx: 0.5, cy: 0.5 })
     setCompare(keys.slice(0, 4))
+    const first = photos.findIndex((p) => p.path === keys[0])
+    if (first >= 0 && first !== index) openIndex(first)
   }
 
   const photosRef = useRef(photos)
@@ -1576,7 +1586,7 @@ export default function App() {
       }
       if (compare && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
         e.preventDefault()
-        setComparePane((i) => Math.max(0, Math.min(compare.length - 1, i + (e.key === 'ArrowRight' ? 1 : -1))))
+        activatePane(Math.max(0, Math.min(compare.length - 1, comparePane + (e.key === 'ArrowRight' ? 1 : -1))))
         return
       }
       if (e.key === 'Escape' && retouch && !compare && !zoom) {
@@ -1864,7 +1874,7 @@ export default function App() {
                     render={(u0, v0, u1, v1, w, h) => renderDetail(path, showOriginal, u0, v0, u1, v1, w, h)}
                     renderKey={`${editKey(path)}:${showOriginal}:${compareTick}`}
                     active={i === comparePane}
-                    onActivate={() => setComparePane(i)}
+                    onActivate={() => activatePane(i)}
                     label={
                       <>
                         {entry?.name ?? path}
