@@ -682,10 +682,11 @@ export default function App() {
   const genRevision = useRef(new Map<string, number>())
   const runGenerative = useCallback(
     async (path: string, pinId: string) => {
-      const rev = (genRevision.current.get(pinId) ?? 0) + 1
-      genRevision.current.set(pinId, rev)
+      const revKey = `${path}\n${pinId}`
+      const rev = (genRevision.current.get(revKey) ?? 0) + 1
+      genRevision.current.set(revKey, rev)
       const epoch = epochOf(path)
-      const superseded = () => genRevision.current.get(pinId) !== rev || epochOf(path) !== epoch
+      const superseded = () => genRevision.current.get(revKey) !== rev || epochOf(path) !== epoch
       const e = editsByPath.current.get(path)
       const pin = e?.points.find((p) => p.id === pinId)
       const info = infoByPath.current.get(path)
@@ -1086,8 +1087,11 @@ export default function App() {
           const r = res[i]
           if (r) marks.set(p.path, { stars: r.stars, flag: r.flag === 'none' ? undefined : r.flag, reason: r.reason })
         })
-        // A rating someone set while the AI was working wins.
-        setMarks([...marks.keys()], (m, key) => (m.stars ? m : (marks.get(key) ?? m)))
+        // Saved even if another project was opened meanwhile; a rating someone set while the AI was working wins.
+        const shown = new Set(photosRef.current.map((p) => p.path))
+        const hidden = [...marks].filter(([k]) => !shown.has(k)).map(([key, mark]) => ({ key, mark }))
+        if (hidden.length) await api.setCulling(hidden)
+        setMarks([...marks.keys()].filter((k) => shown.has(k)), (m, key) => (m.stars ? m : (marks.get(key) ?? m)))
         done += group.length
       }
       flash(`Rated ${done} photo${done === 1 ? '' : 's'}. Use the filter to see the picks.`)
