@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StyleTemplate } from '../shared/templates'
 import type { Project } from '../shared/projects'
 import type { UsageSummary } from '../shared/usage'
-import type { Adjustments, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+import type { Adjustments, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
   hasApiKey: boolean
@@ -44,6 +44,17 @@ const api = {
   autoCorrect: (previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> =>
     ipcRenderer.invoke('auto-correct', previewJpeg, photoPath),
   usageSummary: (): Promise<UsageSummary> => ipcRenderer.invoke('usage-summary'),
+  setCulling: (marks: Array<{ key: string; mark: CullMark | null }>): Promise<void> => ipcRenderer.invoke('set-culling', marks),
+  aiCull: (previews: Array<{ jpeg: string; path: string }>): Promise<Array<{ stars: number; flag: 'pick' | 'reject' | 'none'; reason: string } | null>> =>
+    ipcRenderer.invoke('ai-cull', previews),
+  suggestLook: (
+    previewJpeg: string,
+    templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>,
+    photoPath?: string
+  ): Promise<{ picks: Array<{ templateId: string; reason: string }>; custom: { name: string; adjustments: Partial<Adjustments>; explanation: string } }> =>
+    ipcRenderer.invoke('suggest-look', previewJpeg, templates, photoPath),
+  createVirtualCopy: (key: string, edits: PhotoEdits): Promise<PhotoEntry> => ipcRenderer.invoke('create-virtual-copy', key, edits),
+  removeVirtualCopy: (key: string): Promise<void> => ipcRenderer.invoke('remove-virtual-copy', key),
   paint: (req: PaintRequest): Promise<PaintResult> => ipcRenderer.invoke('paint', req),
   saveGenPng: (photoPath: string, pinId: string, dataUrl: string): Promise<string> => ipcRenderer.invoke('save-gen-png', photoPath, pinId, dataUrl),
   setOpenAiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-openai-key', key),

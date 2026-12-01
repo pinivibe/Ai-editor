@@ -5,18 +5,22 @@ import path from 'node:path'
 import { existsSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { exiftool } from 'exiftool-vendored'
-import type { ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
+import type { Adjustments, CullMark, ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter } from './claude'
 import { recordUsage, usageSummary } from './usage'
 import { claudeCost } from '../shared/usage'
+import { realPath, stateStem } from '../shared/photoKey'
 import { listProjects, locateProject, projectForFolder, removeProject, updateProject } from './projects'
 import {
   editedDirFor,
   genDirFor,
   getPreview,
+  createVirtualCopy,
   listPaths,
   loadEdits,
+  removeVirtualCopy,
+  setCulling,
   saveEdits,
   syncLightroomSidecar,
   watchFolder
@@ -147,7 +151,7 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
   })
 }
 
-const genStem = (photoPath: string, pinId: string): string => `${path.basename(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
+const genStem = (photoPath: string, pinId: string): string => `${stateStem(photoPath)}-${pinId.replace(/[^\w-]/g, '')}`
 
 /** How many generated versions of a pin are kept, so undo can bring an earlier one back. */
 const GEN_VERSIONS_KEPT = 8
@@ -206,7 +210,7 @@ function registerIpc(): void {
     return true
   })
   ipcMain.handle('get-preview', async (_e, photoPath: string) => {
-    const p = await getPreview(photoPath)
+    const p = await getPreview(realPath(photoPath))
     allowedFiles.add(path.resolve(p.file))
     return { ...p, url: 'aiphoto://file/' + encodeURIComponent(p.file) }
   })
@@ -254,6 +258,34 @@ function registerIpc(): void {
         })
   )
   ipcMain.handle('usage-summary', () => usageSummary())
+  ipcMain.handle('set-culling', (_e, marks: Array<{ key: string; mark: CullMark | null }>) => setCulling(marks))
+  ipcMain.handle('ai-cull', async (_e, previews: Array<{ jpeg: string; path: string }>) =>
+    fake
+      ? previews.map((_p, i) => ({ stars: (i % 5) + 1, flag: i % 5 === 4 ? 'pick' : i % 5 === 0 ? 'reject' : 'none', reason: 'Test rating.' }))
+      : interpreter.cull(previews)
+  )
+  ipcMain.handle('suggest-look', (_e, previewJpeg: string, templates: Array<{ id: string; name: string; adjustments: Partial<Adjustments> }>, photoPath?: string) =>
+    fake
+      ? { picks: templates.slice(0, 1).map((t) => ({ templateId: t.id, reason: 'Test pick.' })), custom: { name: 'Test glow', adjustments: { exposure: 0.2, vibrance: 15 }, explanation: 'Test look.' } }
+      : interpreter.suggestLook(previewJpeg, templates, photoPath)
+  )
+  ipcMain.handle('create-virtual-copy', async (_e, key: string, edits: PhotoEdits) => {
+    // Generated layers are copied too, so later edits to either version never delete the other's.
+    const entry0 = { ...edits, points: [] }
+    const entry = await createVirtualCopy(key, entry0)
+    const copied = await Promise.all(
+      edits.points.map(async (p) => {
+        if (!p.gen?.file || !isInside(p.gen.file, genDirFor(key)) || !existsSync(p.gen.file)) return p
+        const file = newGenFile(entry.path, p.id)
+        await fsp.mkdir(path.dirname(file), { recursive: true })
+        await fsp.copyFile(p.gen.file, file)
+        return { ...p, gen: { ...p.gen, file } }
+      })
+    )
+    await saveEdits(entry.path, { ...edits, points: copied })
+    return entry
+  })
+  ipcMain.handle('remove-virtual-copy', (_e, key: string) => removeVirtualCopy(key))
   ipcMain.handle('save-gen-png', async (_e, photoPath: string, pinId: string, dataUrl: string) => {
     const file = newGenFile(photoPath, pinId)
     await fsp.mkdir(path.dirname(file), { recursive: true })

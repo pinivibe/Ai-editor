@@ -10,6 +10,8 @@
 //  4. We save a layered PSD (masks stay editable) plus flattened TIFF / JPEG into `edited/`.
 // The original file is only ever read.
 
+import { copyNumber, realPath } from '../shared/photoKey'
+import { isIdentity, lensSettings } from '../shared/geometry'
 import { promises as fs, existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -35,6 +37,8 @@ export interface JsxJob {
   base: string
   /** Lightroom crop (normalised), applied after stacking so masks line up with the full frame. */
   crop?: JsxCrop
+  /** The editor's own crop and straighten (overrides the Lightroom crop). See shared/geometry. */
+  straighten?: { angle: number; crop: JsxCrop }
   warnings?: string[]
   layers: JsxLayer[]
   /** Generated content: full-res transparent PNGs stacked on top. */
@@ -185,7 +189,17 @@ try {
     log.push('Generated layer ' + G.name);
   }
   for (var w = 0; w < (JOB.warnings || []).length; w++) log.push(JOB.warnings[w]);
-  if (JOB.crop) {
+  if (JOB.straighten) {
+    var W0 = base.width.as('px'), H0 = base.height.as('px');
+    var ang = JOB.straighten.angle;
+    if (Math.abs(ang) > 0.01) base.rotateCanvas(ang);
+    var th = Math.abs(ang) * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th);
+    var kk = Math.min(W0 / (W0 * cs + H0 * sn), H0 / (W0 * sn + H0 * cs));
+    var W1 = base.width.as('px'), H1 = base.height.as('px');
+    var fw = W0 * kk, fh = H0 * kk, fx = (W1 - fw) / 2, fy = (H1 - fh) / 2, SC = JOB.straighten.crop;
+    base.crop([UnitValue(Math.round(fx + SC.left * fw), 'px'), UnitValue(Math.round(fy + SC.top * fh), 'px'), UnitValue(Math.round(fx + SC.right * fw), 'px'), UnitValue(Math.round(fy + SC.bottom * fh), 'px')]);
+    log.push('Applied crop' + (Math.abs(ang) > 0.01 ? ' and straightened ' + ang + ' degrees' : ''));
+  } else if (JOB.crop) {
     var W = base.width.as('px'), H = base.height.as('px');
     base.crop([UnitValue(JOB.crop.left * W, 'px'), UnitValue(JOB.crop.top * H, 'px'), UnitValue(JOB.crop.right * W, 'px'), UnitValue(JOB.crop.bottom * H, 'px')]);
     log.push('Applied Lightroom crop');
@@ -269,22 +283,26 @@ export async function outputName(photoPath: string): Promise<string> {
 }
 
 /** Render one photo at full quality into `<folder>/edited/`. */
-export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: number): Promise<ExportResult> {
+export async function renderWithPhotoshop(job0: ExportRequest, asShotKelvin?: number): Promise<ExportResult> {
   if (process.platform !== 'win32') {
     return { ok: false, files: [], log: '', error: 'Photoshop rendering needs Windows with Photoshop installed.' }
   }
+  // A virtual copy renders from the same original file, into its own "_copyN" output.
+  const copyN = copyNumber(job0.photoPath)
+  const req = { ...job0, photoPath: realPath(job0.photoPath) }
+  const lens = lensSettings(req.edits.lens, req.layers.length > 0 || (req.genLayers?.length ?? 0) > 0)
   const raw = isRaw(req.photoPath)
   const jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-editor-job-'))
   try {
     const global = effectiveGlobal(req.edits)
-    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), { ...lookExtras(req.edits.crs ?? {}), ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) })
+    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) })
     const layers: JsxLayer[] = []
     for (let i = 0; i < req.layers.length; i++) {
       const L = req.layers[i]
       const pins = L.pinIds.map((id) => req.edits.points.find((p) => p.id === id)).filter((p): p is PointEdit => !!p)
       if (!pins.length) continue
       const adj = pins.reduce((acc, p) => stackAdjustments(acc, p.adjustments), global)
-      const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) })
+      const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) })
       const maskFile = path.join(jobDir, `layer${i}-mask.png`)
       await fs.writeFile(maskFile, Buffer.from(L.maskPng.replace(/^data:image\/png;base64,/, ''), 'base64'))
       layers.push({ file, mask: maskFile, name: L.name })
@@ -294,14 +312,16 @@ export async function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: num
     const lrSidecar = lrSidecarFor(req.photoPath)
     // Raw crops live in the Lightroom sidecar; DNG, JPEG and TIFF keep them inside the file.
     const settingsXml = raw && ext(req.photoPath) !== 'dng' ? (existsSync(lrSidecar) ? await fs.readFile(lrSidecar, 'utf8') : '') : await embeddedXmp(req.photoPath)
-    const { crop, warning } = readCrop(settingsXml)
+    const own = req.edits.geometry && !isIdentity(req.edits.geometry) ? req.edits.geometry : undefined
+    const { crop, warning } = own ? {} : readCrop(settingsXml)
     const job: JsxJob = {
       base,
       crop,
+      straighten: own ? { angle: own.angle, crop: own.crop } : undefined,
       warnings: warning ? [warning] : [],
       layers,
       genLayers: (req.genLayers ?? []).filter((g) => existsSync(g.file)),
-      outBase: path.join(req.outputDir, await outputName(req.photoPath)),
+      outBase: path.join(req.outputDir, (await outputName(req.photoPath)) + (copyN ? `_copy${copyN}` : '')),
       formats: req.formats,
       resultFile: path.join(jobDir, 'result.json')
     }
