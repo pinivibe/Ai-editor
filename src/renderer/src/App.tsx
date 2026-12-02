@@ -1209,6 +1209,8 @@ export default function App() {
         for (let i = 0; i < grown.length; i++) grown[i] = d[i] > 0 && d[i] <= r ? 1 : src[i]
         next = await refine(op === 'expand' ? grown : invertMask(grown), base.data, W, H, { strength: 0.6 })
       }
+      // An undo / redo (or another edit) while this ran replaced the selection: drop the stale result.
+      if (masksByPath.current.get(path)?.get(selectedId) !== cur) return
       setPinMask(path, selectedId, next, W, H)
       setShowMask(true)
     } finally {
@@ -1228,6 +1230,7 @@ export default function App() {
     try {
       const s = await segment(path, canvas, [{ x, y, positive: true }])
       const piece = await refine(s.masks[s.best], base.data, W, H, { keep: [[x, y]] })
+      if (masksByPath.current.get(path)?.get(selectedId) !== cur) return
       setPinMask(path, selectedId, maskTool === 'add' ? unionMasks(cur, piece) : subtractMask(cur, piece), W, H)
       setShowMask(true)
     } catch (err) {
@@ -1241,6 +1244,8 @@ export default function App() {
   const stroke = useRef<{ mask: Float32Array; last: { x: number; y: number }; raf: number } | null>(null)
   const onBrush = (phase: 'down' | 'move' | 'up', nx: number, ny: number) => {
     if (!loaded || !selectedId || (maskTool !== 'brush' && maskTool !== 'erase')) return
+    // Wait for a running Add / Subtract / Expand so its result and the stroke don't overwrite each other.
+    if (phase === 'down' && maskBusy) return
     const { path, canvas, base } = loaded
     const W = canvas.width
     const H = canvas.height
