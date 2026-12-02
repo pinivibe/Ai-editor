@@ -969,8 +969,10 @@ export default function App() {
             const loadedNow = loadedRef.current?.path === path ? loadedRef.current : null
             const base = loadedNow ? loadedNow.base : (await prepare(path)).base
             const epoch = epochOf(path)
+            const before = editsByPath.current.get(path)?.global
             const out = await autoColorPhoto(base, path, !!settings?.hasApiKey)
-            if (epochOf(path) !== epoch) continue
+            // Changed while Claude was looking (undo, a slider, a look): keep the photographer's version.
+            if (epochOf(path) !== epoch || editsByPath.current.get(path)?.global !== before) continue
             mutate(path, (e) => ({ ...e, global: { ...emptyEdits().global, ...out.adjustments } }))
             if (out.refined) refined++
             if (path !== currentPath.current && autoExportRef.current) {
