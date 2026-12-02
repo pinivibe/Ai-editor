@@ -26,7 +26,6 @@ import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
 import { CropDialog } from './components/CropDialog'
 import { cropCorners, isIdentity } from '@shared/geometry'
-import { nextEncouragement } from './encouragement'
 import { ProjectsDialog } from './components/ProjectsDialog'
 import type { Project } from '@shared/projects'
 import type { CullFlag, CullMark } from '@shared/types'
@@ -63,20 +62,6 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<{ x: number; y: number; masking: boolean } | null>(null)
   const [showMask, setShowMask] = useState(false)
-  // Encouragement for Esther: one when the app opens, sometimes after an export.
-  const [cheer, setCheer] = useState<string | null>(null)
-  const lastCheer = useRef(0)
-  const cheerTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const showCheer = () => {
-    lastCheer.current = Date.now()
-    setCheer(nextEncouragement())
-    clearTimeout(cheerTimer.current)
-    cheerTimer.current = setTimeout(() => setCheer(null), 12_000)
-  }
-  useEffect(() => {
-    const t = setTimeout(showCheer, 1500)
-    return () => clearTimeout(t)
-  }, [])
   // Right panel: whole-photo look, point edits, or saved looks (templates).
   const [sideTab, setSideTab] = useState<'photo' | 'edits' | 'looks'>('photo')
   useEffect(() => {
@@ -137,8 +122,6 @@ export default function App() {
       // Surface render warnings (rotated Lightroom crop, 8-bit Camera Raw output).
       const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit/.test(l)) : undefined
       if (warn) flash(warn)
-      // Now and then, after a finished export, a kind word.
-      if (s.state === 'done' && !warn && Date.now() - lastCheer.current > 10 * 60_000 && Math.random() < 0.35) showCheer()
     })
     const offUpd = api.onUpdateStatus((u) =>
       setUpdate((prev) => (u.state === 'error' ? (prev?.state === 'ready' ? prev : null) : { ...prev, ...u, version: u.version ?? prev?.version }))
@@ -2191,11 +2174,6 @@ export default function App() {
         />
       )}
       {toast && <div className="toast">{toast}</div>}
-      {cheer && (
-        <div className="cheer" role="status" onClick={() => setCheer(null)} title="Click to close">
-          <span className="cheer-heart">♥</span> {cheer}
-        </div>
-      )}
       {showSettings && settings && <SettingsDialog settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />}
     </div>
   )

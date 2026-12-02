@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { Project } from '@shared/projects'
+import { nextEncouragement } from '../encouragement'
 
 interface Props {
   projects: Project[]
@@ -25,6 +26,8 @@ const when = (iso: string): string => {
 export function ProjectsDialog({ projects, activeId, onOpen, onLocate, onAdd, onRename, onRemove, onClose }: Props) {
   const [editing, setEditing] = useState<string | null>(null)
   const [name, setName] = useState('')
+  // A kind word for Esther each time this opens. Click it for another.
+  const [note, setNote] = useState(nextEncouragement)
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal projects" onClick={(e) => e.stopPropagation()}>
@@ -34,6 +37,10 @@ export function ProjectsDialog({ projects, activeId, onOpen, onLocate, onAdd, on
             Add a folder…
           </button>
         </div>
+        <button className="projects-note" title="Another one" onClick={() => setNote(nextEncouragement())}>
+          <span className="projects-note-mark" aria-hidden>♥</span>
+          <span key={note} className="projects-note-text">{note}</span>
+        </button>
         {projects.length === 0 ? (
           <div className="projects-empty">
             <p>Each project is a folder of photos on this PC, like “Rubenfeld family shoot”.</p>
