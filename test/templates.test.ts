@@ -72,8 +72,9 @@ describe('preset formats', () => {
 }`
     const t = parseTemplateFile(lua, 'Portra 800.lrtemplate')
     expect(t.name).toBe('Portra 800')
-    expect(t.adjustments).toEqual({ blacks: -16, highlights: -64, vibrance: 18 })
-    expect(t.crs).toEqual({ CameraProfile: 'Adobe Standard', ConvertToGrayscale: 'False', SaturationAdjustmentGreen: '-30' })
+    // The colour mixer has sliders now, so it becomes an editable value instead of a pass-through.
+    expect(t.adjustments).toEqual({ blacks: -16, highlights: -64, vibrance: 18, satGreen: -30 })
+    expect(t.crs).toEqual({ CameraProfile: 'Adobe Standard', ConvertToGrayscale: 'False' })
   })
   it('keeps a colour table only together with its reference, and drops preset bookkeeping', () => {
     const xmp = `<x:xmpmeta><rdf:RDF><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
@@ -85,5 +86,17 @@ describe('preset formats', () => {
     expect(t.crs).toEqual({ RGBTable: '372D4CAFBEDE83926D8931F9B7E6248E', Table_372D4CAFBEDE83926D8931F9B7E6248E: 'a<b&c', GrainAmount: '11' })
     const orphan = parseTemplateFile(xmp.replace(/crs:Table_\w+="[^"]*"/, ''), 'f.xmp')
     expect(orphan.crs).toEqual({ GrainAmount: '11' })
+  })
+})
+
+describe('colour mixer and grading from older templates', () => {
+  it('moves colour settings from pass-through into sliders', async () => {
+    const { liftColorSettings } = await import('../src/shared/templates')
+    const { item, adjustments } = liftColorSettings(
+      { crs: { SaturationAdjustmentBlue: '+20', SplitToningShadowHue: '210', SplitToningShadowSaturation: '15', ColorGradeBlending: '70', GrainAmount: '10' } },
+      { exposure: 0.5 }
+    )
+    expect(adjustments).toEqual({ exposure: 0.5, satBlue: 20, gradeShadowHue: 210, gradeShadowSat: 15, gradeBlending: 20 })
+    expect(item.crs).toEqual({ GrainAmount: '10' })
   })
 })

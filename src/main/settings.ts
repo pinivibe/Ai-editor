@@ -86,3 +86,7 @@ export function getOpenAiKey(): string | null {
   const enc = loadSettings().openaiKeyEnc
   return enc ? decrypt(enc) : (process.env.OPENAI_API_KEY ?? null)
 }
+
+/** Encrypt / decrypt any other stored secret (e.g. the studio sign-in) the same way. */
+export const encryptSecret = encrypt
+export const decryptSecret = decrypt

@@ -2,7 +2,10 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StyleTemplate } from '../shared/templates'
 import type { Project } from '../shared/projects'
 import type { UsageSummary } from '../shared/usage'
-import type { Adjustments, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+import type { FixSuggestion } from '../shared/fixes'
+import type { Geometry } from '../shared/geometry'
+import type { StudioClient, StudioGallery, StudioLink, StudioStatus, SyncOptions, SyncProgress, SyncResult } from '../shared/studio'
+import type { Adjustments, AutoCorrectRequest, AutoCorrectResult, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
   hasApiKey: boolean
@@ -27,6 +30,26 @@ const api = {
   updateProject: (id: string, patch: { name?: string; lastPhoto?: string }): Promise<Project[]> => ipcRenderer.invoke('projects-update', id, patch),
   removeProject: (id: string): Promise<Project[]> => ipcRenderer.invoke('projects-remove', id),
   locateProject: (id: string): Promise<{ list: Project[]; project?: Project }> => ipcRenderer.invoke('projects-locate', id),
+  studioStatus: (): Promise<StudioStatus> => ipcRenderer.invoke('studio-status'),
+  studioSignIn: (email: string, password: string): Promise<StudioStatus> => ipcRenderer.invoke('studio-sign-in', email, password),
+  studioSignOut: (): Promise<StudioStatus> => ipcRenderer.invoke('studio-sign-out'),
+  studioGalleries: (): Promise<{ galleries: StudioGallery[]; clients: StudioClient[] }> => ipcRenderer.invoke('studio-galleries'),
+  studioCreateGallery: (g: {
+    title: string
+    clientId?: string
+    newClient?: { name: string; email?: string; phone?: string }
+  }): Promise<StudioGallery> => ipcRenderer.invoke('studio-create-gallery', g),
+  studioGetLink: (projectId: string): Promise<StudioLink | null> => ipcRenderer.invoke('studio-get-link', projectId),
+  studioSetLink: (projectId: string, g: StudioGallery | null): Promise<StudioLink | null> => ipcRenderer.invoke('studio-set-link', projectId, g),
+  studioSync: (projectId: string, folder: string, opts: SyncOptions): Promise<{ link: StudioLink; result: SyncResult }> =>
+    ipcRenderer.invoke('studio-sync', projectId, folder, opts),
+  onStudioProgress: (cb: (p: SyncProgress) => void) => {
+    const h = (_e: unknown, v: SyncProgress) => cb(v)
+    ipcRenderer.on('studio-progress', h)
+    return (): void => {
+      ipcRenderer.removeListener('studio-progress', h)
+    }
+  },
   listTemplates: (): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-list'),
   saveTemplate: (t: Omit<StyleTemplate, 'id' | 'createdAt'> & { id?: string }): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-save', t),
   deleteTemplate: (id: string): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-delete', id),
@@ -41,8 +64,7 @@ const api = {
   saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
     ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
   interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
-  autoCorrect: (previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> =>
-    ipcRenderer.invoke('auto-correct', previewJpeg, photoPath),
+  autoCorrect: (req: AutoCorrectRequest): Promise<AutoCorrectResult> => ipcRenderer.invoke('auto-correct', req),
   usageSummary: (): Promise<UsageSummary> => ipcRenderer.invoke('usage-summary'),
   setCulling: (marks: Array<{ key: string; mark: CullMark | null }>): Promise<void> => ipcRenderer.invoke('set-culling', marks),
   aiCull: (
@@ -56,6 +78,8 @@ const api = {
     photoPath?: string
   ): Promise<{ picks: Array<{ templateId: string; reason: string }>; custom: { name: string; adjustments: Partial<Adjustments>; explanation: string } }> =>
     ipcRenderer.invoke('suggest-look', previewJpeg, templates, photoPath),
+  suggestFixes: (previewJpeg: string, photoPath?: string, geometry?: Geometry): Promise<FixSuggestion[]> =>
+    ipcRenderer.invoke('suggest-fixes', previewJpeg, photoPath, geometry),
   createVirtualCopy: (key: string, edits: PhotoEdits): Promise<PhotoEntry> => ipcRenderer.invoke('create-virtual-copy', key, edits),
   removeVirtualCopy: (key: string): Promise<void> => ipcRenderer.invoke('remove-virtual-copy', key),
   paint: (req: PaintRequest): Promise<PaintResult> => ipcRenderer.invoke('paint', req),

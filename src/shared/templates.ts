@@ -3,7 +3,7 @@
 // (an AI Photo Editor template file or a Lightroom / Camera Raw .xmp preset).
 
 import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, clampAdjustments, type Adjustments } from './types'
-import { effectiveGlobal, parseCrs } from './xmp'
+import { COLOR_CRS, effectiveGlobal, parseCrs } from './xmp'
 
 export interface StyleTemplate {
   id: string
@@ -71,8 +71,27 @@ export function applyTemplate(
 const MANAGED = new Set([
   'Exposure2012', 'Contrast2012', 'Highlights2012', 'Shadows2012', 'Whites2012', 'Blacks2012', 'Clarity2012', 'Dehaze', 'Texture',
   'Vibrance', 'Saturation', 'ParametricHighlights', 'ParametricLights', 'ParametricDarks', 'ParametricShadows', 'Sharpness', 'LuminanceSmoothing', 'ColorNoiseReduction', 'Temperature', 'Tint', 'IncrementalTemperature', 'IncrementalTint', 'WhiteBalance', 'ProcessVersion',
-  'HasSettings', 'HasCrop', 'CropTop', 'CropLeft', 'CropBottom', 'CropRight', 'CropAngle', 'CropConstrainToWarp', 'AlreadyApplied'
+  'HasSettings', 'HasCrop', 'CropTop', 'CropLeft', 'CropBottom', 'CropRight', 'CropAngle', 'CropConstrainToWarp', 'AlreadyApplied',
+  ...COLOR_CRS.map(([, name]) => name)
 ])
+
+/**
+ * Colour mixer and colour grading used to be passed through as extra Camera Raw settings; they
+ * now have sliders. Moves them from `crs` into the slider values (a slider already set wins).
+ */
+export function liftColorSettings<T extends { crs?: Record<string, string> }>(item: T, adjustments: Partial<Adjustments>): { item: T; adjustments: Partial<Adjustments> } {
+  const crs = item.crs
+  if (!crs || !COLOR_CRS.some(([, n]) => n in crs)) return { item, adjustments }
+  const xml = COLOR_CRS.filter(([, n]) => n in crs)
+    .map(([, n]) => `crs:${n}="${String(crs[n]).replace(/"/g, '')}"`)
+    .join(' ')
+  const lifted = parseCrs(xml, { isRaw: false })
+  const next = { ...adjustments }
+  for (const [k, v] of Object.entries(lifted) as Array<[keyof Adjustments, number]>) if (!next[k]) next[k] = v
+  const rest = { ...crs }
+  for (const [, n] of COLOR_CRS) delete rest[n]
+  return { item: { ...item, crs: Object.keys(rest).length ? rest : undefined }, adjustments: clampAdjustments(next) }
+}
 const META = /^(PresetType|Cluster|UUID|Supports\w*|RequiresRGBTables|ShowIn\w*|CameraModelRestriction|Copyright|ContactInfo|Version|CompatibleVersion|Name|Group|Description|PresetName|SortName|RawFileName|Orientation)$/
 
 /** Keep only the look settings worth passing to Camera Raw (simple, safe values). */

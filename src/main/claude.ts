@@ -6,7 +6,9 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
-import { ADJUSTMENT_RANGES, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
+import type { Geometry } from '../shared/geometry'
+import { FIX_CATEGORIES, normalizeFixes, type FixSuggestion } from '../shared/fixes'
+import { ADJUSTMENT_RANGES, COLOR_BANDS, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult, type SelectionSpec, type AutoCorrectRequest, type AutoCorrectResult } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
 
@@ -30,10 +32,55 @@ const AdjustmentSchema = z.object({
   curveShadows: z.number().describe('Tone curve, darkest quarter of tones'),
   sharpening: z.number().describe('-40..110, added to the default sharpening. Eyes, hair, fabric detail: 20-50. Skin: leave 0 or slightly negative.'),
   noiseReduction: z.number().describe('0..100 luminance noise reduction, for grainy high-ISO or dark areas: 15-40.'),
-  colorNoise: z.number().describe('-25..75, added to the default colour noise reduction. Usually 0.')
+  colorNoise: z.number().describe('-25..75, added to the default colour noise reduction. Usually 0.'),
+  ...colorMixerFields(),
+  gradeShadowHue: z.number().describe('Colour grading, shadows wheel hue 0..360 (0 red, 40 orange, 60 yellow, 120 green, 180 cyan, 220 blue, 280 purple). Only used when its saturation is above 0.'),
+  gradeShadowSat: z.number().describe('Colour grading, shadows saturation 0..100. Subtle grades are 5-20.'),
+  gradeShadowLum: z.number().describe('Colour grading, shadows luminance -100..100. Usually 0.'),
+  gradeMidHue: z.number().describe('Colour grading, midtones hue 0..360'),
+  gradeMidSat: z.number().describe('Colour grading, midtones saturation 0..100'),
+  gradeMidLum: z.number().describe('Colour grading, midtones luminance -100..100'),
+  gradeHighHue: z.number().describe('Colour grading, highlights hue 0..360'),
+  gradeHighSat: z.number().describe('Colour grading, highlights saturation 0..100'),
+  gradeHighLum: z.number().describe('Colour grading, highlights luminance -100..100'),
+  gradeGlobalHue: z.number().describe('Colour grading, global hue 0..360'),
+  gradeGlobalSat: z.number().describe('Colour grading, global saturation 0..100'),
+  gradeGlobalLum: z.number().describe('Colour grading, global luminance -100..100'),
+  gradeBlending: z.number().describe('Colour grading blending, -50..50 relative to the default. Usually 0.'),
+  gradeBalance: z.number().describe('Colour grading balance -100 (favour shadows) .. 100 (favour highlights). Usually 0.')
 })
 
+const SelectionSchema = z
+  .object({
+    kind: z
+      .enum(['clicked', 'object', 'people', 'background', 'zone'])
+      .describe(
+        'Which area a LOCAL edit (or a "remove") applies to. clicked = keep the region the click selected, as shown in the highlighted image (only when it already matches what the photographer means). object = the whole clicked thing, re-found with include/exclude points (use when the click only got part of it, e.g. just a shirt when they mean the person, or got too much). people = every person / main subject at include_points, whole bodies including hair. background = everything EXCEPT the people / subjects at include_points ("brighten the background", "darken behind her"). zone = one surface or zone of the scene, like the sky, water, grass or a wall, grown from the click and limited by box.'
+      ),
+    include_points: z
+      .array(z.array(z.number()))
+      .describe(
+        'Points [x, y] (fractions 0-1 of width/height). object: 1-4 extra points on parts of the thing the click missed. people / background: 5-10 points per person or subject spread over all of it (hair, face, torso, both arms, hands, legs, feet, anything held). Empty for clicked and zone.'
+      ),
+    exclude_points: z
+      .array(z.array(z.number()))
+      .describe('Points [x, y] on things that must NOT be selected (a nearby person, an object that got picked up by mistake). Usually empty.'),
+    box: z.array(z.number()).describe('For zone: [left, top, right, bottom] fractions around the whole zone (the full sky down to the horizon). Empty otherwise.')
+  })
+  .describe('The area the edit applies to. Ignored for scope "global" and for generative "paint" (which has its own target).')
+/** Colour mixer (HSL) sliders, one per colour band. */
+function colorMixerFields(): Record<string, z.ZodNumber> {
+  const out: Record<string, z.ZodNumber> = {}
+  for (const b of COLOR_BANDS) {
+    out[`hue${b}`] = z.number().describe(`Colour mixer hue of ${b.toLowerCase()}s, -100..100 (moves toward the neighbouring colour)`)
+    out[`sat${b}`] = z.number().describe(`Colour mixer saturation of ${b.toLowerCase()}s, -100..100`)
+    out[`lum${b}`] = z.number().describe(`Colour mixer luminance of ${b.toLowerCase()}s, -100..100`)
+  }
+  return out
+}
+
 const ResultSchema = z.object({
+  selection: SelectionSchema,
   scope: z.enum(['local', 'global']).describe('local = only the selected region around the pin; global = whole photo'),
   adjustments: AdjustmentSchema.describe(
     'The FULL set of values for this pin (not a delta from the previous turn). Use 0 for anything that should not change.'
@@ -91,8 +138,12 @@ How to decide:
 - Look at the clicked point (marked with a red ring) and, when provided, the highlighted mask image showing the region that point selected.
 - Use scope "local" when the comment is about that thing ("this sky", "her face", "the shadows under the bridge"). Use "global" when it is about the whole photo ("make it warmer overall", "the whole image is too dark").
 - Make the change the photographer asked for clearly visible at a glance, while keeping it natural and professional. Match the strength of the words: "a touch" is small, "too dark" or "make it pop" is a clear move. Typical ranges: exposure 0.3-1.5 stops, other sliders 15-60. Combine sliders the way a retoucher would (e.g. brighter face = exposure + shadows + a little clarity).
-- Ranges: exposure -5..5; every other slider -100..100.
+- Ranges: exposure -5..5; colour grading hues 0..360 and saturations 0..100; every other slider -100..100.
+- For one colour ("bluer sky", "less orange skin", "greener grass", "make the red dress pop") use the colour mixer (hue / sat / lum of that colour band); for a mood or tint in the shadows / highlights ("teal shadows", "warm highlights", "cinematic") use colour grading. Combine with the basic sliders when needed.
 - On follow-ups like "a bit less" or "more", return the full new values for this pin, adjusted from the previous values shown.
+- Selection (masking) for local edits and removals: look at the highlighted image of what the click selected and decide if it is really the area the photographer means. A click often catches only part of a thing (a shirt instead of the person, one cloud instead of the sky, one tree instead of the background). Then set "selection" to the area they mean: the whole person ("object" or "people"), everything behind the people ("background"), or the whole sky / water / lawn ("zone" with a box). If the click's region is right, use "clicked". The selection is computed with a segmentation model from your points, so place points ON the thing (well inside it, not on its edge).
+  - Photographer says the mask / selection is wrong ("it also brightened her face", "include the hair", "only the sky, not the trees"): fix the selection (exclude_points on what must stay out, include_points on what's missing), keep the same slider values.
+  - Edits about the sky, background or a surface must never spill onto people: when people are near, use "background" or "zone", not a bigger circle.
 - If the request adds, removes or replaces something, set needs_generative true and fill in "generative". The change becomes its own layer at full resolution and touches nothing outside its area.
   - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
   - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
@@ -106,24 +157,29 @@ How to decide:
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
 - Keep the explanation short and concrete, like a colleague: "Pulled the sky down 0.6 stop and added a little dehaze so the clouds hold detail."`
 
-const AUTO_SYSTEM = `You are a senior colourist and retoucher doing the first, neutral colour correction of a photograph, the way a top Lightroom / Camera Raw editor would before any creative look is applied. You see the photo exactly as it came out of the camera (no adjustments applied) and you set the whole-photo sliders.
+const AUTO_SYSTEM = `You are a senior colourist doing the base colour correction of a photograph, the way a top Lightroom / Camera Raw retoucher works before any creative look: white balance, exposure, tonal range, colour, skin.
 
-Goals, in order:
-1. White balance: neutral greys and whites, believable light. Keep the mood of the light (golden hour stays warm, blue hour stays cool, candlelight stays warm), only remove colour casts the eye would not see in person (green fluorescent, blue shade, orange tungsten that is too strong). Temperature and tint are relative shifts, usually within -30..+30.
-2. Skin tones: natural, healthy and consistent; no orange, grey, magenta or green skin. If there are people, skin wins over everything else when setting white balance.
-3. Exposure: the subject correctly exposed, midtones open, nothing important crushed or blown. Usually -1..+1 stop.
-4. Tonal range: recover highlight detail (highlights negative) and open shadows (shadows positive) only as much as the photo needs; set whites and blacks so the histogram fills the range without clipping. Keep it natural: no HDR look, no grey haze.
-5. Contrast and presence: modest contrast (-15..+25), clarity and texture usually 0..+15, dehaze only for real haze (0..+20).
-6. Colour: natural, clean colour. Prefer vibrance over saturation; saturation usually -5..+5, vibrance 0..+25. Never neon, never muddy.
+You get three things:
+1. The photo exactly as shot (no adjustments).
+2. The same photo after the editor's measured auto correction, with the slider values it used. Those values were solved from the pixels: white balance from the near-neutral greys, exposure from the photo's key, whites and blacks so the histogram fills the range without clipping. Treat them as an accurate starting point, not a guess.
+3. The measurements (brightness percentiles, clipping, colour cast of the neutrals, colourfulness, haze, skin hue and saturation).
 
-Rules:
-- A correction, not a style: someone should look at the result and think it is simply a well-shot photo.
-- If a slider is already right, leave it at 0. Small, precise moves beat big ones.
-- Never ask for anything generative; only the sliders.
-- Explanation: one short sentence for the photographer, in plain words, saying what you corrected (e.g. "Removed the green cast, lifted the shadows and brought back the sky").`
+Your job: return the final whole-photo slider values, refining the measured correction with the judgement a machine doesn't have.
+- White balance: keep the measured values unless the scene needs judgement. Keep the mood of the light (golden hour and candlelight stay warm, blue hour stays cool, sunset skies keep their colour); remove casts the eye would not see in person (green fluorescent, blue open shade on skin, orange tungsten that is too strong). If the near-neutral pixels are actually coloured things (a beige wall, sand, a red brick street), the measurement is fooled: correct by eye instead. Skin decides when there are people.
+- Skin: natural, healthy and consistent with the person's real complexion, never orange, grey, magenta, green or over-saturated. Use the colour mixer's orange (and red) hue / saturation / luminance for fine skin control (e.g. satOrange -5..-15 for ruddy or orange skin, lumOrange +5..+15 to brighten skin), never a global shift that ruins the rest.
+- Exposure and tones: the subject correctly exposed, faces bright and open. Low-key and high-key scenes keep their character. No HDR look, no grey haze, nothing important crushed or blown.
+- Colour: clean, natural and rich. Prefer vibrance over saturation. Use the colour mixer like a pro: e.g. tame neon greens (satGreen -10, hueGreen toward yellow for foliage), deepen a pale sky (satBlue +, lumBlue -), keep reds from bleeding. Small, purposeful moves.
+- Colour grading: at most a very subtle polish (saturation under 10), or none. This is a correction, not a style.
+- Presence: texture / clarity 0..+15, dehaze only for real haze.
+- Ranges: exposure -5..5; colour grading hues 0..360 and saturations 0..100; everything else -100..100. Return every slider; 0 for ones you don't use.
+
+Also mark where people's skin is: a box around each visible face (and large areas of bare skin such as arms or legs if clearly visible), as [left, top, right, bottom] fractions of the photo. Empty when there are no people. The editor uses these boxes to measure skin and keep it within the natural range.
+
+Explanation: one short plain sentence for the photographer saying what you corrected (e.g. "Removed the green cast, opened up her face and calmed the orange in the skin").`
 
 const AutoSchema = z.object({
   adjustments: AdjustmentSchema,
+  skin_boxes: z.array(z.array(z.number())).describe('Boxes [left, top, right, bottom] (fractions 0-1) around each face / large area of bare skin. Empty if no people.'),
   explanation: z.string()
 })
 
@@ -182,7 +238,46 @@ const CullSchema = z.object({
   )
 })
 
-export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
+const FIXES_SYSTEM = `You are a senior photo editor and retoucher reviewing one photo for a working photographer (families, portraits, events). List what you would fix to make it a finished, professional image, the way a top Lightroom / Photoshop editor would, best first.
+
+Look at everything:
+- Colour: white balance casts, skin tones, muddy or neon colour.
+- Light: exposure, blown highlights, blocked shadows, flat or harsh contrast, haze.
+- Crop: a crooked horizon or verticals, a distracting edge, weak framing.
+- Retouch: tonal retouching of the subject (brighten the eyes, lift the face out of shadow, soften harsh light on skin, even out redness).
+- Remove: distractions (litter, a sign, a pole growing out of a head, a bright spot, sensor dust, a stray object at the edge, a stranger in the background).
+- Detail: sharpening, noise in dark or high-ISO areas.
+
+How each item is applied (field "apply"):
+- "whole-photo": slider values for the whole photo in "adjustments" (Lightroom units: exposure -5..5 stops, everything else -100..100; 0 = no change). Each whole-photo item is its own separate edit stacked on the others, so give only the sliders for THAT item (white balance item: temperature/tint; shadows item: shadows/blacks...). Never repeat the same slider in two items.
+- "area": a fix for one spot or thing. "point" is [x, y] (fractions 0-1 from the top-left) placed squarely ON that thing, and "instruction" is the short comment the photographer would type after clicking there, e.g. "brighten her eyes a little", "remove this bottle", "darken this bright patch of sky". Another AI carries it out on exactly what the click selects.
+- "crop": "crop" holds angle (degrees, positive = clockwise, usually within ±5) and the crop as left/top/right/bottom fractions (0-1) of the straightened photo. At most one crop item. Only suggest it when the photo clearly needs it.
+
+Rules:
+- Only real problems you can see. Natural and professional: no HDR look, no creative grade (that is a separate feature).
+- People are never changed: never suggest adding, removing or reshaping anything on the main subjects (faces, bodies, expressions, hair, clothing). Retouching on people is light and colour only. Removing a whole person is only for a stranger clearly in the background, never someone who is part of the photo.
+- Removals are only for things that are clearly distracting and small enough to fill believably.
+- Usually 3-8 items, fewer when the photo is already good (an empty list is fine for a finished photo).
+- "title": a few plain words ("Warm up the white balance", "Remove the bottle on the table"). "why": one short sentence on what you see.
+- "point" is required for every item; for whole-photo and crop items put it where the problem shows most.
+- Fill unused fields with neutral values: adjustments all 0 when not whole-photo, instruction "" when not area, crop null when not crop.`
+
+const FixSchema = z.object({
+  fixes: z.array(
+    z.object({
+      category: z.enum(FIX_CATEGORIES),
+      title: z.string(),
+      why: z.string(),
+      apply: z.enum(['whole-photo', 'area', 'crop']),
+      point: z.array(z.number()).describe('[x, y], fractions 0-1 from the top-left'),
+      adjustments: AdjustmentSchema,
+      instruction: z.string(),
+      crop: z.object({ angle: z.number(), left: z.number(), top: z.number(), right: z.number(), bottom: z.number() }).nullable()
+    })
+  )
+})
+
+export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling' | 'fixes', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
 
 export class ClaudeInterpreter {
   private client: Anthropic | null = null
@@ -240,6 +335,43 @@ export class ClaudeInterpreter {
     }
   }
 
+  /** What should be fixed in this photo: colour, light, crop, retouching, distractions to remove (Sonnet). */
+  async suggestFixes(previewJpeg: string, photoPath?: string, geometry?: Geometry): Promise<FixSuggestion[]> {
+    const client = this.ensureClient()
+    const response = await client.beta.messages.parse({
+      model: SONNET_MODEL,
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'medium', format: zodOutputFormat(FixSchema) },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: FIXES_SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'The photo as it looks now (any edits already made are applied):' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
+            {
+              type: 'text',
+              text: `${
+                geometry
+                  ? `The photographer already cropped${Math.abs(geometry.angle) >= 0.05 ? ` and straightened it by ${geometry.angle.toFixed(1)}°` : ''}: the dark area outside the frame is cut off, and the horizon is judged after that rotation. Ignore anything in the dark area. Only suggest a crop if the current one clearly needs changing; a crop you suggest replaces theirs and is given relative to the whole photo (left ${geometry.crop.left.toFixed(3)}, top ${geometry.crop.top.toFixed(3)}, right ${geometry.crop.right.toFixed(3)}, bottom ${geometry.crop.bottom.toFixed(3)}, angle ${geometry.angle.toFixed(1)} now). `
+                  : ''
+              }What should be fixed? List the fixes, best first.`
+            }
+          ]
+        }
+      ]
+    })
+    this.onUsage('fixes', response.model ?? SONNET_MODEL, response.usage, photoPath)
+    if (response.stop_reason === 'refusal') throw new Error('Claude declined to review this photo.')
+    const parsed = response.parsed_output
+    if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
+    let n = 0
+    return normalizeFixes(parsed.fixes, () => `fix-${Date.now().toString(36)}-${n++}`)
+  }
+
   /** Rates a batch of photos (small previews, same order as given) with stars, a flag and a short reason (Sonnet). */
   async cull(previews: CullInput[], bursts: number[][] = []): Promise<Array<CullResult | null>> {
     const client = this.ensureClient()
@@ -275,10 +407,26 @@ export class ClaudeInterpreter {
     return out
   }
 
-  /** A neutral, natural colour correction of the whole photo, as slider values. */
-  async autoCorrect(previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> {
+  /**
+   * The colourist pass of auto colour: looks at the photo as shot and after the measured
+   * correction, and returns refined whole-photo slider values plus where the skin is.
+   */
+  async autoCorrect(req: AutoCorrectRequest): Promise<AutoCorrectResult> {
     const client = this.ensureClient()
     const model = this.getModel() || DEFAULT_MODEL
+    const b64 = (dataUrl: string) => dataUrl.replace(/^data:image\/\w+;base64,/, '')
+    const content: Anthropic.Beta.BetaContentBlockParam[] = [
+      { type: 'text', text: 'The photo as shot, with no adjustments:' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64(req.asShotJpeg) } }
+    ]
+    if (req.measuredJpeg && req.measured) {
+      content.push(
+        { type: 'text', text: `After the measured auto correction, which used these sliders: ${JSON.stringify(req.measured)}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64(req.measuredJpeg) } }
+      )
+    }
+    if (req.measurements) content.push({ type: 'text', text: `Measurements of the photo as shot:\n${req.measurements}` })
+    content.push({ type: 'text', text: 'Return the final whole-photo slider values and the skin boxes.' })
     const response = await client.beta.messages.parse({
       model,
       max_tokens: 16000,
@@ -287,22 +435,19 @@ export class ClaudeInterpreter {
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
       system: AUTO_SYSTEM,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'The photo as shot, with no adjustments:' },
-            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
-            { type: 'text', text: 'Colour-correct it. Return the whole-photo slider values.' }
-          ]
-        }
-      ]
+      messages: [{ role: 'user', content }]
     })
-    this.onUsage('auto-colour', response.model ?? model, response.usage, photoPath)
+    this.onUsage('auto-colour', response.model ?? model, response.usage, req.photoPath)
     if (response.stop_reason === 'refusal') throw new Error('Claude declined to correct this photo.')
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
-    return { adjustments: clampAdjustments(parsed.adjustments), explanation: parsed.explanation }
+    const adjustments = clampAdjustments(parsed.adjustments as Partial<Adjustments>)
+    for (const k of Object.keys(adjustments) as Array<keyof Adjustments>) if (!adjustments[k]) delete adjustments[k]
+    return {
+      adjustments,
+      explanation: parsed.explanation,
+      skinBoxes: parsed.skin_boxes.map((b) => validBox(b)).filter((b): b is [number, number, number, number] => !!b).slice(0, 12)
+    }
   }
 
   async interpret(req: InterpretRequest): Promise<InterpretResult> {
@@ -318,6 +463,12 @@ export class ClaudeInterpreter {
 
     const context = [
       `Pin position: x=${(pin.x * 100).toFixed(1)}%, y=${(pin.y * 100).toFixed(1)}% from the top-left.`,
+      pin.painted
+        ? 'The photographer PAINTED the area to change with a brush (the red area in the second image): it is exactly the area meant, and it is final. Use selection "clicked", scope "local", never widen or move it. For generative edits, change only that painted area: leave every face, person and anything outside it exactly as it is (unless the painted area itself covers them and the request is about them).'
+        : '',
+      req.selectionCoverage !== undefined
+        ? `The current selection covers ${Math.round(req.selectionCoverage * 100)}% of the photo${pin.selection ? ` (made as: ${pin.selection.kind})` : ' (made from the click alone)'}.${pin.maskEdited ? ' The photographer has since corrected it by hand: use selection "clicked" unless this comment asks to change the selected area.' : ''}`
+        : '',
       `Current global sliders (already applied to the photo you see, along with any other pins; this pin's own previous values are not applied in the image): ${JSON.stringify(req.global)}`,
       pin.thread.length > 1 ? `Previous values for this pin (scope ${pin.scope}): ${JSON.stringify(pin.adjustments)}` : '',
       pin.gen
@@ -335,7 +486,7 @@ export class ClaudeInterpreter {
     ]
     if (req.maskOverlayJpeg) {
       content.push(
-        { type: 'text', text: 'The region the click selected (highlighted, everything else dimmed):' },
+        { type: 'text', text: 'The current selection for this pin (highlighted, everything else dimmed):' },
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64(req.maskOverlayJpeg) } }
       )
     }
@@ -366,7 +517,18 @@ export class ClaudeInterpreter {
     for (const k of Object.keys(adjustments) as Array<keyof typeof ADJUSTMENT_RANGES>) {
       if (!adjustments[k]) delete adjustments[k]
     }
+    const pts = (a: number[][] | undefined, max: number): Array<[number, number]> =>
+      (a ?? [])
+        .filter((p) => p.length === 2 && p.every((v) => Number.isFinite(v)))
+        .map((p) => [Math.min(1, Math.max(0, p[0])), Math.min(1, Math.max(0, p[1]))] as [number, number])
+        .slice(0, max)
+    const sel = parsed.selection
+    const selection: SelectionSpec | undefined =
+      sel && sel.kind !== 'clicked'
+        ? { kind: sel.kind, include: pts(sel.include_points, 40), exclude: pts(sel.exclude_points, 20), box: validBox(sel.box) }
+        : undefined
     return {
+      selection: selection && (selection.kind === 'zone' || selection.kind === 'object' || selection.include.length) ? selection : undefined,
       scope: parsed.scope,
       adjustments,
       explanation: parsed.explanation,

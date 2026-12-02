@@ -19,7 +19,8 @@ const KIND_LABEL: Record<string, string> = {
   'auto-colour': 'Auto colour',
   image: 'Image AI edits',
   preset: 'Suggested looks',
-  culling: 'AI culling'
+  culling: 'AI culling',
+  fixes: 'Suggested fixes'
 }
 const money = (n: number) => (n < 0.01 && n > 0 ? '<$0.01' : '$' + n.toFixed(2))
 const monthName = (ym: string) => new Date(ym + '-15').toLocaleDateString(undefined, { month: 'long', year: 'numeric' })

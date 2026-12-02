@@ -111,3 +111,25 @@ describe('mergeXmp removals', () => {
     expect(out).toContain('crs:Exposure2012="1"')
   })
 })
+
+describe('colour mixer and colour grading in Camera Raw', () => {
+  it('writes and reads back the colour mixer and grading settings', () => {
+    const a = { ...ZERO_ADJUSTMENTS, satOrange: -12, hueGreen: 20, lumBlue: -15, gradeShadowHue: 210, gradeShadowSat: 12, gradeHighHue: 45, gradeHighSat: 8, gradeBlending: 10, gradeBalance: -20 }
+    const s = toCrsSettings(a, { isRaw: false })
+    expect(s.SaturationAdjustmentOrange).toBe('-12')
+    expect(s.HueAdjustmentGreen).toBe('+20')
+    expect(s.LuminanceAdjustmentBlue).toBe('-15')
+    expect(s.SplitToningShadowHue).toBe('210')
+    expect(s.SplitToningShadowSaturation).toBe('12')
+    expect(s.SplitToningHighlightHue).toBe('45')
+    expect(s.ColorGradeBlending).toBe('60')
+    expect(s.SplitToningBalance).toBe('-20')
+    const back = parseCrs(buildXmp(s), { isRaw: false })
+    for (const k of ['satOrange', 'hueGreen', 'lumBlue', 'gradeShadowHue', 'gradeShadowSat', 'gradeBlending', 'gradeBalance'] as const) expect(back[k]).toBe(a[k])
+  })
+  it('a pin grading a zone uses its own hue instead of adding angles', () => {
+    const base = { ...ZERO_ADJUSTMENTS, gradeShadowHue: 200, gradeShadowSat: 10 }
+    expect(stackAdjustments(base, { gradeShadowHue: 30, gradeShadowSat: 5 }).gradeShadowHue).toBe(30)
+    expect(stackAdjustments(base, { exposure: 0.3 }).gradeShadowHue).toBe(200)
+  })
+})
