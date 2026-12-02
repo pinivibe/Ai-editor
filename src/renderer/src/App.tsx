@@ -1380,15 +1380,10 @@ export default function App() {
 
   // ---------- zoom (100% and closer) and side-by-side compare ----------
 
-  /** Null: the normal editing view. Otherwise the close-up view, at `zoom` (null = fit). */
+  /** How far the photo is zoomed in (null, or a null zoom, fits it). Shared with compare. */
   const [zoom, setZoom] = useState<ZoomState | null>(null)
-  /** The pinch that opened the close-up view, so it carries on zooming from there. */
-  const [zoomGesture, setZoomGesture] = useState<{ fx: number; fy: number; deltaY: number } | null>(null)
-  const zoomWasOpen = useRef(false)
-  useEffect(() => {
-    zoomWasOpen.current = !!zoom
-    if (!zoom) setZoomGesture(null)
-  }, [zoom])
+  /** Zoomed in past fitting the photo (any tool still works; Esc or Z fits it again). */
+  const zoomedIn = !!zoom && zoom.zoom != null
   // Ctrl+wheel and touchpad pinches zoom photos, never the whole window.
   useEffect(() => {
     const stop = (e: WheelEvent) => {
@@ -1475,7 +1470,7 @@ export default function App() {
     return `${id}:${maskVersion}`
   }
   // The close-up needs each photo's full-size preview, its edits and masks.
-  const detailPaths = compare ?? (zoom && loaded ? [loaded.path] : [])
+  const detailPaths = compare ?? (zoomedIn && loaded ? [loaded.path] : [])
   const detailPathsKey = detailPaths.join('\n')
   useEffect(() => {
     let cancelled = false
@@ -2694,7 +2689,7 @@ export default function App() {
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
       if (plain && (e.key === 'z' || e.key === 'Z') && current && !compare) {
-        setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))
+        setZoom((z) => (z && z.zoom != null ? null : { zoom: 1, cx: 0.5, cy: 0.5, aroundMouse: true }))
         return
       }
       if (plain && (e.key === 'c' || e.key === 'C') && current) {
@@ -2707,19 +2702,19 @@ export default function App() {
         activatePane(Math.max(0, Math.min(compare.length - 1, comparePane + (e.key === 'ArrowRight' ? 1 : -1))))
         return
       }
-      if (e.key === 'Escape' && paintSel && !compare && !zoom) {
+      if (e.key === 'Escape' && paintSel && !compare) {
         togglePaintSel(false)
         return
       }
-      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare && !zoom) {
+      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare) {
         togglePaintSel(!paintSel)
         return
       }
-      if (e.key === 'Escape' && retouch && !compare && !zoom) {
+      if (e.key === 'Escape' && retouch && !compare) {
         setRetouch(null)
         return
       }
-      if (e.key === 'Escape' && (compare || zoom)) {
+      if (e.key === 'Escape' && (compare || zoomedIn)) {
         if (compare) setCompare(null)
         else setZoom(null)
         return
@@ -2880,12 +2875,12 @@ export default function App() {
           {current && (
             <div className="tb-group" role="group" aria-label="View">
               <button
-                className={`tb-icon ${zoom && !compare ? 'active' : ''}`}
-                onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
+                className={`tb-icon ${zoomedIn && !compare ? 'active' : ''}`}
+                onClick={() => setZoom((z) => (z && z.zoom != null ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
                 disabled={!ready || !!compare}
-                title={zoom && !compare ? 'Back to editing (Z)' : 'Zoom to 100% to check sharpness, noise and detail (Z)'}
+                title={zoomedIn && !compare ? 'Fit photo (Z)' : 'Zoom to 100% to check sharpness, noise and detail (Z). You can keep editing while zoomed in.'}
                 aria-label="Zoom 100%"
-                aria-pressed={!!zoom && !compare}
+                aria-pressed={zoomedIn && !compare}
               >
                 <Icon name="zoom" />
               </button>
@@ -3077,7 +3072,7 @@ export default function App() {
           )}
         </aside>
 
-        <section className={(retouch || paintSel) && !zoom && !compare ? "center retouching" : "center"}>
+        <section className={(retouch || paintSel) && !compare ? "center retouching" : "center"}>
           {current && !compare && (
             <div className="tool-strip" role="toolbar" aria-label="Tools">
               <div className="tool-group">
@@ -3086,7 +3081,7 @@ export default function App() {
                   <button
                     className={paintSel ? 'active' : ''}
                     onClick={() => togglePaintSel(!paintSel)}
-                    disabled={!ready || !!zoom}
+                    disabled={!ready}
                     title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted."
                   >
                     <Icon name="brush" size={14} />
@@ -3119,7 +3114,7 @@ export default function App() {
                       key={t}
                       className={retouch === t ? 'active' : ''}
                       onClick={() => setRetouch(retouch === t ? null : t)}
-                      disabled={!ready || !!zoom}
+                      disabled={!ready}
                       title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}
                     >
                       {RETOUCH_LABEL[t]}
@@ -3144,8 +3139,6 @@ export default function App() {
                   )
                 ) : paintSel ? (
                   'Paint the area · Esc to stop'
-                ) : zoom ? (
-                  'Zoom back out to use the tools'
                 ) : (
                   'Click the photo to comment on any spot'
                 )}
@@ -3199,26 +3192,7 @@ export default function App() {
               })}
             </div>
           )}
-          {!compare && zoom && current && loaded && edits && loaded.path === current.path && fullDims[current.path] && (
-            <DetailView
-              key={current.path}
-              fullW={fullDims[current.path].w}
-              fullH={fullDims[current.path].h}
-              view={zoom}
-              onView={(v) => {
-                setZoomGesture(null)
-                setZoom(v)
-              }}
-              render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
-              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}:${previewLook?.path === current.path ? previewLook.t.id : ''}`}
-              placeholder={showOriginal ? loaded.base : edits.points.some((p) => p.enabled && p.gen?.status === 'ready') ? null : rendered}
-              animateIn={!zoomWasOpen.current}
-              startGesture={zoomGesture}
-              onPinchOutAtFit={() => setZoom(null)}
-              label="Click to zoom in or out · drag to move · Ctrl+scroll to zoom · Z to go back"
-            />
-          )}
-          {!compare && !zoom && current && loaded && edits && loaded.path === current.path && (
+          {!compare && current && loaded && edits && loaded.path === current.path && (
             <Viewer
               width={loaded.canvas.width}
               height={loaded.canvas.height}
@@ -3263,14 +3237,15 @@ export default function App() {
               }}
               onSubmitDraft={onSubmitDraft}
               onCancelDraft={() => setDraft(null)}
-              onZoomGesture={(fx, fy, deltaY) => {
-                setDraft(null)
-                setZoomGesture({ fx, fy, deltaY })
-                setZoom({ zoom: null, cx: 0.5, cy: 0.5 })
-              }}
+              fullW={fullDims[loaded.path]?.w ?? loaded.info.fullWidth}
+              fullH={fullDims[loaded.path]?.h ?? loaded.info.fullHeight}
+              view={zoom}
+              onView={setZoom}
+              renderRegion={(u0, v0, u1, v1, w, h) => renderDetail(loaded.path, showOriginal, u0, v0, u1, v1, w, h)}
+              renderKey={`${loaded.path}:${editKey(loaded.path)}:${showOriginal}:${previewLook?.path === loaded.path ? previewLook.t.id : ""}`}
             />
           )}
-          {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
+          {!compare && current && (!loaded || loaded.path !== current.path) && !loadError && (
             <div className="empty">
               <span className="spinner" /> Opening {current.name}…
             </div>
@@ -3282,7 +3257,7 @@ export default function App() {
           )}
           {current && loaded?.path === current.path && onWindows && !compare && !showOriginal && (
             <button
-              className={`true-color-chip ${zoom ? 'fast' : trueState.s}`}
+              className={`true-color-chip ${zoomedIn ? 'fast' : trueState.s}`}
               onClick={() => {
                 if (trueState.s === 'error') {
                   psDownUntil.current = 0
@@ -3290,7 +3265,7 @@ export default function App() {
                 } else setTrueOn(!trueOn)
               }}
               title={
-                zoom
+                zoomedIn
                   ? 'Close-ups use the fast preview. Zoom back out to see the true colours from Photoshop.'
                   : trueState.s === 'error'
                     ? `Photoshop couldn't render the true colours: ${trueState.msg ?? ''} Click to try again.`
@@ -3300,7 +3275,7 @@ export default function App() {
               }
             >
               <span className="dot" />
-              {zoom || previewLook?.path === current.path
+              {zoomedIn || previewLook?.path === current.path
                 ? 'Fast preview'
                 : trueState.s === 'shown'
                   ? 'True colour'
@@ -3322,7 +3297,7 @@ export default function App() {
               </span>
             </div>
           )}
-          {current && !compare && !zoom && (
+          {current && !compare && !zoomedIn && (
             <div className="caption">
               {current.name} · {index + 1} of {photos.length}
               {loaded?.info.fullWidth ? ` · ${loaded.info.fullWidth}×${loaded.info.fullHeight}` : ''}
