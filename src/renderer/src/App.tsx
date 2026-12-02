@@ -30,6 +30,7 @@ import { nextEncouragement } from './encouragement'
 import { ProjectsDialog } from './components/ProjectsDialog'
 import type { Project } from '@shared/projects'
 import type { CullFlag, CullMark } from '@shared/types'
+import { autoColorPhoto } from './autoColorRun'
 import { emptyHistory, normalizeRestored, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
 import { adjustGenImage, areaMask, backgroundMask, boxAreaMask, compositePaint, maskCoverage, regionMask, growMask, patchLayers, preparePaintCrop, type PaintOverlay } from './generative'
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
@@ -191,11 +192,12 @@ export default function App() {
 
   /** The one way edits change: updates memory, records undo, marks dirty and autosaves. */
   const mutate = useCallback(
-    (path: string, fn: (e: PhotoEdits) => PhotoEdits) => {
+    (path: string, fn: (e: PhotoEdits) => PhotoEdits, opts?: { fold?: boolean }) => {
       const prev = editsByPath.current.get(path) ?? emptyEdits()
       const next = { ...fn(prev), updatedAt: now() }
       const h = historyByPath.current.get(path) ?? emptyHistory()
-      const h2 = recordHistory(h, prev, Date.now())
+      // `fold`: a result that finishes a step already recorded (one undo for the whole step).
+      const h2 = opts?.fold ? h : recordHistory(h, prev, Date.now())
       if (h2 !== h) {
         historyByPath.current.set(path, h2)
         if (h.past.length !== h2.past.length || h.future.length !== h2.future.length) setHistoryTick((t) => t + 1)
@@ -751,32 +753,88 @@ export default function App() {
   )
 
   // ---------- auto colour correction ----------
-  // Claude looks at the photo as shot and sets the whole-photo sliders for a neutral, natural
-  // correction. Point edits are kept; the sliders stay editable and autosave like any change.
+  // One click: the photo is measured and corrected at once (white balance from its greys,
+  // exposure, tones, skin), then Claude refines it like a colourist when an API key is set.
+  // The result is ordinary whole-photo sliders (look and point edits stay), one undo step.
   const [autoBusy, setAutoBusy] = useState(false)
   const autoColor = useCallback(async () => {
     const ctx = loaded
     if (!ctx || autoBusy) return
     setAutoBusy(true)
+    const path = ctx.path
+    const epoch = epochOf(path)
+    let applied: Adjustments | null = null
+    const apply = (adj: Partial<Adjustments>, fold: boolean) => {
+      const global = { ...emptyEdits().global, ...adj }
+      mutate(path, (e) => ({ ...e, global }), { fold })
+      applied = global
+    }
     try {
-      const W = ctx.canvas.width
-      const H = ctx.canvas.height
-      const c = document.createElement('canvas')
-      c.width = W
-      c.height = H
-      c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
-      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), ctx.path)
-      setShowOriginal(false)
-      bumpQuality()
-      mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
-      if (currentPath.current !== ctx.path && autoExportRef.current) exportPhotoRef.current(ctx.path, true).catch(() => undefined)
-      flash(res.explanation || 'Colour corrected.')
+      const out = await autoColorPhoto(ctx.base, path, !!settings?.hasApiKey, (adj, text) => {
+        setShowOriginal(false)
+        bumpQuality()
+        apply(adj, false)
+        if (settings?.hasApiKey) flash(`${text} Claude is refining it…`)
+      })
+      // Only replace the measured result if nothing was changed in the meantime.
+      if (out.refined && epochOf(path) === epoch && editsByPath.current.get(path)?.global === applied) apply(out.adjustments, true)
+      else if (out.refined) {
+        flash('Claude’s refinement arrived after you changed the photo, so your changes were kept.')
+        return
+      }
+      if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
+      flash(out.explanation)
     } catch (err) {
       flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
     } finally {
       setAutoBusy(false)
     }
-  }, [loaded, autoBusy, mutate])
+  }, [loaded, autoBusy, mutate, settings, flash])
+
+  // Auto colour for many photos at once: each photo is measured and corrected on its own
+  // (never one photo's values copied to the others). A few run at the same time.
+  const [autoAll, setAutoAll] = useState<{ done: number; total: number } | null>(null)
+  const autoAllStop = useRef(false)
+  const autoColorMany = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length || autoAll) return
+      autoAllStop.current = false
+      setAutoAll({ done: 0, total: paths.length })
+      setShowOriginal(false)
+      let done = 0
+      let refined = 0
+      const failed: string[] = []
+      const queue = [...paths]
+      const workerFn = async () => {
+        for (let path = queue.shift(); path && !autoAllStop.current; path = queue.shift()) {
+          try {
+            const loadedNow = loadedRef.current?.path === path ? loadedRef.current : null
+            const base = loadedNow ? loadedNow.base : (await prepare(path)).base
+            const epoch = epochOf(path)
+            const out = await autoColorPhoto(base, path, !!settings?.hasApiKey)
+            if (epochOf(path) !== epoch) continue
+            mutate(path, (e) => ({ ...e, global: { ...emptyEdits().global, ...out.adjustments } }))
+            if (out.refined) refined++
+            if (path !== currentPath.current && autoExportRef.current) {
+              await saveNow(path)
+              exportPhotoRef.current(path, true).catch(() => undefined)
+            }
+          } catch {
+            failed.push(path.split(/[\\/]/).pop() ?? path)
+          }
+          done++
+          setAutoAll({ done, total: paths.length })
+        }
+      }
+      await Promise.all([workerFn(), workerFn(), workerFn()])
+      setAutoAll(null)
+      const stopped = autoAllStop.current ? ' Stopped.' : ''
+      flash(
+        `Auto coloured ${done - failed.length} photo${done - failed.length === 1 ? '' : 's'}, each corrected on its own${refined ? ' and refined by Claude' : ''}. Undo on any photo takes its correction back.${stopped}${failed.length ? ` Couldn’t open: ${failed.slice(0, 3).join(', ')}.` : ''}`
+      )
+    },
+    [autoAll, mutate, saveNow, settings, flash, prepare]
+  )
 
   // ---------- generative changes (add / remove / replace) ----------
 
@@ -2084,9 +2142,6 @@ export default function App() {
               <div className="panel-header">
                 <span className="panel-title">Light &amp; colour</span>
                 <span className="panel-actions">
-                  <button className="small" onClick={autoColor} disabled={autoBusy} title="Claude colour-corrects the whole photo (white balance, exposure, tones, skin). Sets the sliders below, so you can fine-tune them.">
-                    {autoBusy ? 'Correcting…' : 'Auto colour'}
-                  </button>
                   <button
                     className="ghost small"
                     onClick={() => mutate(loaded.path, (e) => ({ ...e, global: emptyEdits().global, crs: undefined, look: undefined }))}
@@ -2095,6 +2150,30 @@ export default function App() {
                     Reset
                   </button>
                 </span>
+              </div>
+              <div className="auto-row">
+                <button
+                  className="small"
+                  onClick={autoColor}
+                  disabled={autoBusy || !!autoAll}
+                  title="Measures this photo and corrects it like a pro colourist: white balance from its greys, exposure, highlights, shadows, colour and natural skin, then Claude refines it. Sets the sliders below, so you can fine-tune them."
+                >
+                  {autoBusy ? 'Correcting…' : 'Auto colour'}
+                </button>
+                {autoAll ? (
+                  <button className="ghost small" onClick={() => (autoAllStop.current = true)} title="Stop after the photos already being corrected">
+                    Stop {autoAll.done}/{autoAll.total}
+                  </button>
+                ) : (
+                  <button
+                    className="ghost small"
+                    disabled={autoBusy || photos.length < 2}
+                    onClick={() => autoColorMany(targets().length > 1 ? targets() : photos.map((p) => p.path))}
+                    title="Auto colour every photo (or the Ctrl+clicked ones), each measured and corrected on its own"
+                  >
+                    {targets().length > 1 ? `Auto colour ${targets().length} selected` : 'Auto colour all photos'}
+                  </button>
+                )}
               </div>
               {edits.look && (
                 <div className="look-chip">

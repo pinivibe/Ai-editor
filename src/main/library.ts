@@ -4,8 +4,8 @@
 // rendered files go to `<folder>/edited/`, and (optionally) Camera Raw settings are merged
 // into the raw file's `.xmp` sidecar so Lightroom picks the edits up.
 
-import { CULL_ISSUES, DEFAULT_BLEND } from '@shared/types'
-import { lookExtras } from '../shared/templates'
+import { CULL_ISSUES, DEFAULT_BLEND, ZERO_ADJUSTMENTS } from '@shared/types'
+import { liftColorSettings, lookExtras } from '../shared/templates'
 import { copyKey, copyNumber, realPath, stateStem } from '../shared/photoKey'
 import { lensSettings } from '../shared/geometry'
 import { promises as fs, existsSync, watch, type FSWatcher } from 'node:fs'
@@ -257,7 +257,9 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
         return q
       })
       parsed.blend = true
-      return parsed
+      // Colour mixer / grading from an older template lived in `crs`; it has sliders now.
+      const { item, adjustments } = liftColorSettings(parsed, parsed.global)
+      return { ...item, global: { ...ZERO_ADJUSTMENTS, ...parsed.global, ...adjustments } }
     }
   } catch {
     /* no edits yet */

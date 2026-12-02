@@ -4,7 +4,7 @@ import { app, dialog, type BrowserWindow } from 'electron'
 import { promises as fs } from 'node:fs'
 import crypto from 'node:crypto'
 import path from 'node:path'
-import { lookExtras, parseTemplateFile, toTemplateFile, type StyleTemplate } from '../shared/templates'
+import { liftColorSettings, lookExtras, parseTemplateFile, toTemplateFile, type StyleTemplate } from '../shared/templates'
 import { clampAdjustments } from '../shared/types'
 import { writeAtomic } from './library'
 
@@ -13,7 +13,12 @@ const file = () => path.join(app.getPath('userData'), 'templates.json')
 export async function listTemplates(): Promise<StyleTemplate[]> {
   try {
     const list = JSON.parse(await fs.readFile(file(), 'utf8')) as StyleTemplate[]
-    return Array.isArray(list) ? list : []
+    if (!Array.isArray(list)) return []
+    // Older templates kept colour mixer / grading as extra Camera Raw settings; they have sliders now.
+    return list.map((t) => {
+      const { item, adjustments } = liftColorSettings(t, t.adjustments ?? {})
+      return { ...item, adjustments }
+    })
   } catch {
     return []
   }
@@ -26,6 +31,8 @@ async function store(list: StyleTemplate[]): Promise<StyleTemplate[]> {
 
 export async function saveTemplate(t: Omit<StyleTemplate, 'id' | 'createdAt'> & { id?: string }): Promise<StyleTemplate[]> {
   const list = await listTemplates()
+  const lifted = liftColorSettings(t, t.adjustments)
+  t = { ...lifted.item, adjustments: lifted.adjustments }
   const entry: StyleTemplate = {
     ...t,
     name: t.name.trim().slice(0, 80) || 'My look',

@@ -4,7 +4,7 @@
 // Photoshop use for raw sidecars. Nothing here touches pixels: Adobe's raw engine renders
 // these settings at full resolution, so quality is never lost.
 
-import type { Adjustments } from './types'
+import { COLOR_BANDS, HUE_ANGLE_KEYS, type Adjustments } from './types'
 
 export interface CrsOptions {
   isRaw: boolean
@@ -27,6 +27,31 @@ export function relativeToKelvin(asShotKelvin: number, relative: number): number
   const shifted = Math.max(20, mired - relative)
   return Math.round(Math.min(50000, Math.max(2000, 1e6 / shifted)))
 }
+
+const plain = (v: number): string => String(Math.round(v))
+
+/** Colour mixer and colour grading sliders, by their Camera Raw setting names. */
+export const COLOR_CRS: Array<[keyof Adjustments, string, 'signed' | 'plain' | 'blend']> = [
+  ...COLOR_BANDS.flatMap((b): Array<[keyof Adjustments, string, 'signed']> => [
+    [`hue${b}` as keyof Adjustments, `HueAdjustment${b}`, 'signed'],
+    [`sat${b}` as keyof Adjustments, `SaturationAdjustment${b}`, 'signed'],
+    [`lum${b}` as keyof Adjustments, `LuminanceAdjustment${b}`, 'signed']
+  ]),
+  ['gradeShadowHue', 'SplitToningShadowHue', 'plain'],
+  ['gradeShadowSat', 'SplitToningShadowSaturation', 'plain'],
+  ['gradeShadowLum', 'ColorGradeShadowLum', 'signed'],
+  ['gradeMidHue', 'ColorGradeMidtoneHue', 'plain'],
+  ['gradeMidSat', 'ColorGradeMidtoneSat', 'plain'],
+  ['gradeMidLum', 'ColorGradeMidtoneLum', 'signed'],
+  ['gradeHighHue', 'SplitToningHighlightHue', 'plain'],
+  ['gradeHighSat', 'SplitToningHighlightSaturation', 'plain'],
+  ['gradeHighLum', 'ColorGradeHighlightLum', 'signed'],
+  ['gradeGlobalHue', 'ColorGradeGlobalHue', 'plain'],
+  ['gradeGlobalSat', 'ColorGradeGlobalSat', 'plain'],
+  ['gradeGlobalLum', 'ColorGradeGlobalLum', 'signed'],
+  ['gradeBlending', 'ColorGradeBlending', 'blend'],
+  ['gradeBalance', 'SplitToningBalance', 'signed']
+]
 
 /** Map our adjustment model onto Camera Raw setting names and values. */
 export function toCrsSettings(a: Adjustments, opts: CrsOptions): Record<string, string> {
@@ -52,6 +77,10 @@ export function toCrsSettings(a: Adjustments, opts: CrsOptions): Record<string, 
     Sharpness: round(Math.max(0, Math.min(150, (opts.isRaw ? 40 : 0) + (a.sharpening ?? 0)))),
     LuminanceSmoothing: round(Math.max(0, Math.min(100, a.noiseReduction ?? 0))),
     ColorNoiseReduction: round(Math.max(0, Math.min(100, (opts.isRaw ? 25 : 0) + (a.colorNoise ?? 0))))
+  }
+  for (const [k, name, kind] of COLOR_CRS) {
+    const v = a[k] ?? 0
+    s[name] = kind === 'signed' ? round(v) : kind === 'blend' ? plain(Math.max(0, Math.min(100, 50 + v))) : plain(((v % 360) + 360) % 360)
   }
   if (opts.isRaw) {
     if (a.temperature === 0 && a.tint === 0) {
@@ -119,10 +148,26 @@ export function mergeXmp(existing: string, settings: Record<string, string>, rem
   return existing.slice(0, descMatch.index) + tag + existing.slice(descMatch.index + descMatch[0].length)
 }
 
-/** Combine global adjustments with a pin's local adjustments (local adds on top). */
+const HUE_SAT: Partial<Record<keyof Adjustments, keyof Adjustments>> = {
+  gradeShadowHue: 'gradeShadowSat',
+  gradeMidHue: 'gradeMidSat',
+  gradeHighHue: 'gradeHighSat',
+  gradeGlobalHue: 'gradeGlobalSat'
+}
+
+/**
+ * Combine global adjustments with a pin's local adjustments (local adds on top). Colour grading
+ * hues are angles: the pin's hue wins when the pin grades that zone, otherwise the base hue stays.
+ */
 export function stackAdjustments(base: Adjustments, extra: Partial<Adjustments>): Adjustments {
   const out = { ...base }
-  for (const [k, v] of Object.entries(extra) as Array<[keyof Adjustments, number]>) out[k] = (out[k] ?? 0) + v
+  for (const [k, v] of Object.entries(extra) as Array<[keyof Adjustments, number]>) {
+    if (HUE_ANGLE_KEYS.includes(k)) {
+      if (extra[HUE_SAT[k]!]) out[k] = v
+      continue
+    }
+    out[k] = (out[k] ?? 0) + v
+  }
   return out
 }
 
@@ -158,6 +203,10 @@ export function parseCrs(xml: string, opts: CrsOptions): Partial<Adjustments> {
   for (const [k, n] of map) {
     const v = get(n)
     if (v !== undefined) out[k] = v
+  }
+  for (const [k, n, kind] of COLOR_CRS) {
+    const v = get(n)
+    if (v !== undefined) out[k] = kind === 'blend' ? v - 50 : v
   }
   const sharp = get('Sharpness')
   if (sharp !== undefined) out.sharpening = sharp - (opts.isRaw ? 40 : 0)

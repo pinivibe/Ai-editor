@@ -8,6 +8,7 @@ import { exiftool } from 'exiftool-vendored'
 import type { Adjustments, CullMark, ExportRequest, InterpretRequest, PaintRequest, PhotoEdits, Settings } from '../shared/types'
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter, type CullInput } from './claude'
+import type { AutoCorrectRequest } from '../shared/types'
 import { recordUsage, usageSummary } from './usage'
 import { claudeCost } from '../shared/usage'
 import { realPath, stateStem } from '../shared/photoKey'
@@ -243,10 +244,10 @@ function registerIpc(): void {
         }
       : interpreter.interpret(req)
   )
-  ipcMain.handle('auto-correct', (_e, previewJpeg: string, photoPath?: string) =>
+  ipcMain.handle('auto-correct', (_e, req: AutoCorrectRequest) =>
     fake
-      ? { adjustments: { exposure: 0.35, temperature: 8, shadows: 20, vibrance: 10 }, explanation: 'Test: warmer and brighter.' }
-      : interpreter.autoCorrect(previewJpeg, photoPath)
+      ? { adjustments: { ...req.measured, exposure: 0.35, temperature: 8, shadows: 20, vibrance: 10 }, explanation: 'Test: warmer and brighter.', skinBoxes: [] }
+      : interpreter.autoCorrect(req)
   )
   ipcMain.handle('paint', (_e, req: PaintRequest) =>
     fake
