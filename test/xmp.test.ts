@@ -127,9 +127,15 @@ describe('colour mixer and colour grading in Camera Raw', () => {
     const back = parseCrs(buildXmp(s), { isRaw: false })
     for (const k of ['satOrange', 'hueGreen', 'lumBlue', 'gradeShadowHue', 'gradeShadowSat', 'gradeBlending', 'gradeBalance'] as const) expect(back[k]).toBe(a[k])
   })
-  it('a pin grading a zone uses its own hue instead of adding angles', () => {
-    const base = { ...ZERO_ADJUSTMENTS, gradeShadowHue: 200, gradeShadowSat: 10 }
-    expect(stackAdjustments(base, { gradeShadowHue: 30, gradeShadowSat: 5 }).gradeShadowHue).toBe(30)
-    expect(stackAdjustments(base, { exposure: 0.3 }).gradeShadowHue).toBe(200)
+  it('grading wheels stack as vectors (as the preview shows), a missing hue meaning red', () => {
+    const base = { ...ZERO_ADJUSTMENTS, gradeShadowHue: 220, gradeShadowSat: 50 }
+    const opposite = stackAdjustments(base, { gradeShadowHue: 40, gradeShadowSat: 50 })
+    expect(opposite.gradeShadowSat).toBeLessThan(1)
+    const same = stackAdjustments(base, { gradeShadowHue: 220, gradeShadowSat: 20 })
+    expect(same.gradeShadowHue).toBe(220)
+    expect(same.gradeShadowSat).toBeCloseTo(70)
+    const red = stackAdjustments({ ...ZERO_ADJUSTMENTS, gradeShadowHue: 90, gradeShadowSat: 10 }, { gradeShadowSat: 40 })
+    expect(red.gradeShadowHue).toBeLessThan(20)
+    expect(stackAdjustments(base, { exposure: 0.3 }).gradeShadowHue).toBe(220)
   })
 })
