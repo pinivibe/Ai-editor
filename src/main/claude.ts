@@ -8,47 +8,69 @@ import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
 import type { Geometry } from '../shared/geometry'
 import { FIX_CATEGORIES, normalizeFixes, type FixSuggestion } from '../shared/fixes'
-import { ADJUSTMENT_RANGES, COLOR_BANDS, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult, type SelectionSpec, type AutoCorrectRequest, type AutoCorrectResult } from '../shared/types'
+import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, COLOR_BANDS, type AdjustmentKey, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult, type SelectionSpec, type AutoCorrectRequest, type AutoCorrectResult } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
 
-const AdjustmentSchema = z.object({
-  exposure: z.number().describe('Stops, -5..+5. Small changes are 0.1-0.7.'),
-  contrast: z.number(),
-  highlights: z.number(),
-  shadows: z.number(),
-  whites: z.number(),
-  blacks: z.number(),
-  temperature: z.number().describe('Relative white balance, negative = cooler/bluer, positive = warmer/yellower'),
-  tint: z.number().describe('Negative = greener, positive = more magenta'),
-  vibrance: z.number(),
-  saturation: z.number(),
-  clarity: z.number(),
-  dehaze: z.number(),
-  texture: z.number(),
-  curveHighlights: z.number().describe('Tone curve, brightest quarter of tones'),
-  curveLights: z.number().describe('Tone curve, upper midtones'),
-  curveDarks: z.number().describe('Tone curve, lower midtones'),
-  curveShadows: z.number().describe('Tone curve, darkest quarter of tones'),
-  sharpening: z.number().describe('-40..110, added to the default sharpening. Eyes, hair, fabric detail: 20-50. Skin: leave 0 or slightly negative.'),
-  noiseReduction: z.number().describe('0..100 luminance noise reduction, for grainy high-ISO or dark areas: 15-40.'),
-  colorNoise: z.number().describe('-25..75, added to the default colour noise reduction. Usually 0.'),
-  ...colorMixerFields(),
-  gradeShadowHue: z.number().describe('Colour grading, shadows wheel hue 0..360 (0 red, 40 orange, 60 yellow, 120 green, 180 cyan, 220 blue, 280 purple). Only used when its saturation is above 0.'),
-  gradeShadowSat: z.number().describe('Colour grading, shadows saturation 0..100. Subtle grades are 5-20.'),
-  gradeShadowLum: z.number().describe('Colour grading, shadows luminance -100..100. Usually 0.'),
-  gradeMidHue: z.number().describe('Colour grading, midtones hue 0..360'),
-  gradeMidSat: z.number().describe('Colour grading, midtones saturation 0..100'),
-  gradeMidLum: z.number().describe('Colour grading, midtones luminance -100..100'),
-  gradeHighHue: z.number().describe('Colour grading, highlights hue 0..360'),
-  gradeHighSat: z.number().describe('Colour grading, highlights saturation 0..100'),
-  gradeHighLum: z.number().describe('Colour grading, highlights luminance -100..100'),
-  gradeGlobalHue: z.number().describe('Colour grading, global hue 0..360'),
-  gradeGlobalSat: z.number().describe('Colour grading, global saturation 0..100'),
-  gradeGlobalLum: z.number().describe('Colour grading, global luminance -100..100'),
-  gradeBlending: z.number().describe('Colour grading blending, -50..50 relative to the default. Usually 0.'),
-  gradeBalance: z.number().describe('Colour grading balance -100 (favour shadows) .. 100 (favour highlights). Usually 0.')
-})
+/**
+ * Slider values are returned as a short list of { slider, value } pairs, not as one object
+ * with a field per slider. An object with ~60 required number fields compiles into a
+ * structured-output grammar that the API rejects as too large ("The compiled grammar is too
+ * large"), so the per-slider guidance lives in the system prompts (SLIDER_GUIDE) instead.
+ * Sliders that are left out stay at 0.
+ */
+export const AdjustmentSchema = z.array(
+  z.object({
+    slider: z.enum(ADJUSTMENT_KEYS as [AdjustmentKey, ...AdjustmentKey[]]),
+    value: z.number()
+  })
+)
+
+/** The list form back into slider values (unknown names dropped, later duplicates win). */
+export function listToAdjustments(list: Array<{ slider: string; value: number }> | undefined): Partial<Adjustments> {
+  const out: Partial<Adjustments> = {}
+  for (const item of list ?? []) {
+    if (!item || !(item.slider in ADJUSTMENT_RANGES) || !Number.isFinite(item.value)) continue
+    out[item.slider as AdjustmentKey] = item.value
+  }
+  return out
+}
+
+const SLIDER_NOTES: Partial<Record<AdjustmentKey, string>> = {
+  exposure: 'stops, -5..+5; small changes are 0.1-0.7',
+  temperature: 'relative white balance, negative = cooler/bluer, positive = warmer/yellower',
+  tint: 'negative = greener, positive = more magenta',
+  curveHighlights: 'tone curve, brightest quarter of tones',
+  curveLights: 'tone curve, upper midtones',
+  curveDarks: 'tone curve, lower midtones',
+  curveShadows: 'tone curve, darkest quarter of tones',
+  sharpening: '-40..110, added to the default sharpening. Eyes, hair, fabric detail: 20-50. Skin: leave 0 or slightly negative',
+  noiseReduction: '0..100 luminance noise reduction, for grainy high-ISO or dark areas: 15-40',
+  colorNoise: '-25..75, added to the default colour noise reduction. Usually 0',
+  gradeShadowHue: 'colour grading, shadows wheel hue 0..360 (0 red, 40 orange, 60 yellow, 120 green, 180 cyan, 220 blue, 280 purple). Only used when its saturation is above 0',
+  gradeShadowSat: 'colour grading, shadows saturation 0..100. Subtle grades are 5-20',
+  gradeShadowLum: 'colour grading, shadows luminance -100..100. Usually 0',
+  gradeMidHue: 'colour grading, midtones hue 0..360',
+  gradeMidSat: 'colour grading, midtones saturation 0..100',
+  gradeMidLum: 'colour grading, midtones luminance -100..100',
+  gradeHighHue: 'colour grading, highlights hue 0..360',
+  gradeHighSat: 'colour grading, highlights saturation 0..100',
+  gradeHighLum: 'colour grading, highlights luminance -100..100',
+  gradeGlobalHue: 'colour grading, global hue 0..360',
+  gradeGlobalSat: 'colour grading, global saturation 0..100',
+  gradeGlobalLum: 'colour grading, global luminance -100..100',
+  gradeBlending: 'colour grading blending, -50..50 relative to the default. Usually 0',
+  gradeBalance: 'colour grading balance -100 (favour shadows) .. 100 (favour highlights). Usually 0'
+}
+for (const b of COLOR_BANDS) {
+  SLIDER_NOTES[`hue${b}` as AdjustmentKey] = `colour mixer hue of ${b.toLowerCase()}s, -100..100 (moves toward the neighbouring colour)`
+  SLIDER_NOTES[`sat${b}` as AdjustmentKey] = `colour mixer saturation of ${b.toLowerCase()}s, -100..100`
+  SLIDER_NOTES[`lum${b}` as AdjustmentKey] = `colour mixer luminance of ${b.toLowerCase()}s, -100..100`
+}
+
+/** Appended to every system prompt whose answer includes slider values. */
+export const SLIDER_GUIDE = `Slider values are a list of { "slider", "value" } pairs. List only the sliders you change; any slider you leave out stays at 0. Each slider at most once. The sliders:
+${ADJUSTMENT_KEYS.map((k) => `- ${k}${SLIDER_NOTES[k] ? `: ${SLIDER_NOTES[k]}` : ''}`).join('\n')}`
 
 const SelectionSchema = z
   .object({
@@ -68,22 +90,11 @@ const SelectionSchema = z
     box: z.array(z.number()).describe('For zone: [left, top, right, bottom] fractions around the whole zone (the full sky down to the horizon). Empty otherwise.')
   })
   .describe('The area the edit applies to. Ignored for scope "global" and for generative "paint" (which has its own target).')
-/** Colour mixer (HSL) sliders, one per colour band. */
-function colorMixerFields(): Record<string, z.ZodNumber> {
-  const out: Record<string, z.ZodNumber> = {}
-  for (const b of COLOR_BANDS) {
-    out[`hue${b}`] = z.number().describe(`Colour mixer hue of ${b.toLowerCase()}s, -100..100 (moves toward the neighbouring colour)`)
-    out[`sat${b}`] = z.number().describe(`Colour mixer saturation of ${b.toLowerCase()}s, -100..100`)
-    out[`lum${b}`] = z.number().describe(`Colour mixer luminance of ${b.toLowerCase()}s, -100..100`)
-  }
-  return out
-}
-
 const ResultSchema = z.object({
   selection: SelectionSchema,
   scope: z.enum(['local', 'global']).describe('local = only the selected region around the pin; global = whole photo'),
   adjustments: AdjustmentSchema.describe(
-    'The FULL set of values for this pin (not a delta from the previous turn). Use 0 for anything that should not change.'
+    'The FULL set of values for this pin (not a delta from the previous turn), as a list of the sliders it changes. Leave out anything that should not change.'
   ),
   explanation: z.string().describe('One or two short sentences to the photographer saying what you changed and why.'),
   needs_generative: z
@@ -151,7 +162,7 @@ How to decide:
   - Replacing the whole background or setting ("change the background to a jungle", "put her on a beach", "entire background"): target "background" with keep_points covering every person / subject. Everything else in the frame is repainted; the subjects stay pixel for pixel.
   - Pick the target by the size of what changes. Replacing the sky, water, a wall or another single zone: target "region" with a "box" around the whole zone (the full sky down to the trees and buildings, not just the clicked spot). Replacing one clicked object: "object". Adding something new, including putting something on a person (sunglasses, a hat, a necklace): "area" with a tight "box" for just that thing, never "object" (that would repaint the whole person). The person's face, eyes, expression and skin are kept pixel for pixel; only the new thing is laid over them.
   - Never let a person or face be inside a paint area unless the request is about that person.
-  - Keep adjustments at 0 unless part of the request is also tonal.
+  - Leave adjustments empty unless part of the request is also tonal.
   - For generative changes the image AI paints AFTER you answer, and you cannot see its result. So the explanation says what you asked it to paint and where, in the present tense ("Painting a dense jungle behind her; she stays untouched."), never that it is done or that it worked. The editor reports what actually changed once it's painted.
   - If the photographer says a previous attempt didn't work or only did part of it, believe them: choose a bigger target (usually "background" or a larger "region" box) rather than repeating the same one.
 - On a follow-up for a generative pin ("bigger", "more orange", "move it left" isn't possible, so suggest a new pin), return the full updated generative request; it is made again.
@@ -171,7 +182,7 @@ Your job: return the final whole-photo slider values, refining the measured corr
 - Colour: clean, natural and rich. Prefer vibrance over saturation. Use the colour mixer like a pro: e.g. tame neon greens (satGreen -10, hueGreen toward yellow for foliage), deepen a pale sky (satBlue +, lumBlue -), keep reds from bleeding. Small, purposeful moves.
 - Colour grading: at most a very subtle polish (saturation under 10), or none. This is a correction, not a style.
 - Presence: texture / clarity 0..+15, dehaze only for real haze.
-- Ranges: exposure -5..5; colour grading hues 0..360 and saturations 0..100; everything else -100..100. Return every slider; 0 for ones you don't use.
+- Ranges: exposure -5..5; colour grading hues 0..360 and saturations 0..100; everything else -100..100. List only the sliders you use.
 
 Also mark where people's skin is: a box around each visible face (and large areas of bare skin such as arms or legs if clearly visible), as [left, top, right, bottom] fractions of the photo. Empty when there are no people. The editor uses these boxes to measure skin and keep it within the natural range.
 
@@ -260,7 +271,7 @@ Rules:
 - Usually 3-8 items, fewer when the photo is already good (an empty list is fine for a finished photo).
 - "title": a few plain words ("Warm up the white balance", "Remove the bottle on the table"). "why": one short sentence on what you see.
 - "point" is required for every item; for whole-photo and crop items put it where the problem shows most.
-- Fill unused fields with neutral values: adjustments all 0 when not whole-photo, instruction "" when not area, crop null when not crop.`
+- Fill unused fields with neutral values: adjustments an empty list when not whole-photo, instruction "" when not area, crop null when not crop.`
 
 const FixSchema = z.object({
   fixes: z.array(
@@ -313,7 +324,7 @@ export class ClaudeInterpreter {
       output_config: { effort: 'low', format: zodOutputFormat(SuggestSchema) },
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: SUGGEST_SYSTEM,
+      system: `${SUGGEST_SYSTEM}\n\n${SLIDER_GUIDE}`,
       messages: [
         {
           role: 'user',
@@ -331,7 +342,7 @@ export class ClaudeInterpreter {
     const ids = new Set(templates.map((t) => t.id))
     return {
       picks: parsed.picks.filter((p) => ids.has(p.template_id)).slice(0, 3).map((p) => ({ templateId: p.template_id, reason: p.reason })),
-      custom: { name: parsed.custom.name, adjustments: clampAdjustments(parsed.custom.adjustments), explanation: parsed.custom.explanation }
+      custom: { name: parsed.custom.name, adjustments: clampAdjustments(listToAdjustments(parsed.custom.adjustments)), explanation: parsed.custom.explanation }
     }
   }
 
@@ -345,7 +356,7 @@ export class ClaudeInterpreter {
       output_config: { effort: 'medium', format: zodOutputFormat(FixSchema) },
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: FIXES_SYSTEM,
+      system: `${FIXES_SYSTEM}\n\n${SLIDER_GUIDE}`,
       messages: [
         {
           role: 'user',
@@ -369,7 +380,9 @@ export class ClaudeInterpreter {
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
     let n = 0
-    return normalizeFixes(parsed.fixes, () => `fix-${Date.now().toString(36)}-${n++}`)
+    return normalizeFixes(
+      parsed.fixes.map((f) => ({ ...f, adjustments: listToAdjustments(f.adjustments) })),
+      () => `fix-${Date.now().toString(36)}-${n++}`)
   }
 
   /** Rates a batch of photos (small previews, same order as given) with stars, a flag and a short reason (Sonnet). */
@@ -434,14 +447,14 @@ export class ClaudeInterpreter {
       output_config: { effort: 'medium', format: zodOutputFormat(AutoSchema) },
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: AUTO_SYSTEM,
+      system: `${AUTO_SYSTEM}\n\n${SLIDER_GUIDE}`,
       messages: [{ role: 'user', content }]
     })
     this.onUsage('auto-colour', response.model ?? model, response.usage, req.photoPath)
     if (response.stop_reason === 'refusal') throw new Error('Claude declined to correct this photo.')
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
-    const adjustments = clampAdjustments(parsed.adjustments as Partial<Adjustments>)
+    const adjustments = clampAdjustments(listToAdjustments(parsed.adjustments))
     for (const k of Object.keys(adjustments) as Array<keyof Adjustments>) if (!adjustments[k]) delete adjustments[k]
     return {
       adjustments,
@@ -501,7 +514,7 @@ export class ClaudeInterpreter {
       // If a safety classifier declines the request, the server retries on a fallback model.
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: SYSTEM,
+      system: `${SYSTEM}\n\n${SLIDER_GUIDE}`,
       messages: [{ role: 'user', content }]
     })
 
@@ -512,7 +525,7 @@ export class ClaudeInterpreter {
     const parsed = response.parsed_output
     if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
 
-    const adjustments = clampAdjustments(parsed.adjustments)
+    const adjustments = clampAdjustments(listToAdjustments(parsed.adjustments))
     // Drop zeros so the pin only stores what it changes.
     for (const k of Object.keys(adjustments) as Array<keyof typeof ADJUSTMENT_RANGES>) {
       if (!adjustments[k]) delete adjustments[k]
@@ -553,4 +566,13 @@ export class ClaudeInterpreter {
           : undefined
     }
   }
+}
+
+/** Every structured-output schema sent to Claude, so tests can keep them under the API's grammar limits. */
+export const OUTPUT_SCHEMAS = {
+  comment: ResultSchema,
+  autoColour: AutoSchema,
+  suggestLook: SuggestSchema,
+  cull: CullSchema,
+  fixes: FixSchema
 }
