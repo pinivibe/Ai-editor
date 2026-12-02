@@ -24,7 +24,7 @@ import { Viewer, type DraftState, type MaskTool } from './components/Viewer'
 import { DetailView, type ZoomState } from './components/DetailView'
 import { renderRegion } from './detail'
 import { analyzeImage, blurryFlags, burstBatches, groupBursts, type PhotoStats } from './cullAnalysis'
-import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, teethWeight, type RetouchTool } from './retouch'
+import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, eyeMask, teethMask, type RetouchTool } from './retouch'
 import { PinPanel, type MaskOp } from './components/PinPanel'
 import { FixesPanel, type FixesState } from './components/FixesPanel'
 import { Sliders } from './components/Sliders'
@@ -934,17 +934,14 @@ export default function App() {
           gen: { kind: 'remove', description: tool === 'heal' ? 'Healed spot' : 'Smoothed skin', status: 'ready', file, baked: { ...HEAL_BAKED }, bakedLocal: {} }
         }
       } else {
-        const sam = await segmentAt(path, canvas, x, y).catch(() => null)
-        // The clicked object (eye, mouth), limited to the brush so a whole face is never changed.
-        const disc = discMask(W, H, x, y, brush * (tool === 'eyes' ? 1.3 : 2.2))
-        const both = sam ? multiplyMasks(sam, disc) : null
-        const area = both && maskSum(both) > 10 ? both : disc
-        mask = tool === 'teeth' ? multiplyMasks(area, teethWeight(base.data, W * H)) : area
-        if (maskSum(mask) < 5) {
-          flash(tool === 'teeth' ? 'Couldn’t find teeth there. Click right on them, or make the brush bigger.' : 'Nothing to change there.')
+        // Only the eye (iris and white) or the teeth connected to the click, never the skin around them.
+        const found = tool === 'eyes' ? eyeMask(base.data, W, H, x, y, brush * 1.3) : teethMask(base.data, W, H, x, y, brush * 2.2)
+        if (!found || maskSum(found) < 5) {
+          flash(tool === 'teeth' ? 'Couldn’t find teeth there. Click right on them, or make the brush bigger.' : 'Couldn’t find an eye there. Click on the iris, and size the brush to the eye.')
           return
         }
-        pin = { id, x, y, scope: 'local', thread, adjustments: { ...RETOUCH_PRESET[tool as 'eyes' | 'teeth'] }, maskPng: maskToPng(mask, W, H), feather: 0.002, enabled: true, status: 'applied' }
+        mask = found
+        pin = { id, x, y, scope: 'local', thread, adjustments: { ...RETOUCH_PRESET[tool as 'eyes' | 'teeth'] }, maskPng: maskToPng(mask, W, H), feather: 0.0005, enabled: true, status: 'applied' }
       }
       masksByPath.current.get(path)?.set(id, mask)
       mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
