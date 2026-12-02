@@ -1,7 +1,7 @@
 /** One AI call, with what it cost (US dollars, estimated from published per-token prices). */
 export interface UsageEntry {
   at: string
-  kind: 'comment' | 'auto-colour' | 'image' | 'preset' | 'culling'
+  kind: 'comment' | 'auto-colour' | 'image' | 'preset' | 'culling' | 'fixes'
   model: string
   photoPath?: string
   projectId?: string

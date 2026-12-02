@@ -167,6 +167,19 @@ export interface PinMessage {
   at: string
 }
 
+/**
+ * How a pin's selection was made, beyond a single click (Claude picks this from the comment):
+ * object = the clicked thing with extra include / exclude points; people = whole people or
+ * subjects at the include points; background = everything except them; zone = a surface such
+ * as the sky grown from the click inside `box`.
+ */
+export interface SelectionSpec {
+  kind: 'object' | 'people' | 'background' | 'zone'
+  include: Array<[number, number]>
+  exclude: Array<[number, number]>
+  box?: [number, number, number, number]
+}
+
 /** A comment pinned to a point on the photo, like an artifact comment. */
 export interface PointEdit {
   id: string
@@ -181,6 +194,12 @@ export interface PointEdit {
   adjustments: Partial<Adjustments>
   /** Grayscale PNG mask (data URL) at preview resolution, white = selected. */
   maskPng?: string
+  /** How the selection was made, when not from the click alone (see SelectionSpec). */
+  selection?: SelectionSpec
+  /** Set once the selection was changed by hand (brush, add, subtract, invert). */
+  maskEdited?: boolean
+  /** The selection was painted with the brush before commenting: it is exactly the area to change. */
+  painted?: boolean
   /**
    * How far the edit blends out into its surroundings, as a fraction of the image's long edge
    * (full strength inside the selection, fading to nothing over this distance; see blendMask).
@@ -191,6 +210,10 @@ export interface PointEdit {
   error?: string
   /** Adding or removing something (see GenerativeRequest). Stored as its own full-res layer. */
   gen?: GenerativeEdit
+  /** Created by "Suggest fixes". */
+  suggested?: boolean
+  /** Set on a local edit pasted from another photo ("<photo>#<pin id>"), so pasting again replaces it. */
+  copiedFrom?: string
 }
 
 /**
@@ -317,11 +340,15 @@ export interface InterpretRequest {
   previewJpeg: string
   /** JPEG data URL showing the mask highlighted on the photo, if a mask exists. */
   maskOverlayJpeg?: string
+  /** Fraction of the photo the pin's current selection covers. */
+  selectionCoverage?: number
   pin: PointEdit
   global: Adjustments
 }
 
 export interface InterpretResult {
+  /** A better selection for this pin than the click's, when Claude sees one is needed. */
+  selection?: SelectionSpec
   scope: 'local' | 'global'
   adjustments: Partial<Adjustments>
   explanation: string

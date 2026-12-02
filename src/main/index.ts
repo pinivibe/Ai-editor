@@ -10,6 +10,7 @@ import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter, type CullInput } from './claude'
 import type { AutoCorrectRequest } from '../shared/types'
 import { recordUsage, usageSummary } from './usage'
+import type { Geometry } from '../shared/geometry'
 import { claudeCost } from '../shared/usage'
 import { realPath, stateStem } from '../shared/photoKey'
 import { listProjects, locateProject, projectForFolder, removeProject, updateProject } from './projects'
@@ -28,6 +29,18 @@ import {
 } from './library'
 import { detectPhotoshop, renderWithPhotoshop } from './photoshop'
 import { paintWithImageAi } from './imageAi'
+import {
+  createStudioGallery,
+  getLink,
+  listStudioGalleries,
+  setLink,
+  studioSignIn,
+  studioSignOut,
+  studioStatus,
+  syncProject,
+  type NewGallery
+} from './studio'
+import type { StudioGallery, SyncOptions } from '../shared/studio'
 import { deleteTemplate, exportTemplate, importTemplates, listTemplates, saveTemplate } from './templates'
 import { promises as fsp } from 'node:fs'
 import { getApiKey, getOpenAiKey, loadSettings, setApiKey, setOpenAiKey, updateSettings, type StoredSettings } from './settings'
@@ -38,6 +51,8 @@ protocol.registerSchemesAsPrivileged([
 
 let win: BrowserWindow | null = null
 let watcher: FSWatcher | null = null
+/** The folder the window is showing now. */
+let connectedFolder: string | null = null
 /** Set by "Restart to update": after the window has saved and closed, install and relaunch. */
 let installOnClose = false
 const { autoUpdater } = electronUpdater
@@ -72,6 +87,8 @@ function createWindow(): void {
       nodeIntegration: false
     }
   })
+  // Touchpad pinches zoom the photo (the app handles them), never the whole window.
+  win.webContents.setVisualZoomLevelLimits(1, 1).catch(() => undefined)
   // Let the window flush autosaves (and queue final renders) before it closes.
   let readyToClose = false
   // Only used if the renderer never answers (e.g. it crashed).
@@ -207,6 +224,7 @@ function registerIpc(): void {
   ipcMain.handle('connect-folder', async (_e, folder: string | null) => {
     watcher?.close()
     watcher = null
+    connectedFolder = folder
     if (!folder) return true
     await updateSettings({ lastFolder: folder })
     watcher = watchFolder(folder, async () => send('library-changed', await listPaths([folder])))
@@ -283,6 +301,16 @@ function registerIpc(): void {
       ? { picks: templates.slice(0, 1).map((t) => ({ templateId: t.id, reason: 'Test pick.' })), custom: { name: 'Test glow', adjustments: { exposure: 0.2, vibrance: 15 }, explanation: 'Test look.' } }
       : interpreter.suggestLook(previewJpeg, templates, photoPath)
   )
+  ipcMain.handle('suggest-fixes', (_e, previewJpeg: string, photoPath?: string, geometry?: Geometry) =>
+    fake
+      ? [
+          { id: 'fix-a', category: 'colour', title: 'Warm up the white balance', why: 'Test: a slight blue cast.', apply: 'whole-photo', x: 0.5, y: 0.5, adjustments: { temperature: 12 } },
+          { id: 'fix-b', category: 'light', title: 'Open the shadows', why: 'Test: the shadows are heavy.', apply: 'whole-photo', x: 0.3, y: 0.7, adjustments: { shadows: 25 } },
+          { id: 'fix-c', category: 'remove', title: 'Remove the spot', why: 'Test: a distracting spot.', apply: 'area', x: 0.7, y: 0.3, instruction: 'remove this spot' },
+          { id: 'fix-d', category: 'crop', title: 'Straighten the horizon', why: 'Test: tilted 1°.', apply: 'crop', x: 0.5, y: 0.5, geometry: { angle: 1, crop: { left: 0, top: 0, right: 1, bottom: 1 } } }
+        ]
+      : interpreter.suggestFixes(previewJpeg, photoPath, geometry)
+  )
   ipcMain.handle('create-virtual-copy', async (_e, key: string, edits: PhotoEdits) => {
     // Generated layers are copied too, so later edits to either version never delete the other's.
     const entry0 = { ...edits, points: [] }
@@ -349,6 +377,19 @@ function registerIpc(): void {
   ipcMain.handle('projects-update', (_e, id: string, patch: { name?: string; lastPhoto?: string }) => updateProject(id, patch))
   ipcMain.handle('projects-remove', (_e, id: string) => removeProject(id))
   ipcMain.handle('projects-locate', (_e, id: string) => locateProject(win!, id))
+  ipcMain.handle('studio-status', () => studioStatus())
+  ipcMain.handle('studio-sign-in', (_e, email: string, password: string) => studioSignIn(email, password))
+  ipcMain.handle('studio-sign-out', () => studioSignOut())
+  ipcMain.handle('studio-galleries', () => listStudioGalleries())
+  ipcMain.handle('studio-create-gallery', (_e, g: NewGallery) => createStudioGallery(g))
+  ipcMain.handle('studio-get-link', (_e, projectId: string) => getLink(projectId))
+  ipcMain.handle('studio-set-link', (_e, projectId: string, g: StudioGallery | null) => setLink(projectId, g))
+  ipcMain.handle('studio-sync', async (_e, projectId: string, folder: string, opts: SyncOptions) =>
+    syncProject(projectId, folder, opts, (p) => send('studio-progress', p), async () => {
+      // The studio dialog may outlive the project it was opened for.
+      if (connectedFolder && path.resolve(connectedFolder) === path.resolve(folder)) send('library-changed', await listPaths([folder]))
+    })
+  )
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
 }
