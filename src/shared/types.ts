@@ -29,7 +29,52 @@ export interface Adjustments {
   sharpening: number
   noiseReduction: number
   colorNoise: number
+  /** Colour mixer (HSL), -100..+100 per colour band. */
+  hueRed: number
+  hueOrange: number
+  hueYellow: number
+  hueGreen: number
+  hueAqua: number
+  hueBlue: number
+  huePurple: number
+  hueMagenta: number
+  satRed: number
+  satOrange: number
+  satYellow: number
+  satGreen: number
+  satAqua: number
+  satBlue: number
+  satPurple: number
+  satMagenta: number
+  lumRed: number
+  lumOrange: number
+  lumYellow: number
+  lumGreen: number
+  lumAqua: number
+  lumBlue: number
+  lumPurple: number
+  lumMagenta: number
+  /** Colour grading wheels: hue 0..360 (degrees), saturation 0..100, luminance -100..+100. */
+  gradeShadowHue: number
+  gradeShadowSat: number
+  gradeShadowLum: number
+  gradeMidHue: number
+  gradeMidSat: number
+  gradeMidLum: number
+  gradeHighHue: number
+  gradeHighSat: number
+  gradeHighLum: number
+  gradeGlobalHue: number
+  gradeGlobalSat: number
+  gradeGlobalLum: number
+  /** Blending relative to Camera Raw's default 50 (-50..+50), and balance -100..+100. */
+  gradeBlending: number
+  gradeBalance: number
 }
+
+/** The eight colour bands of Lightroom's colour mixer, in hue order. */
+export const COLOR_BANDS = ['Red', 'Orange', 'Yellow', 'Green', 'Aqua', 'Blue', 'Purple', 'Magenta'] as const
+export type ColorBand = (typeof COLOR_BANDS)[number]
 
 /** Default blend for new pins: wide enough that a local fix melts into the area around it. */
 export const DEFAULT_BLEND = 0.04
@@ -56,33 +101,53 @@ export const ADJUSTMENT_RANGES: Record<AdjustmentKey, { min: number; max: number
   curveShadows: { min: -100, max: 100, step: 1, label: 'Shadows' },
   sharpening: { min: -40, max: 110, step: 1, label: 'Sharpening' },
   noiseReduction: { min: 0, max: 100, step: 1, label: 'Noise reduction' },
-  colorNoise: { min: -25, max: 75, step: 1, label: 'Colour noise' }
+  colorNoise: { min: -25, max: 75, step: 1, label: 'Colour noise' },
+  hueRed: { min: -100, max: 100, step: 1, label: 'Red' },
+  hueOrange: { min: -100, max: 100, step: 1, label: 'Orange' },
+  hueYellow: { min: -100, max: 100, step: 1, label: 'Yellow' },
+  hueGreen: { min: -100, max: 100, step: 1, label: 'Green' },
+  hueAqua: { min: -100, max: 100, step: 1, label: 'Aqua' },
+  hueBlue: { min: -100, max: 100, step: 1, label: 'Blue' },
+  huePurple: { min: -100, max: 100, step: 1, label: 'Purple' },
+  hueMagenta: { min: -100, max: 100, step: 1, label: 'Magenta' },
+  satRed: { min: -100, max: 100, step: 1, label: 'Red' },
+  satOrange: { min: -100, max: 100, step: 1, label: 'Orange' },
+  satYellow: { min: -100, max: 100, step: 1, label: 'Yellow' },
+  satGreen: { min: -100, max: 100, step: 1, label: 'Green' },
+  satAqua: { min: -100, max: 100, step: 1, label: 'Aqua' },
+  satBlue: { min: -100, max: 100, step: 1, label: 'Blue' },
+  satPurple: { min: -100, max: 100, step: 1, label: 'Purple' },
+  satMagenta: { min: -100, max: 100, step: 1, label: 'Magenta' },
+  lumRed: { min: -100, max: 100, step: 1, label: 'Red' },
+  lumOrange: { min: -100, max: 100, step: 1, label: 'Orange' },
+  lumYellow: { min: -100, max: 100, step: 1, label: 'Yellow' },
+  lumGreen: { min: -100, max: 100, step: 1, label: 'Green' },
+  lumAqua: { min: -100, max: 100, step: 1, label: 'Aqua' },
+  lumBlue: { min: -100, max: 100, step: 1, label: 'Blue' },
+  lumPurple: { min: -100, max: 100, step: 1, label: 'Purple' },
+  lumMagenta: { min: -100, max: 100, step: 1, label: 'Magenta' },
+  gradeShadowHue: { min: 0, max: 360, step: 1, label: 'Shadows hue' },
+  gradeShadowSat: { min: 0, max: 100, step: 1, label: 'Shadows saturation' },
+  gradeShadowLum: { min: -100, max: 100, step: 1, label: 'Shadows luminance' },
+  gradeMidHue: { min: 0, max: 360, step: 1, label: 'Midtones hue' },
+  gradeMidSat: { min: 0, max: 100, step: 1, label: 'Midtones saturation' },
+  gradeMidLum: { min: -100, max: 100, step: 1, label: 'Midtones luminance' },
+  gradeHighHue: { min: 0, max: 360, step: 1, label: 'Highlights hue' },
+  gradeHighSat: { min: 0, max: 100, step: 1, label: 'Highlights saturation' },
+  gradeHighLum: { min: -100, max: 100, step: 1, label: 'Highlights luminance' },
+  gradeGlobalHue: { min: 0, max: 360, step: 1, label: 'Global hue' },
+  gradeGlobalSat: { min: 0, max: 100, step: 1, label: 'Global saturation' },
+  gradeGlobalLum: { min: -100, max: 100, step: 1, label: 'Global luminance' },
+  gradeBlending: { min: -50, max: 50, step: 1, label: 'Blending' },
+  gradeBalance: { min: -100, max: 100, step: 1, label: 'Balance' }
 }
 
 export const ADJUSTMENT_KEYS = Object.keys(ADJUSTMENT_RANGES) as AdjustmentKey[]
 
-export const ZERO_ADJUSTMENTS: Adjustments = {
-  exposure: 0,
-  contrast: 0,
-  highlights: 0,
-  shadows: 0,
-  whites: 0,
-  blacks: 0,
-  temperature: 0,
-  tint: 0,
-  vibrance: 0,
-  saturation: 0,
-  clarity: 0,
-  dehaze: 0,
-  texture: 0,
-  curveHighlights: 0,
-  curveLights: 0,
-  curveDarks: 0,
-  curveShadows: 0,
-  sharpening: 0,
-  noiseReduction: 0,
-  colorNoise: 0
-}
+export const ZERO_ADJUSTMENTS: Adjustments = Object.fromEntries(ADJUSTMENT_KEYS.map((k) => [k, 0])) as unknown as Adjustments
+
+/** Colour grading hue keys: angles, not amounts (they don't add up when edits stack). */
+export const HUE_ANGLE_KEYS: AdjustmentKey[] = ['gradeShadowHue', 'gradeMidHue', 'gradeHighHue', 'gradeGlobalHue']
 
 export function clampAdjustments(a: Partial<Adjustments>): Partial<Adjustments> {
   const out: Partial<Adjustments> = {}
@@ -291,6 +356,26 @@ export interface InterpretResult {
   needsGenerative: boolean
   /** Set when the request needs generated content (adding, removing or replacing something). */
   generative?: GenerativeRequest
+}
+
+/** Auto colour's colourist pass (Claude), after the measured correction (shared/autoColor). */
+export interface AutoCorrectRequest {
+  /** JPEG data URL of the photo as shot. */
+  asShotJpeg: string
+  /** JPEG data URL after the measured auto correction. */
+  measuredJpeg?: string
+  /** The measured correction's slider values. */
+  measured?: Partial<Adjustments>
+  /** Plain-text measurements (shared/autoColor describeAnalysis). */
+  measurements?: string
+  photoPath?: string
+}
+
+export interface AutoCorrectResult {
+  adjustments: Partial<Adjustments>
+  explanation: string
+  /** Faces / skin, [left, top, right, bottom] fractions. */
+  skinBoxes: Array<[number, number, number, number]>
 }
 
 /** A realistic add/replace done by an image model, on a crop around the click. */

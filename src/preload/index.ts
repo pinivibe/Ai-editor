@@ -5,7 +5,7 @@ import type { UsageSummary } from '../shared/usage'
 import type { FixSuggestion } from '../shared/fixes'
 import type { Geometry } from '../shared/geometry'
 import type { StudioClient, StudioGallery, StudioLink, StudioStatus, SyncOptions, SyncProgress, SyncResult } from '../shared/studio'
-import type { Adjustments, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
+import type { Adjustments, AutoCorrectRequest, AutoCorrectResult, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
   hasApiKey: boolean
@@ -64,8 +64,7 @@ const api = {
   saveEdits: (photoPath: string, edits: PhotoEdits, asShotKelvin?: number): Promise<boolean> =>
     ipcRenderer.invoke('save-edits', photoPath, edits, asShotKelvin),
   interpret: (req: InterpretRequest): Promise<InterpretResult> => ipcRenderer.invoke('interpret', req),
-  autoCorrect: (previewJpeg: string, photoPath?: string): Promise<{ adjustments: Partial<Adjustments>; explanation: string }> =>
-    ipcRenderer.invoke('auto-correct', previewJpeg, photoPath),
+  autoCorrect: (req: AutoCorrectRequest): Promise<AutoCorrectResult> => ipcRenderer.invoke('auto-correct', req),
   usageSummary: (): Promise<UsageSummary> => ipcRenderer.invoke('usage-summary'),
   setCulling: (marks: Array<{ key: string; mark: CullMark | null }>): Promise<void> => ipcRenderer.invoke('set-culling', marks),
   aiCull: (
