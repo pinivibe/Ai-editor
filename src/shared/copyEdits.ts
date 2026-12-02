@@ -9,7 +9,7 @@
 // edits), and pasting solves for the target's sliders so the target ends up with the same look,
 // even when the target has its own whole-photo comment edits pulling the other way.
 
-import { ADJUSTMENT_RANGES, clampAdjustments, type AdjustmentKey, type Adjustments, type PhotoEdits, type PointEdit } from './types'
+import { ADJUSTMENT_RANGES, COLOR_BANDS, clampAdjustments, type AdjustmentKey, type Adjustments, type PhotoEdits, type PointEdit } from './types'
 import { effectiveGlobal } from './xmp'
 import type { CropRect, Geometry, LensFixes } from './geometry'
 
@@ -25,7 +25,7 @@ export interface CopyGroupInfo {
 
 export const COPY_GROUPS: CopyGroupInfo[] = [
   { id: 'light', label: 'Light', hint: 'Exposure, contrast, highlights, shadows, whites, blacks', byDefault: true },
-  { id: 'color', label: 'Colour', hint: 'White balance, vibrance, saturation', byDefault: true },
+  { id: 'color', label: 'Colour', hint: 'White balance, vibrance, saturation, colour mixer, colour grading', byDefault: true },
   { id: 'presence', label: 'Presence', hint: 'Clarity, dehaze, texture', byDefault: true },
   { id: 'curve', label: 'Tone curve', hint: 'Highlights, lights, darks, shadows', byDefault: true },
   { id: 'detail', label: 'Detail', hint: 'Sharpening, noise reduction', byDefault: true },
@@ -39,7 +39,17 @@ export const DEFAULT_COPY_GROUPS: CopyGroup[] = COPY_GROUPS.filter((g) => g.byDe
 
 export const GROUP_KEYS: Partial<Record<CopyGroup, AdjustmentKey[]>> = {
   light: ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks'],
-  color: ['temperature', 'tint', 'vibrance', 'saturation'],
+  color: [
+    'temperature',
+    'tint',
+    'vibrance',
+    'saturation',
+    // Colour mixer and colour grading travel with colour, so a look copies whole.
+    ...COLOR_BANDS.flatMap((b) => [`hue${b}`, `sat${b}`, `lum${b}`] as AdjustmentKey[]),
+    ...(['Shadow', 'Mid', 'High', 'Global'] as const).flatMap((r) => [`grade${r}Hue`, `grade${r}Sat`, `grade${r}Lum`] as AdjustmentKey[]),
+    'gradeBlending',
+    'gradeBalance'
+  ],
   presence: ['clarity', 'dehaze', 'texture'],
   curve: ['curveHighlights', 'curveLights', 'curveDarks', 'curveShadows'],
   detail: ['sharpening', 'noiseReduction', 'colorNoise']

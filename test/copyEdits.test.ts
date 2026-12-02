@@ -122,3 +122,13 @@ describe('copy edits', () => {
     expect(r.bottom).toBeLessThanOrEqual(1)
   })
 })
+
+describe('copy edits with the colour mixer and grading', () => {
+  it('copies colour mixer and colour grading with the colour group', async () => {
+    const { GROUP_KEYS } = await import('../src/shared/copyEdits')
+    const { ADJUSTMENT_RANGES } = await import('../src/shared/types')
+    const keys = GROUP_KEYS.color!
+    for (const k of ['hueRed', 'satMagenta', 'lumAqua', 'gradeShadowHue', 'gradeHighLum', 'gradeGlobalSat', 'gradeBlending', 'gradeBalance']) expect(keys).toContain(k)
+    for (const k of keys) expect(ADJUSTMENT_RANGES[k]).toBeDefined()
+  })
+})
