@@ -16,6 +16,8 @@ import { api, type AppSettings, type ExportStatus } from './api'
 import { Filmstrip, passesFilter, type CullFilter } from './components/Filmstrip'
 import { TemplatesPanel } from './components/TemplatesPanel'
 import { applyTemplate, learnStyle, type StyleTemplate } from '@shared/templates'
+import { DEFAULT_COPY_GROUPS, captureEdits, describeCopy, normalizeGroups, pasteEdits, type CopiedEdits, type CopyGroup } from '@shared/copyEdits'
+import { CopyEditsPopover } from './components/CopyEditsPopover'
 import { Viewer } from './components/Viewer'
 import { DetailView, type ZoomState } from './components/DetailView'
 import { renderRegion } from './detail'
@@ -1497,24 +1499,97 @@ export default function App() {
     }
   }
 
-  // Copy / paste / sync whole-photo settings (light & colour, look, lens; not point edits or crop).
-  const [clip, setClip] = useState<{ from: string; global: Adjustments; crs?: Record<string, string>; look?: PhotoEdits['look']; lens?: PhotoEdits['lens'] } | null>(null)
-  const copySettings = () => {
-    if (!loaded || !edits) return
-    setClip({ from: current?.name ?? '', global: { ...edits.global }, crs: edits.crs, look: edits.look, lens: edits.lens })
-    flash('Copied this photo’s light, colour, look and lens settings. Paste them on other photos with Ctrl+Shift+V.')
+  // ---------- copy edits to the next photo, a selection, or the whole gallery ----------
+  // What travels is chosen in groups (remembered); by default the whole-photo look only.
+  const [copyGroups, setCopyGroupsState] = useState<CopyGroup[]>(() => {
+    try {
+      return normalizeGroups(JSON.parse(localStorage.getItem('copyGroups') ?? 'null'))
+    } catch {
+      return [...DEFAULT_COPY_GROUPS]
+    }
+  })
+  const setCopyGroups = (g: CopyGroup[]) => {
+    setCopyGroupsState(g)
+    try {
+      localStorage.setItem('copyGroups', JSON.stringify(g))
+    } catch {
+      /* not remembered */
+    }
   }
-  const pasteSettings = async (keys: string[], from = clip) => {
-    const clip = from
-    if (!clip || !keys.length) return
+  const [clip, setClip] = useState<CopiedEdits | null>(null)
+  const [copyPop, setCopyPop] = useState(false)
+  const [copyBusy, setCopyBusy] = useState<string | null>(null)
+  // The last paste, so every photo it touched can be put back in one click.
+  // `after` is each photo's state right after the paste: a photo edited since then is left alone on undo.
+  const [lastPaste, setLastPaste] = useState<{ label: string; before: Map<string, PhotoEdits>; after: Map<string, PhotoEdits> } | null>(null)
+  const [undoToast, setUndoToast] = useState<string | null>(null)
+  const undoToastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const showUndoToast = (msg: string) => {
+    setUndoToast(msg)
+    clearTimeout(undoToastTimer.current)
+    undoToastTimer.current = setTimeout(() => setUndoToast(null), 10_000)
+  }
+  const nameOf = (path: string) => photos.find((p) => p.path === path)?.name ?? path.split(/[\\/]/).pop() ?? path
+
+  /** Copy a photo's edits (loading them first if the photo hasn't been opened yet). */
+  const captureFrom = async (path: string, groups = copyGroups): Promise<CopiedEdits | null> => {
+    try {
+      if (!editsByPath.current.has(path)) await prepare(path)
+    } catch {
+      return null
+    }
+    const e = editsByPath.current.get(path)
+    return e ? captureEdits(e, groups, { name: nameOf(path), path }) : null
+  }
+
+  /** Decode selection masks for pins that arrived without one (pasted local edits). */
+  const ensureMasks = async (path: string) => {
+    const info = infoByPath.current.get(path)
+    const maskMap = masksByPath.current.get(path)
+    const e = editsByPath.current.get(path)
+    if (!info || !maskMap || !e) return
+    let added = false
+    for (const p of e.points) {
+      if (p.maskPng && !maskMap.has(p.id)) {
+        maskMap.set(p.id, await pngToMask(p.maskPng, info.workW, info.workH))
+        added = true
+      }
+    }
+    if (added && currentPath.current === path) setMaskVersion((v) => v + 1)
+  }
+
+  const copySettings = async () => {
+    if (!current) return
+    const c = await captureFrom(current.path)
+    if (!c) return
+    setClip(c)
+    flash(`Copied ${describeCopy(c)} from ${c.from}. Paste with Ctrl+Shift+V, or send it to every photo with Ctrl+Shift+A.`)
+  }
+
+  /** Paste a copy onto photos. Each photo keeps its own undo step, and the whole paste can be undone at once. */
+  const pasteSettings = async (keys: string[], from: CopiedEdits | null = clip, where?: string) => {
+    const c = from
+    // Pasting back onto the source is allowed: it restores what was copied.
+    const list = c ? keys : []
+    if (!c || !list.length || copyBusy) return 0
+    const before = new Map<string, PhotoEdits>()
+    const after = new Map<string, PhotoEdits>()
     let n = 0
-    for (const path of keys) {
+    let unmatched = 0
+    for (const path of list) {
+      if (list.length > 2) setCopyBusy(`Copying to ${n + 1} of ${list.length}…`)
       try {
         if (!editsByPath.current.has(path) || !infoByPath.current.has(path)) await prepare(path)
-        mutate(path, (e) => {
-          const crsHistory = [...new Set([...(e.crsHistory ?? []), ...Object.keys(e.crs ?? {}), ...Object.keys(clip.crs ?? {})])]
-          return { ...e, global: { ...clip.global }, crs: clip.crs, crsHistory, look: clip.look ? { ...clip.look, before: e.look?.before ?? e.global } : undefined, lens: clip.lens }
-        })
+        const prev = editsByPath.current.get(path)
+        if (!prev) continue
+        before.set(path, prev)
+        const size = infoByPath.current.get(path)
+        mutate(path, (e) => pasteEdits(e, c, uid, { path, width: size?.workW, height: size?.workH }))
+        const pasted = editsByPath.current.get(path)!
+        after.set(path, pasted)
+        const eff = effectiveGlobal(pasted)
+        if (Object.entries(c.values).some(([k, v]) => Math.abs((eff[k as AdjustmentKey] ?? 0) - v) > 0.01)) unmatched++
+        if (c.locals?.length) await ensureMasks(path)
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
           exportPhotoRef.current(path, true).catch(() => undefined)
@@ -1524,8 +1599,94 @@ export default function App() {
         /* skip photos that can't be opened */
       }
     }
+    setCopyBusy(null)
     setShowOriginal(false)
-    flash(n > 1 ? `Synced the settings to ${n} photos.` : 'Pasted the settings.')
+    if (!n) {
+      flash('Couldn’t open those photos to copy the edits.')
+      return 0
+    }
+    const label = n === 1 ? `copy to ${nameOf([...before.keys()][0])}` : `copy to ${n} photos`
+    setLastPaste({ label, before, after })
+    const note = unmatched
+      ? ` On ${unmatched === 1 ? '1 photo' : `${unmatched} photos`} a whole-photo comment edit pulls too far for the sliders to match exactly; turn that edit off for the exact look.`
+      : ''
+    showUndoToast(`Copied ${describeCopy(c)} from ${c.from} to ${where ?? (n === 1 ? nameOf([...before.keys()][0]) : `${n} photos`)}.${note}`)
+    return n
+  }
+
+  /** Put back every photo the last paste changed (each photo can also undo it with Ctrl+Z). */
+  const undoLastPaste = async () => {
+    const last = lastPaste
+    if (!last || copyBusy) return
+    setLastPaste(null)
+    setUndoToast(null)
+    const kept: string[] = []
+    for (const [path, e] of last.before) {
+      // Edited again since the paste: undoing here would throw those later edits away.
+      if (editsByPath.current.get(path) !== last.after.get(path)) {
+        kept.push(nameOf(path))
+        continue
+      }
+      mutate(path, (cur) => {
+        // Camera Raw keys ever written stay listed, so autosave takes a removed preset out of the sidecar.
+        const crsHistory = [...new Set([...(cur.crsHistory ?? []), ...Object.keys(cur.crs ?? {}), ...(e.crsHistory ?? [])])]
+        return { ...e, crsHistory: crsHistory.length ? crsHistory : undefined }
+      })
+      if (path !== currentPath.current && autoExportRef.current) {
+        await saveNow(path)
+        exportPhotoRef.current(path, true).catch(() => undefined)
+      }
+    }
+    flash(
+      kept.length
+        ? `Undid the ${last.label}, except on ${kept.slice(0, 3).join(', ')}${kept.length > 3 ? ` and ${kept.length - 3} more` : ''}, edited since. Use Ctrl+Z there.`
+        : `Undid the ${last.label}.`
+    )
+  }
+
+  // One-click destinations. "Next" and "all" follow the strip as filtered.
+  const posInStrip = () => visible.indexOf(index)
+  const copyToNext = async () => {
+    if (!current || copyBusy) return
+    const next = visible[posInStrip() + 1]
+    if (next === undefined) {
+      flash('This is the last photo in the strip.')
+      return
+    }
+    const c = await captureFrom(current.path)
+    const target = photos[next].path
+    if (c && (await pasteSettings([target], c))) {
+      setSelected(new Set([target]))
+      openIndex(next)
+    }
+  }
+  const copyToSelected = async () => {
+    if (!current) return
+    const others = targets().filter((k) => k !== current.path)
+    if (!others.length) {
+      flash('Ctrl+click or Shift+click photos in the strip, then copy to the selection.')
+      return
+    }
+    const c = await captureFrom(current.path)
+    if (c) await pasteSettings(others, c, `${others.length} selected photo${others.length === 1 ? '' : 's'}`)
+  }
+  const allOthers = () => visible.map((i) => photos[i].path).filter((k) => k !== current?.path)
+  const copyToAll = async () => {
+    if (!current) return
+    const others = allOthers()
+    if (!others.length) return
+    const c = await captureFrom(current.path)
+    if (c) await pasteSettings(others, c, filter === 'all' ? `all ${others.length} other photos` : `all ${others.length} other photos shown`)
+  }
+  const pasteFromPrevious = async () => {
+    if (!current) return
+    const prev = visible[posInStrip() - 1]
+    if (prev === undefined) {
+      flash('There’s no photo before this one in the strip.')
+      return
+    }
+    const c = await captureFrom(photos[prev].path)
+    if (c) await pasteSettings(targets(), c)
   }
 
   const makeVirtualCopy = async () => {
@@ -1560,11 +1721,12 @@ export default function App() {
   }
   const [photoMenu, setPhotoMenu] = useState(false)
   useEffect(() => {
-    if (!photoMenu) return
+    if (!photoMenu && !copyPop) return
     const close = (e: Event) => {
       if (e instanceof KeyboardEvent && e.key !== 'Escape') return
       if (e.type === 'pointerdown' && (e.target as HTMLElement).closest('.menu-anchor')) return
       setPhotoMenu(false)
+      setCopyPop(false)
     }
     window.addEventListener('pointerdown', close)
     window.addEventListener('keydown', close)
@@ -1572,7 +1734,7 @@ export default function App() {
       window.removeEventListener('pointerdown', close)
       window.removeEventListener('keydown', close)
     }
-  }, [photoMenu])
+  }, [photoMenu, copyPop])
 
   // ---------- crop, straighten, lens ----------
   const [showCrop, setShowCrop] = useState<{ path: string; url: string } | null>(null)
@@ -1884,9 +2046,30 @@ export default function App() {
         copySettings()
         return
       }
-      if (!typing && mod && e.shiftKey && (e.key === 'v' || e.key === 'V')) {
+      if (!typing && mod && e.shiftKey && !e.altKey && (e.key === 'v' || e.key === 'V')) {
         e.preventDefault()
-        pasteSettings(targets())
+        if (clip) pasteSettings(targets())
+        else flash('Copy a photo’s edits first (Ctrl+Shift+C).')
+        return
+      }
+      if (!typing && mod && e.altKey && (e.key === 'v' || e.key === 'V' || e.code === 'KeyV')) {
+        e.preventDefault()
+        pasteFromPrevious()
+        return
+      }
+      if (!typing && mod && e.shiftKey && e.key === 'ArrowRight' && current) {
+        e.preventDefault()
+        copyToNext()
+        return
+      }
+      if (!typing && mod && e.shiftKey && (e.key === 's' || e.key === 'S') && current) {
+        e.preventDefault()
+        copyToSelected()
+        return
+      }
+      if (!typing && mod && e.shiftKey && (e.key === 'a' || e.key === 'A') && current) {
+        e.preventDefault()
+        copyToAll()
         return
       }
       if (!typing && mod && e.key === "'") {
@@ -2038,29 +2221,74 @@ export default function App() {
               {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
             </span>
             <span className="menu-anchor">
-              <button className={photoMenu ? 'active' : ''} onClick={() => setPhotoMenu((v) => !v)} disabled={!ready} title="Copy, paste and sync settings, virtual copies">
+              <button
+                className={`copy-edits-btn ${copyPop ? 'active' : ''}`}
+                onClick={() => {
+                  setPhotoMenu(false)
+                  setCopyPop((v) => !v)
+                }}
+                disabled={!ready}
+                title="Copy this photo’s colour, grading and light to the next photo, a selection or every photo"
+              >
+                Copy edits ▾
+              </button>
+              {copyPop && current && (
+                <CopyEditsPopover
+                  fromName={current.name}
+                  groups={copyGroups}
+                  onGroups={setCopyGroups}
+                  nextName={visible[posInStrip() + 1] !== undefined ? photos[visible[posInStrip() + 1]].name : null}
+                  selectedCount={targets().filter((k) => k !== current.path).length}
+                  allCount={allOthers().length}
+                  filtered={filter !== 'all'}
+                  busy={copyBusy}
+                  clipFrom={clip?.from ?? null}
+                  undoLabel={lastPaste?.label ?? null}
+                  onNext={() => {
+                    setCopyPop(false)
+                    copyToNext()
+                  }}
+                  onSelected={copyToSelected}
+                  onAll={copyToAll}
+                  onCopy={() => {
+                    setCopyPop(false)
+                    copySettings()
+                  }}
+                  onPaste={() => pasteSettings(targets())}
+                  onPastePrevious={pasteFromPrevious}
+                  onUndo={undoLastPaste}
+                />
+              )}
+            </span>
+            <span className="menu-anchor">
+              <button className={photoMenu ? 'active' : ''} onClick={() => {
+                setCopyPop(false)
+                setPhotoMenu((v) => !v)
+              }} disabled={!ready} title="Copy, paste and sync settings, virtual copies">
                 Photo ▾
               </button>
               {photoMenu && (
                 <div className="menu" onClick={() => setPhotoMenu(false)}>
                   <button onClick={copySettings}>
-                    Copy settings <kbd>Ctrl+Shift+C</kbd>
+                    Copy edits <kbd>Ctrl+Shift+C</kbd>
                   </button>
-                  <button onClick={() => pasteSettings(current ? [current.path] : [])} disabled={!clip}>
-                    Paste settings{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
+                  <button onClick={() => pasteSettings(targets())} disabled={!clip}>
+                    Paste edits{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
                   </button>
-                  <button
-                    onClick={() =>
-                      edits &&
-                      pasteSettings(
-                        targets().filter((k) => k !== current?.path),
-                        { from: current?.name ?? '', global: { ...edits.global }, crs: edits.crs, look: edits.look, lens: edits.lens }
-                      )
-                    }
-                    disabled={targets().length < 2}
-                  >
-                    {targets().length > 1 ? `Sync this photo’s settings to the other ${targets().length - 1} selected` : 'Sync settings to selected photos (Ctrl+click to select)'}
+                  <button onClick={pasteFromPrevious} disabled={posInStrip() <= 0}>
+                    Paste from previous photo <kbd>Ctrl+Alt+V</kbd>
                   </button>
+                  <div className="menu-sep" />
+                  <button onClick={copyToNext} disabled={visible[posInStrip() + 1] === undefined}>
+                    Copy edits to next photo <kbd>Ctrl+Shift+→</kbd>
+                  </button>
+                  <button onClick={copyToSelected} disabled={targets().length < 2}>
+                    Copy edits to selected photos <kbd>Ctrl+Shift+S</kbd>
+                  </button>
+                  <button onClick={copyToAll} disabled={!allOthers().length}>
+                    Copy edits to all photos <kbd>Ctrl+Shift+A</kbd>
+                  </button>
+                  {lastPaste && <button onClick={undoLastPaste}>Undo {lastPaste.label}</button>}
                   <div className="menu-sep" />
                   <button onClick={makeVirtualCopy}>
                     Make a virtual copy <kbd>Ctrl+'</kbd>
@@ -2555,6 +2783,21 @@ export default function App() {
               </button>
             </div>
           ))}
+        </div>
+      )}
+      {undoToast && !toast && (
+        <div className="toast with-action">
+          <span>{undoToast}</span>
+          {lastPaste && (
+            <button className="small" onClick={undoLastPaste} disabled={!!copyBusy}>
+              Undo
+            </button>
+          )}
+        </div>
+      )}
+      {copyBusy && !copyPop && (
+        <div className="toast">
+          <span className="spinner" /> {copyBusy}
         </div>
       )}
       {showSettings && settings && <SettingsDialog settings={settings} onChange={setSettings} onClose={() => setShowSettings(false)} />}

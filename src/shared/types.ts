@@ -128,6 +128,8 @@ export interface PointEdit {
   gen?: GenerativeEdit
   /** Created by "Suggest fixes". */
   suggested?: boolean
+  /** Set on a local edit pasted from another photo ("<photo>#<pin id>"), so pasting again replaces it. */
+  copiedFrom?: string
 }
 
 /**

@@ -405,3 +405,48 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .ai-notice-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-notice-close { background: transparent; border: 0; padding: 2px 4px; color: var(--muted); cursor: pointer; font-size: 11px; }
 @keyframes ai-notice-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* Copy edits: one popover to send this photo's look to the next photo, a selection or every photo */
+.copy-pop {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 55; width: 340px; padding: 12px;
+  border-radius: 12px; background: rgba(38,38,44,0.97); backdrop-filter: blur(24px);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(255,255,255,0.12);
+  display: flex; flex-direction: column; gap: 10px; animation: copy-pop-in 0.14s ease-out;
+}
+@keyframes copy-pop-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } to { opacity: 1; transform: none; } }
+.copy-pop kbd { font-family: inherit; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.copy-pop-head { padding: 0 2px; }
+.copy-pop-title { font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
+.copy-pop-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy-targets { display: flex; flex-direction: column; gap: 4px; }
+.copy-target {
+  display: flex; align-items: center; gap: 10px; text-align: left; width: 100%; padding: 8px 10px;
+  border-radius: 9px; border: 0.5px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.04); box-shadow: none;
+}
+.copy-target:hover:not(:disabled) { background: rgba(255,255,255,0.09); border-color: rgba(255,255,255,0.14); }
+.copy-target.primary-target { background: rgba(10,132,255,0.16); border-color: rgba(10,132,255,0.35); }
+.copy-target.primary-target:hover:not(:disabled) { background: rgba(10,132,255,0.26); border-color: rgba(10,132,255,0.55); }
+.copy-target-icon { width: 26px; height: 26px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.07); font-size: 14px; flex: none; }
+.primary-target .copy-target-icon { background: #0a84ff; color: #fff; }
+.copy-target-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.copy-target-name { font-weight: 500; }
+.copy-target-meta { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy-busy { font-size: 12px; color: var(--accent-2); padding: 0 2px; }
+.copy-what-head { display: flex; justify-content: space-between; align-items: baseline; padding: 4px 2px 0; border-top: 0.5px solid rgba(255,255,255,0.1); padding-top: 10px; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.copy-presets { display: inline-flex; gap: 6px; align-items: baseline; }
+.copy-presets .link-button { color: #4ea1ff; }
+.copy-presets .link-button.on { color: var(--text); font-weight: 600; }
+.copy-presets .dot { color: var(--muted); }
+.copy-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; }
+.copy-group { display: flex; align-items: center; gap: 7px; padding: 4px 4px; border-radius: 6px; font-size: 12px; cursor: default; }
+.copy-group:hover { background: rgba(255,255,255,0.05); }
+.copy-group.extra span { color: var(--muted); }
+.copy-group input { accent-color: #0a84ff; margin: 0; }
+.copy-note { margin: 0; padding: 0 2px; font-size: 11px; color: var(--muted); }
+.copy-foot { display: flex; gap: 4px; border-top: 0.5px solid rgba(255,255,255,0.1); padding-top: 10px; }
+.copy-foot-btn { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 5px 4px; font-size: 12px; background: transparent; border: none; box-shadow: none; border-radius: 7px; }
+.copy-foot-btn:hover:not(:disabled) { background: rgba(255,255,255,0.07); }
+.copy-foot-btn kbd { font-size: 10px; }
+.copy-undo { align-self: stretch; font-size: 12px; background: rgba(255,255,255,0.05); border: none; box-shadow: none; border-radius: 8px; padding: 6px; }
+.copy-undo:hover:not(:disabled) { background: rgba(255,255,255,0.1); }
+.toast.with-action { display: flex; align-items: center; gap: 14px; }
+.toast.with-action button { flex: none; }
