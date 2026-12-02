@@ -340,9 +340,10 @@ export async function syncProject(
   const result: SyncResult = { proofsAdded: 0, editsSent: 0, picks: 0, notes: 0, failed: [] }
 
   const entries = (await listFolder(folder)).filter((e) => !e.copy)
-  let rows = await restAll<Row>(
+  const rows = await restAll<Row>(
     `gallery_photos?gallery_id=eq.${link.galleryId}&select=id,original_filename,sort_order,file_url,edited_file_url,edited_thumbnail_url&order=sort_order.asc`
   )
+  const allRows: Row[] = [...rows]
   const rowByKey = new Map<string, Row>()
   const rowByName = new Map<string, Row>()
   for (const r of rows) {
@@ -351,34 +352,42 @@ export async function syncProject(
     rowByName.set(r.original_filename.toLowerCase(), r)
   }
   // RAW+JPEG pairs share a stem; the exporter then names the finished files IMG_0001_CR3.jpg and
-  // IMG_0001_JPG.jpg (see outputName), so they must be told apart by extension, not by stem.
+  // IMG_0001_JPG.jpg (see outputName), so they are told apart by extension, not by stem.
   const stemCount = new Map<string, number>()
   for (const e of entries) stemCount.set(photoKeyOf(e.name), (stemCount.get(photoKeyOf(e.name)) ?? 0) + 1)
   const clashes = (e: PhotoEntry): boolean => (stemCount.get(photoKeyOf(e.name)) ?? 0) > 1
   const rowFor = (e: PhotoEntry): Row | undefined => rowByName.get(e.name.toLowerCase()) ?? (clashes(e) ? undefined : rowByKey.get(photoKeyOf(e.name)))
-  const renderKey = (e: PhotoEntry): string => photoKeyOf(clashes(e) ? `${e.name.replace(/\.[^.]+$/, '')}_${e.name.split('.').pop()}` : e.name)
-  const entryByRender = new Map(entries.map((e) => [renderKey(e), e]))
+  const exporterBase = (e: PhotoEntry): string => (clashes(e) ? `${e.name.replace(/\.[^.]+$/, '')}_${e.name.split('.').pop()}` : e.name.replace(/\.[^.]+$/, '')).toLowerCase()
+  /** The photo a rendered file is the finished version of. Virtual copies stay separate photos. */
+  const entryForRender = (fileName: string): PhotoEntry | undefined => {
+    const base = fileName.replace(/\.[^.]+$/, '').toLowerCase()
+    if (/_copy\d+$/.test(base)) return undefined
+    return entries.find((e) => exporterBase(e) === base) ?? entries.find((e) => !clashes(e) && photoKeyOf(e.name) === photoKeyOf(fileName))
+  }
 
-  // Finished JPEGs the editor rendered into `edited/`, by photo.
+  // Finished JPEGs the editor rendered into `edited/`. One per target: a photo, or (for a file
+  // with no original here, e.g. a virtual copy) the file itself.
   const editedDir = editedDirFor(path.join(folder, 'x'))
-  const rendered = new Map<string, { file: string; sig: string }>()
+  interface Rendered { file: string; sig: string; mtime: number; entry?: PhotoEntry }
+  const rendered = new Map<string, Rendered>()
   try {
     for (const f of await fs.readdir(editedDir)) {
       if (!RENDERED.test(f)) continue
       const full = path.join(editedDir, f)
       const st = await fs.stat(full)
-      const key = photoKeyOf(f)
+      const entry = entryForRender(f)
+      const key = entry ? 'e:' + entry.path.toLowerCase() : 'f:' + f.toLowerCase()
       const prev = rendered.get(key)
-      if (!prev || st.mtimeMs > Number(prev.sig.split('-')[1])) rendered.set(key, { file: full, sig: `${st.size}-${Math.round(st.mtimeMs)}` })
+      if (!prev || st.mtimeMs > prev.mtime) rendered.set(key, { file: full, sig: `${st.size}-${Math.round(st.mtimeMs)}`, mtime: st.mtimeMs, entry })
     }
   } catch {
     /* no edited folder yet */
   }
 
-  const rowOfRender = (key: string): Row | undefined => {
-    const e = entryByRender.get(key)
-    return e ? rowFor(e) : rowByKey.get(key)
-  }
+  // The row a rendered file belongs on: its photo's own row, else the finished-only row an earlier
+  // push created under the rendered file's name.
+  const rowOfRender = (r: Rendered): Row | undefined =>
+    (r.entry ? rowFor(r.entry) : undefined) ?? rowByName.get(path.basename(r.file).toLowerCase())
   const wantProof = (e: PhotoEntry): boolean => {
     if (e.flag === 'reject') return false
     if (opts.proofs === 'all') return true
@@ -387,7 +396,7 @@ export async function syncProject(
   }
   const proofs = entries.filter((e) => !rowFor(e) && wantProof(e))
   const edits = [...rendered].filter(([key, r]) => {
-    const row = rowOfRender(key)
+    const row = rowOfRender(r)
     const sent = link.sentEdits[key]
     // Send what is new or changed, and anything whose finished version was taken off the site.
     return !row?.edited_file_url || sent !== r.sig
@@ -411,6 +420,7 @@ export async function syncProject(
       })
       rowByKey.set(photoKeyOf(e.name), made[0])
       rowByName.set(e.name.toLowerCase(), made[0])
+      allRows.push(made[0])
       result.proofsAdded++
     } catch (err) {
       result.failed.push({ name: e.name, reason: err instanceof Error ? err.message : String(err) })
@@ -428,7 +438,7 @@ export async function syncProject(
       const thumb = await sharp(data, { limitInputPixels: false }).rotate().resize(480, 480, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 75 }).toBuffer()
       const fileUrl = await up.put(data, name, 'image/jpeg')
       const thumbUrl = await up.put(thumb, 'thumb_' + name, 'image/jpeg')
-      const row = rowOfRender(key)
+      const row = rowOfRender(r)
       const now = new Date().toISOString()
       if (row) {
         await rest(`gallery_photos?id=eq.${row.id}`, { method: 'PATCH', body: { edited_file_url: fileUrl, edited_thumbnail_url: thumbUrl, edited_at: now } })
@@ -445,7 +455,8 @@ export async function syncProject(
             edited_thumbnail_url: thumbUrl, edited_at: now, original_filename: name, file_size: data.length, sort_order: order++
           }
         })
-        rowByKey.set(key, made[0])
+        rowByName.set(name.toLowerCase(), made[0])
+        allRows.push(made[0])
       }
       sentEdits[key] = r.sig
       result.editsSent++
@@ -459,8 +470,8 @@ export async function syncProject(
   let notes = link.notes
   let clientPicked = link.clientPicked
   if (opts.pull) {
-    rows = [...rowByKey.values()]
-    const ids = rows.map((r) => r.id)
+    const pullRows = [...new Map(allRows.map((r) => [r.id, r])).values()]
+    const ids = pullRows.map((r) => r.id)
     const hearts: Array<{ photoId: string; confirmed: boolean }> = []
     const noteRows: Array<{ photo_id: string; comment: string; created_at: string }> = []
     for (const part of chunks(ids, 80)) {
@@ -472,13 +483,13 @@ export async function syncProject(
       noteRows.push(...c)
     }
     const heartIds = new Set(hearts.map((h) => h.photoId))
-    const nameById = new Map(rows.map((r) => [r.id, r.original_filename ?? '']))
+    const nameById = new Map(pullRows.map((r) => [r.id, r.original_filename ?? '']))
     notes = noteRows.map((n) => ({ photoName: nameById.get(n.photo_id) ?? '', comment: n.comment, at: n.created_at }))
 
     const marks: Array<{ key: string; mark: CullMark | null }> = []
     clientPicked = []
     for (const e of entries) {
-      const key = photoKeyOf(e.name)
+      const key = e.path.toLowerCase()
       const keep: CullMark = { stars: e.stars, flag: e.flag, reason: e.cullReason, issues: e.cullIssues, burst: e.burst, best: e.bestOfBurst }
       if (rowFor(e) && heartIds.has(rowFor(e)!.id)) {
         clientPicked.push(key)
