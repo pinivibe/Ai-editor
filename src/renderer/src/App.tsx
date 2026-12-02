@@ -944,7 +944,7 @@ export default function App() {
         const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height, photoPath: path })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
-        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly, tgt === 'background')
+        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly, tgt === 'background' || painted)
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
         // Say what really changed, measured from the pixels, not what was hoped for.

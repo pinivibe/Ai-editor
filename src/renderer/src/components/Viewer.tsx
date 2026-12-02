@@ -141,6 +141,11 @@ export function Viewer(props: Props) {
   const strokeFn = props.paintSelect ? props.onPaintSelect : props.onBrush
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null)
   const down = useRef(false)
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+  // Extending a painted selection moves focus to the photo: give it back to the prompt.
+  useEffect(() => {
+    if (draft?.painted) promptRef.current?.focus()
+  }, [draft?.masks])
   const toPhoto = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect()
     return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, rw: r.width, rh: r.height }
@@ -253,6 +258,7 @@ export function Viewer(props: Props) {
               onClick={(e) => e.stopPropagation()}
             >
               <textarea
+                ref={promptRef}
                 autoFocus
                 placeholder={draft.painted ? 'What should change in the painted area? e.g. “warmer and brighter” or “make the dress red”' : 'What should change here? e.g. “sky is too bright, bring back the clouds”'}
                 value={text}
