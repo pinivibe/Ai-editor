@@ -82,6 +82,16 @@ describe('copy edits', () => {
     expect(describeCopy(c)).toBe('the whole look plus local edits and crop and straighten')
   })
 
+  it('copying again from the same photo drops pasted edits deleted there since', () => {
+    const src = source()
+    const c1 = captureEdits(src, ['local'], { name: 'A.jpg', path: '/a.jpg' })
+    const b = pasteEdits(emptyEdits(), c1, id)
+    b.points.push(pin({ id: 'own' }))
+    src.points = src.points.filter((p) => p.id !== 'sky')
+    const c2 = captureEdits(src, ['local'], { name: 'A.jpg', path: '/a.jpg' })
+    expect(pasteEdits(b, c2, id).points.map((p) => p.id)).toEqual(['own'])
+  })
+
   it('a copy with no preset removes the target preset, and keeps an undo point for the look', () => {
     const plain = emptyEdits()
     const c = captureEdits(plain, DEFAULT_COPY_GROUPS, { name: 'B.jpg', path: '/b.jpg' })

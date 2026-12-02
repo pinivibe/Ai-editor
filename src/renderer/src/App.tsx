@@ -1471,7 +1471,8 @@ export default function App() {
   /** Paste a copy onto photos. Each photo keeps its own undo step, and the whole paste can be undone at once. */
   const pasteSettings = async (keys: string[], from: CopiedEdits | null = clip, where?: string) => {
     const c = from
-    const list = c ? keys.filter((k) => k !== c.fromPath) : []
+    // Pasting back onto the source is allowed: it restores what was copied.
+    const list = c ? keys : []
     if (!c || !list.length || copyBusy) return 0
     const before = new Map<string, PhotoEdits>()
     const after = new Map<string, PhotoEdits>()

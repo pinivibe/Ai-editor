@@ -88,7 +88,7 @@ export function captureEdits(e: PhotoEdits, groups: readonly CopyGroup[], from: 
   if (g.has('local')) {
     out.locals = e.points
       .filter(isCopyableLocal)
-      .map((p) => ({ ...p, thread: [...p.thread], adjustments: { ...p.adjustments }, copiedFrom: p.copiedFrom ?? `${from.path}#${p.id}` }))
+      .map((p) => ({ ...p, thread: [...p.thread], adjustments: { ...p.adjustments }, copiedFrom: `${from.path}#${p.id}` }))
   }
   return out
 }
@@ -134,9 +134,10 @@ export function pasteEdits(target: PhotoEdits, c: CopiedEdits, newId: () => stri
   if (g.has('lens')) next = { ...next, lens: c.lens ? { ...c.lens } : undefined }
   if (g.has('crop')) next = { ...next, geometry: c.geometry ? { ...c.geometry } : undefined }
   if (g.has('local') && c.locals) {
-    // Pasting again replaces the earlier pasted copies instead of stacking duplicates.
-    const incoming = new Set(c.locals.map((p) => p.copiedFrom))
-    const kept = next.points.filter((p) => !p.copiedFrom || !incoming.has(p.copiedFrom))
+    // Pasting again from the same photo replaces everything pasted from it before (including
+    // edits since deleted there) instead of stacking duplicates.
+    const fromSource = `${c.fromPath}#`
+    const kept = next.points.filter((p) => !p.copiedFrom?.startsWith(fromSource))
     const pasted = c.locals.map((p) => ({ ...p, id: newId(), thread: [...p.thread], adjustments: { ...p.adjustments } }))
     next = { ...next, points: [...kept, ...pasted] }
   }
