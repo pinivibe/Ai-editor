@@ -133,6 +133,8 @@ export interface PointEdit {
   selection?: SelectionSpec
   /** Set once the selection was changed by hand (brush, add, subtract, invert). */
   maskEdited?: boolean
+  /** The selection was painted with the brush before commenting: it is exactly the area to change. */
+  painted?: boolean
   /**
    * How far the edit blends out into its surroundings, as a fraction of the image's long edge
    * (full strength inside the selection, fading to nothing over this distance; see blendMask).

@@ -12,6 +12,11 @@ export interface DraftState {
   /** Which candidate is used. */
   pick?: number
   fallback?: boolean
+  /** Made by painting with the brush (the mask is final, no model edge snapping). */
+  painted?: boolean
+  /** Where the prompt box opens (0..1): beside the end of the stroke. */
+  ax?: number
+  ay?: number
 }
 
 /** Editing a pin's selection by hand. */
@@ -35,6 +40,9 @@ interface Props {
   /** Brush radius as a fraction of the photo's long edge. */
   brushSize?: number
   onBrush?: (phase: 'down' | 'move' | 'up', x: number, y: number) => void
+  /** Brush-to-select: drag paints a new selection, a prompt box opens on release. */
+  paintSelect?: boolean
+  onPaintSelect?: (phase: 'down' | 'move' | 'up', x: number, y: number) => void
   onDraftPick?: (pick: number) => void
   /** Generated layers (full-frame transparent images), drawn over the photo in pin order. */
   genUrls: string[]
@@ -131,9 +139,15 @@ export function Viewer(props: Props) {
     ctx.putImageData(id, 0, 0)
   }, [overlayMask, outlineMask, width, height])
 
-  const painting = props.maskTool === 'brush' || props.maskTool === 'erase'
+  const painting = !!props.paintSelect || props.maskTool === 'brush' || props.maskTool === 'erase'
+  const strokeFn = props.paintSelect ? props.onPaintSelect : props.onBrush
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null)
   const down = useRef(false)
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+  // Extending a painted selection moves focus to the photo: give it back to the prompt.
+  useEffect(() => {
+    if (draft?.painted) promptRef.current?.focus()
+  }, [draft?.masks])
   const toPhoto = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect()
     return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, rw: r.width, rh: r.height }
@@ -156,9 +170,11 @@ export function Viewer(props: Props) {
     return () => el.removeEventListener('wheel', onWheel)
   }, [])
 
+  // A new draft starts with an empty box; extending a painted selection keeps what was typed.
+  const draftKey = draft ? (draft.painted ? 'painted' : `${draft.x},${draft.y}`) : ''
   useEffect(() => {
     setText('')
-  }, [draft?.x, draft?.y])
+  }, [draftKey])
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (painting) return
@@ -180,27 +196,29 @@ export function Viewer(props: Props) {
   return (
     <div className="viewer" ref={wrapRef}>
       <div
-        className={['stage', props.maskTool ? `mask-${props.maskTool}` : ''].join(' ')}
+        className={['stage', props.paintSelect ? 'mask-brush paint-select' : props.maskTool ? `mask-${props.maskTool}` : ''].join(' ')}
         style={{ width: box.w, height: box.h }}
         onClick={handleClick}
         onPointerDown={(e) => {
           if (!painting || e.button !== 0) return
+          // Pins and the prompt box are clicked, not painted over.
+          if ((e.target as HTMLElement).closest('.pin, .draft-box')) return
           const p = toPhoto(e)
           down.current = true
           ;(e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId)
-          props.onBrush?.('down', p.x, p.y)
+          strokeFn?.('down', p.x, p.y)
         }}
         onPointerMove={(e) => {
           if (!painting) return
           const p = toPhoto(e)
           setCursor({ x: p.x, y: p.y })
-          if (down.current) props.onBrush?.('move', p.x, p.y)
+          if (down.current) strokeFn?.('move', p.x, p.y)
         }}
         onPointerUp={(e) => {
           if (!painting || !down.current) return
           down.current = false
           const p = toPhoto(e)
-          props.onBrush?.('up', p.x, p.y)
+          strokeFn?.('up', p.x, p.y)
         }}
         onPointerLeave={() => setCursor(null)}
       >
@@ -209,7 +227,7 @@ export function Viewer(props: Props) {
         <canvas ref={overlayRef} width={width} height={height} className="overlay-canvas" />
         {painting && cursor && (
           <div
-            className={`brush-cursor ${props.maskTool}`}
+            className={`brush-cursor ${props.paintSelect ? 'brush' : props.maskTool}`}
             style={{
               left: `${cursor.x * 100}%`,
               top: `${cursor.y * 100}%`,
@@ -254,13 +272,14 @@ export function Viewer(props: Props) {
               +
             </div>
             <div
-              className={`draft-box ${draft.x > 0.6 ? 'left' : ''} ${draft.y > 0.7 ? 'up' : ''}`}
-              style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%` }}
+              className={`draft-box ${(draft.ax ?? draft.x) > 0.6 ? 'left' : ''} ${(draft.ay ?? draft.y) > 0.7 ? 'up' : ''}`}
+              style={{ left: `${(draft.ax ?? draft.x) * 100}%`, top: `${(draft.ay ?? draft.y) * 100}%` }}
               onClick={(e) => e.stopPropagation()}
             >
               <textarea
+                ref={promptRef}
                 autoFocus
-                placeholder="What should change here? e.g. “sky is too bright, bring back the clouds”"
+                placeholder={draft.painted ? 'What should change in the painted area? e.g. “warmer and brighter” or “make the dress red”' : 'What should change here? e.g. “sky is too bright, bring back the clouds”'}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={onKey}
@@ -282,7 +301,7 @@ export function Viewer(props: Props) {
                 </div>
               )}
               <div className="draft-actions">
-                <span className="hint">{draft.masking ? 'Selecting…' : draft.fallback ? 'No object found: soft circle' : 'Enter to apply'}</span>
+                <span className="hint">{draft.masking ? 'Selecting…' : draft.fallback ? 'No object found: soft circle' : draft.painted ? 'Keep painting to add more · Enter to apply' : 'Enter to apply'}</span>
                 <button className="ghost" onClick={props.onCancelDraft}>
                   Cancel
                 </button>
