@@ -8,8 +8,10 @@ import {
   type PhotoEdits,
   type PhotoEntry,
   type PointEdit,
-  type PreviewInfo
+  type PreviewInfo,
+  RAW_EXTENSIONS
 } from '@shared/types'
+import { realPath } from '@shared/photoKey'
 import { renderPreview, type PreviewLayer } from '@shared/preview'
 import { effectiveGlobal } from '@shared/xmp'
 import { api, type AppSettings, type ExportStatus } from './api'
@@ -49,6 +51,9 @@ const PROXY_EDGE = 640
 const uid = () => Math.random().toString(36).slice(2, 10)
 const now = () => new Date().toISOString()
 
+const onWindows = typeof navigator !== 'undefined' && /Windows/.test(navigator.userAgent)
+const isRawFile = (p: string) => RAW_EXTENSIONS.includes((realPath(p).split('.').pop() ?? '').toLowerCase())
+
 interface Loaded {
   path: string
   info: PreviewInfo
@@ -68,6 +73,10 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [edits, setEdits] = useState<PhotoEdits | null>(null)
   const [rendered, setRendered] = useState<ImageData | null>(null)
+  /** The true-colour render is on screen (see "true colour" below). */
+  const holdTrue = useRef(false)
+  /** Bumped to re-run the fast preview with nothing else changed. */
+  const [fastTick, setFastTick] = useState(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<DraftState | null>(null)
   const [showMask, setShowMask] = useState(false)
@@ -307,6 +316,45 @@ export default function App() {
 
   // ---------- export to edited/ ----------
 
+  /**
+   * The masked layers Photoshop stacks over the base render (see shared/layers.ts), with masks
+   * at `maskW` x `maskH`. Used by the export and by the true-colour preview, so both match.
+   */
+  const buildLayers = useCallback(async (path: string, e: PhotoEdits, info: PreviewInfo & { workW: number; workH: number }, maskW: number, maskH: number) => {
+    const fullW = maskW
+    const fullH = maskH
+    const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng && Object.values(p.adjustments).some((v) => v))
+    const exportMasks = new Map<string, string>()
+    for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
+    const previewMasks = masksByPath.current.get(path)
+    // Overlaps are judged on the blended masks: two nearby selections whose fades meet need
+    // a combined layer there, as in the preview.
+    const blended = new Map<string, Float32Array>()
+    for (const p of pins) {
+      const m = previewMasks?.get(p.id)
+      if (m) blended.set(p.id, blendMask(m, info.workW, info.workH, p.feather))
+    }
+    const overlaps = (a: string, b: string) => {
+      const ma = blended.get(a)
+      const mb = blended.get(b)
+      return !!ma && !!mb && masksOverlap(ma, mb)
+    }
+    const label = (id: string) => {
+      const i = e.points.findIndex((p) => p.id === id)
+      return `${i + 1}. ${(e.points[i]?.thread.find((m) => m.role === 'user')?.text ?? 'Point edit').slice(0, 50)}`
+    }
+    const layers = []
+    for (const plan of planLayers(pins.map((p) => p.id), overlaps)) {
+      const masks = plan.pinIds.map((id) => exportMasks.get(id)!)
+      layers.push({
+        pinIds: plan.pinIds,
+        maskPng: masks.length === 1 ? masks[0] : await multiplyMaskPngs(masks),
+        name: plan.pinIds.length === 1 ? label(plan.pinIds[0]) : `Overlap of ${plan.pinIds.map((id) => label(id).split('.')[0]).join(' + ')}`
+      })
+    }
+    return layers
+  }, [])
+
   const exportSeq = useRef(new Map<string, number>())
   const exportPhoto = useCallback(
     async (path: string, quiet = false) => {
@@ -319,35 +367,8 @@ export default function App() {
       if (!e || !info) return
       const fullW = info.fullWidth ?? info.workW
       const fullH = info.fullHeight ?? info.workH
-      const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng && Object.values(p.adjustments).some((v) => v))
-      const exportMasks = new Map<string, string>()
-      for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
+      const layers = await buildLayers(path, e, info, fullW, fullH)
       const previewMasks = masksByPath.current.get(path)
-      // Overlaps are judged on the blended masks: two nearby selections whose fades meet need
-      // a combined layer there, as in the preview.
-      const blended = new Map<string, Float32Array>()
-      for (const p of pins) {
-        const m = previewMasks?.get(p.id)
-        if (m) blended.set(p.id, blendMask(m, info.workW, info.workH, p.feather))
-      }
-      const overlaps = (a: string, b: string) => {
-        const ma = blended.get(a)
-        const mb = blended.get(b)
-        return !!ma && !!mb && masksOverlap(ma, mb)
-      }
-      const label = (id: string) => {
-        const i = e.points.findIndex((p) => p.id === id)
-        return `${i + 1}. ${(e.points[i]?.thread.find((m) => m.role === 'user')?.text ?? 'Point edit').slice(0, 50)}`
-      }
-      const layers = []
-      for (const plan of planLayers(pins.map((p) => p.id), overlaps)) {
-        const masks = plan.pinIds.map((id) => exportMasks.get(id)!)
-        layers.push({
-          pinIds: plan.pinIds,
-          maskPng: masks.length === 1 ? masks[0] : await multiplyMaskPngs(masks),
-          name: plan.pinIds.length === 1 ? label(plan.pinIds[0]) : `Overlap of ${plan.pinIds.map((id) => label(id).split('.')[0]).join(' + ')}`
-        })
-      }
       // Edits made while the masks were prepared stay dirty, so they get their own render.
       if (exportSeq.current.get(path) !== seq) return
       if (editsByPath.current.get(path) === e) dirty.current.delete(path)
@@ -371,7 +392,7 @@ export default function App() {
       await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin })
       if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
     },
-    [flash]
+    [flash, buildLayers]
   )
 
   const autoExportRef = useRef(false)
@@ -395,15 +416,80 @@ export default function App() {
     while (fullImages.current.size > 8) fullImages.current.delete(fullImages.current.keys().next().value!)
   }
 
+  // ---------- Camera Raw colours in the editor ----------
+  //
+  // Raw photos: the live engine starts from Camera Raw's own rendering (every editor slider at
+  // zero) instead of the camera's embedded JPEG, so even the fast preview begins from Adobe's
+  // colours. The embedded JPEG shows first; Camera Raw's swaps in when ready (cached after).
+
+  /** The Camera Raw base each photo is using, and the look (template profile, lens fixes) it was rendered for. */
+  const baseApplied = useRef(new Map<string, { key: string; url: string }>())
+  const baseRequested = useRef(new Map<string, string>())
+  /** Photoshop failed: don't keep asking until this time. */
+  const psDownUntil = useRef(0)
+  const baseLookKey = (e: PhotoEdits) => JSON.stringify([e.crs ?? null, e.lens ?? null])
+
+  /** Swap a photo's working image for Camera Raw's base, keeping the exact same size. */
+  const swapBase = useCallback(async (path: string, url: string, key: string) => {
+    const img = await loadImage(url)
+    const info = infoByPath.current.get(path)
+    if (!info) return
+    const canvas = document.createElement('canvas')
+    canvas.width = info.workW
+    canvas.height = info.workH
+    const ctx = canvas.getContext('2d')!
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    const base = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    baseApplied.current.set(path, { key, url })
+    const next = { ...info, url }
+    infoByPath.current.set(path, next)
+    keepFullImage(path, Promise.resolve(img))
+    const cur = loadedRef.current
+    if (cur?.path === path) setLoaded({ path, info: next, canvas, base })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /** Ask for (or reuse) the Camera Raw base of a raw photo; swaps it in when it arrives. */
+  const ensureBase = useCallback(
+    (path: string, e: PhotoEdits, width: number, height: number, asShotKelvin?: number) => {
+      if (!onWindows || !isRawFile(path) || Date.now() < psDownUntil.current) return null
+      const key = baseLookKey(e)
+      if (baseApplied.current.get(path)?.key === key || baseRequested.current.get(path) === key) return null
+      baseRequested.current.set(path, key)
+      const req = api.cameraRawBase(path, { crs: e.crs, lens: e.lens }, width, height, asShotKelvin)
+      req
+        .then(async (r) => {
+          if (baseRequested.current.get(path) === key) baseRequested.current.delete(path)
+          if ('url' in r) {
+            // Only if it's still the look the photo has.
+            const now = editsByPath.current.get(path)
+            if (!now || baseLookKey(now) === key) await swapBase(path, r.url, key)
+          } else if ('error' in r && r.error !== 'unavailable') psDownUntil.current = Date.now() + 5 * 60_000
+        })
+        .catch(() => baseRequested.current.delete(path))
+      return { key, req }
+    },
+    [swapBase]
+  )
+
   /** Load a photo's preview, edits and masks into memory (used to open it, or to work on it in the background). */
   const prepare = useCallback(async (path: string) => {
-    const info = await api.getPreview(path)
-    const img = await loadImage(info.url)
+    const info0 = await api.getPreview(path)
+    // Already have Camera Raw's base for this photo: start from it straight away.
+    const applied = baseApplied.current.get(path)
+    let info = applied ? { ...info0, url: applied.url } : info0
+    let img = await loadImage(info.url).catch(() => null)
+    if (!img) {
+      baseApplied.current.delete(path)
+      info = info0
+      img = await loadImage(info.url)
+    }
     // The close-up view uses this same full-size image, so zooming in never waits to load it again.
     keepFullImage(path, Promise.resolve(img))
     setFullDims((d) => (d[path]?.w === img.naturalWidth && d[path]?.h === img.naturalHeight ? d : { ...d, [path]: { w: img.naturalWidth, h: img.naturalHeight } }))
     const canvas = toCanvas(img, WORKING_EDGE)
-    const base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+    let base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
     const full = {
       ...info,
       fullWidth: info.fullWidth ?? img.naturalWidth,
@@ -418,6 +504,24 @@ export default function App() {
       if (!editsByPath.current.has(path)) editsByPath.current.set(path, e)
       e = editsByPath.current.get(path)!
     }
+    // Camera Raw base: if it's already rendered (cached), use it before showing anything, so
+    // the photo doesn't change colour a moment after opening. Otherwise it swaps in later.
+    const asked = ensureBase(path, e, img.naturalWidth, img.naturalHeight, info.asShotKelvin)
+    if (asked) {
+      const quick = await Promise.race([asked.req, new Promise<null>((r) => setTimeout(() => r(null), 150))]).catch(() => null)
+      if (quick && 'url' in quick) {
+        const cr = await loadImage(quick.url).catch(() => null)
+        if (cr && cr.naturalWidth === img.naturalWidth && cr.naturalHeight === img.naturalHeight) {
+          const ctx = canvas.getContext('2d')!
+          ctx.imageSmoothingQuality = 'high'
+          ctx.drawImage(cr, 0, 0, canvas.width, canvas.height)
+          base = ctx.getImageData(0, 0, canvas.width, canvas.height)
+          full.url = quick.url
+          baseApplied.current.set(path, { key: asked.key, url: quick.url })
+          keepFullImage(path, Promise.resolve(cr))
+        }
+      }
+    }
     // Decode stored masks at working resolution.
     const maskMap = masksByPath.current.get(path) ?? new Map<string, Float32Array>()
     for (const p of e.points) {
@@ -428,7 +532,7 @@ export default function App() {
     }
     masksByPath.current.set(path, maskMap)
     return { full, canvas, base, e }
-  }, [])
+  }, [ensureBase])
 
   const openIndex = useCallback(
     async (i: number, list = photos) => {
@@ -631,7 +735,8 @@ export default function App() {
       if (!b || ev.data.id !== b.id) return
       busy.current = null
       // Drop frames that belong to a photo we've since navigated away from.
-      if (b.path === currentPath.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
+      // While the true-colour render is on screen, a late fast frame mustn't cover it.
+      if (b.path === currentPath.current && !holdTrue.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
       if (!pending.current) setPreviewBusy(false)
       pump()
     }
@@ -654,8 +759,93 @@ export default function App() {
     }
     const base = useProxy ? proxy.base : loaded.base
     pending.current = { pixels: new Uint8ClampedArray(base.data), layers, w: base.width, h: base.height, path: loaded.path }
+    holdTrue.current = false
     pump()
-  }, [loaded, edits, featheredMasks, proxyMasks, proxy, quality, pump])
+  }, [loaded, edits, featheredMasks, proxyMasks, proxy, quality, pump, fastTick])
+
+  // A different template profile or lens fix changes Camera Raw's base: ask for the new one.
+  const baseLook = edits ? baseLookKey(edits) : ''
+  useEffect(() => {
+    if (!loaded || !edits) return
+    const t = setTimeout(() => {
+      const info = infoByPath.current.get(loaded.path)
+      const dims = fullDims[loaded.path]
+      if (info && dims) ensureBase(loaded.path, edits, dims.w, dims.h, info.asShotKelvin)
+    }, 800)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded?.path, baseLook])
+
+  // ---------- true colour ----------
+  //
+  // Once you pause, Photoshop renders exactly what the export will be (Camera Raw, same settings,
+  // same masked layers) at the editor's size, and it replaces the fast preview on screen.
+  const [trueOn, setTrueOnState] = useState(() => {
+    try {
+      return localStorage.getItem('trueColor') !== '0'
+    } catch {
+      return true
+    }
+  })
+  const setTrueOn = (v: boolean) => {
+    setTrueOnState(v)
+    try {
+      localStorage.setItem('trueColor', v ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+  }
+  const [trueState, setTrueState] = useState<{ s: 'off' | 'waiting' | 'rendering' | 'shown' | 'error'; msg?: string }>({ s: 'off' })
+  const trueSeq = useRef(0)
+  const [trueRetry, setTrueRetry] = useState(0)
+  useEffect(() => {
+    const seq = ++trueSeq.current
+    if (!trueOn || !onWindows || !loaded || !edits) {
+      if (holdTrue.current) {
+        // Put the fast preview back.
+        holdTrue.current = false
+        setFastTick((n) => n + 1)
+      }
+      setTrueState({ s: 'off' })
+      return
+    }
+    if (Date.now() < psDownUntil.current) return
+    setTrueState({ s: 'waiting' })
+    const path = loaded.path
+    const W = loaded.canvas.width
+    const H = loaded.canvas.height
+    const t = setTimeout(async () => {
+      try {
+        const info = infoByPath.current.get(path)
+        if (!info) return
+        setTrueState({ s: 'rendering' })
+        const layers = await buildLayers(path, edits, info, W, H)
+        if (seq !== trueSeq.current) return
+        const r = await api.trueColor({ photoPath: path, edits, layers, asShotKelvin: info.asShotKelvin }, W, H)
+        if (seq !== trueSeq.current || 'superseded' in r) return
+        if ('error' in r) {
+          if (r.error === 'unavailable') return setTrueState({ s: 'off' })
+          psDownUntil.current = Date.now() + 5 * 60_000
+          return setTrueState({ s: 'error', msg: r.error })
+        }
+        const img = await loadImage(r.url)
+        if (seq !== trueSeq.current) return
+        const c = document.createElement('canvas')
+        c.width = W
+        c.height = H
+        const ctx = c.getContext('2d')!
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, 0, 0, W, H)
+        holdTrue.current = true
+        setRendered(ctx.getImageData(0, 0, W, H))
+        setTrueState({ s: 'shown' })
+      } catch (err) {
+        if (seq === trueSeq.current) setTrueState({ s: 'error', msg: String(err) })
+      }
+    }, 1200)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trueOn, loaded, edits, featheredMasks, trueRetry])
 
   // ---------- point comments ----------
 
@@ -2922,6 +3112,39 @@ export default function App() {
             <div className="busy-chip" role="status">
               <span className="spinner" /> {busyLabel ?? 'Updating preview…'}
             </div>
+          )}
+          {current && loaded?.path === current.path && onWindows && !compare && !showOriginal && (
+            <button
+              className={`true-color-chip ${zoom ? 'fast' : trueState.s}`}
+              onClick={() => {
+                if (trueState.s === 'error') {
+                  psDownUntil.current = 0
+                  setTrueRetry((n) => n + 1)
+                } else setTrueOn(!trueOn)
+              }}
+              title={
+                zoom
+                  ? 'Close-ups use the fast preview. Zoom back out to see the true colours from Photoshop.'
+                  : trueState.s === 'error'
+                    ? `Photoshop couldn't render the true colours: ${trueState.msg ?? ''} Click to try again.`
+                    : trueOn
+                      ? 'True colour: once you pause, Photoshop renders exactly what the export will look like and shows it here. Click to turn off.'
+                      : 'Showing the fast preview only. Click to see the true colours from Photoshop once you pause.'
+              }
+            >
+              <span className="dot" />
+              {zoom
+                ? 'Fast preview'
+                : trueState.s === 'shown'
+                  ? 'True colour'
+                  : trueState.s === 'rendering'
+                    ? 'Fast preview · rendering true colour…'
+                    : trueState.s === 'waiting'
+                      ? 'Fast preview'
+                      : trueState.s === 'error'
+                        ? 'True colour unavailable'
+                        : 'Fast preview · true colour off'}
+            </button>
           )}
           {current && !compare && !zoom && (
             <div className="caption">

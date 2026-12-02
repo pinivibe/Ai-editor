@@ -477,3 +477,14 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .group-toggle { color: var(--muted); font-weight: 600; font-size: 11px; padding: 0; }
 .auto-row { display: flex; gap: 6px; margin: -4px 0 12px; }
 .auto-row button { flex: 1; white-space: nowrap; }
+
+/* True colour: is the photo on screen Photoshop's exact export render, or the fast preview? */
+.true-color-chip { position: absolute; right: 14px; bottom: 14px; z-index: 5; display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px; font-size: 12px; border: none; color: rgba(255,255,255,0.85); background: rgba(30,30,34,0.85); backdrop-filter: blur(12px); box-shadow: 0 4px 16px rgba(0,0,0,0.35), 0 0 0 0.5px rgba(255,255,255,0.12); cursor: pointer; }
+.true-color-chip .dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,0.35); flex: none; }
+.true-color-chip.shown .dot { background: #6fd18a; box-shadow: 0 0 6px rgba(111,209,138,0.7); }
+.true-color-chip.shown { color: #b9f0c9; }
+.true-color-chip.waiting .dot, .true-color-chip.rendering .dot { background: #ffcc4d; }
+.true-color-chip.rendering .dot { animation: true-color-pulse 1s ease-in-out infinite; }
+.true-color-chip.error .dot { background: #ff7a70; }
+.true-color-chip.off { color: rgba(255,255,255,0.55); }
+@keyframes true-color-pulse { 50% { opacity: 0.3; } }

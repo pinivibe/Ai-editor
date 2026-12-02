@@ -2,6 +2,8 @@ import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'elect
 import electronUpdater from 'electron-updater'
 import type { FSWatcher } from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
+import crypto from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { exiftool } from 'exiftool-vendored'
@@ -18,6 +20,7 @@ import {
   editedDirFor,
   genDirFor,
   getPreview,
+  isRaw,
   createVirtualCopy,
   listPaths,
   loadEdits,
@@ -27,7 +30,7 @@ import {
   syncLightroomSidecar,
   watchFolder
 } from './library'
-import { detectPhotoshop, renderWithPhotoshop } from './photoshop'
+import { detectPhotoshop, renderCameraRawBase, renderTrueColor, renderWithPhotoshop } from './photoshop'
 import { paintWithImageAi } from './imageAi'
 import {
   createStudioGallery,
@@ -110,7 +113,8 @@ function createWindow(): void {
     if (busy > 0 || pending.size > 0) {
       // Finish renders in the background, then quit.
       win?.hide()
-      await queue
+      dropPreviews()
+      await exportsIdle()
     }
     win?.close()
   })
@@ -127,8 +131,37 @@ const publicSettings = (s: StoredSettings = loadSettings()): Settings & Omit<Sto
 
 // ---------- render queue (one Photoshop job at a time) ----------
 
-let queue: Promise<unknown> = Promise.resolve()
+// Photoshop runs one job at a time. Editor previews (true colour, Camera Raw base) go before
+// queued exports, since someone is looking at them; exports keep their order.
+type PsTask = { run: () => Promise<void>; priority: number }
+const psTasks: PsTask[] = []
+let psRunning = false
+function psSchedule(run: () => Promise<void>, priority = 0): void {
+  psTasks.push({ run, priority })
+  psTasks.sort((a, b) => b.priority - a.priority) // stable: same priority keeps its order
+  void psPump()
+}
+async function psPump(): Promise<void> {
+  if (psRunning) return
+  const t = psTasks.shift()
+  if (!t) return
+  psRunning = true
+  try {
+    await t.run()
+  } catch {
+    /* each task reports its own errors */
+  } finally {
+    psRunning = false
+    void psPump()
+  }
+}
 let busy = 0
+const idleWaiters: Array<() => void> = []
+/** Resolves once no export is queued or rendering. */
+const exportsIdle = () => new Promise<void>((resolve) => (busy === 0 && pending.size === 0 ? resolve() : idleWaiters.push(resolve)))
+const checkIdle = () => {
+  if (busy === 0 && pending.size === 0) idleWaiters.splice(0).forEach((r) => r())
+}
 const pending = new Map<string, ExportRequest & { asShotKelvin?: number }>()
 
 // Generated files referenced by queued or running renders must outlive a regeneration.
@@ -154,7 +187,7 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
   pending.set(req.photoPath, req) // newest edits win if the photo is already waiting
   send('export-status', { photoPath: req.photoPath, state: 'queued' })
   if (already) return
-  queue = queue.then(async () => {
+  psSchedule(async () => {
     const job = pending.get(req.photoPath)!
     pending.delete(req.photoPath)
     send('export-status', { photoPath: job.photoPath, state: 'rendering' })
@@ -167,7 +200,100 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
     } finally {
       busy--
       releaseGen(job)
+      checkIdle()
     }
+  })
+}
+
+// ---------- Camera Raw previews in the editor ----------
+//
+// 1. Camera Raw base: each raw photo rendered once by Camera Raw with the editor's sliders at
+//    zero. The live engine starts from it, so the fast preview begins from Adobe's colours.
+// 2. True colour: once edits settle, the exact export render of the current edits at editor
+//    size, swapped in over the fast preview.
+// Both are cached by the exact settings that produced them, so revisiting is instant.
+
+const cameraRawDir = path.join(os.tmpdir(), 'ai-editor-camera-raw')
+const hashOf = (v: unknown) => crypto.createHash('sha1').update(JSON.stringify(v)).digest('hex')
+
+/** Keep the newest `keep` files of a kind in the cache. */
+async function pruneCache(prefix: string, keep: number): Promise<void> {
+  const files: Array<{ file: string; t: number }> = []
+  for (const f of await fsp.readdir(cameraRawDir).catch(() => [] as string[])) {
+    if (!f.startsWith(prefix)) continue
+    const file = path.join(cameraRawDir, f)
+    const st = await fsp.stat(file).catch(() => null)
+    if (st) files.push({ file, t: st.mtimeMs })
+  }
+  files.sort((a, b) => b.t - a.t)
+  for (const { file } of files.slice(keep)) await fsp.rm(file, { force: true }).catch(() => undefined)
+}
+
+const fileUrl = (file: string) => {
+  allowedFiles.add(path.resolve(file))
+  return 'aiphoto://file/' + encodeURIComponent(file)
+}
+
+/** What identifies a photo's pixels: its path, its modification time and its Lightroom sidecar. */
+async function sourceStamp(photoPath: string): Promise<unknown> {
+  const real = realPath(photoPath)
+  const st = await fsp.stat(real)
+  const sidecar = real.slice(0, -path.extname(real).length) + '.xmp'
+  const sc = await fsp.stat(sidecar).catch(() => null)
+  return [real, st.mtimeMs, st.size, sc?.mtimeMs ?? 0]
+}
+
+type PreviewOutcome = { url: string } | { superseded: true } | { error: string }
+/** The newest waiting preview request per photo and kind; older ones are answered "superseded". */
+const previewWaiting = new Map<string, { resolve: (o: PreviewOutcome) => void; start: () => Promise<PreviewOutcome> }>()
+const previewInFlight = new Map<string, Promise<PreviewOutcome>>()
+
+/** Forget previews nobody will look at (the window is closing). */
+function dropPreviews(): void {
+  for (const w of previewWaiting.values()) w.resolve({ superseded: true })
+  previewWaiting.clear()
+}
+
+function requestPreview(slot: string, out: string, render: () => Promise<{ ok: boolean; error?: string; log?: string }>): Promise<PreviewOutcome> {
+  if (existsSync(out)) {
+    // Touch it so pruning keeps what's in use.
+    const t = new Date()
+    fsp.utimes(out, t, t).catch(() => undefined)
+    return Promise.resolve({ url: fileUrl(out) })
+  }
+  const inFlight = previewInFlight.get(out)
+  if (inFlight) return inFlight
+  const prev = previewWaiting.get(slot)
+  return new Promise<PreviewOutcome>((resolve) => {
+    const start = async (): Promise<PreviewOutcome> => {
+      if (existsSync(out)) return { url: fileUrl(out) }
+      await fsp.mkdir(cameraRawDir, { recursive: true })
+      const r = await render().catch((e) => ({ ok: false, error: String(e) }))
+      if (!r.ok) {
+        await fsp.rm(out, { force: true }).catch(() => undefined)
+        return { error: r.error || 'Photoshop could not render the preview.' }
+      }
+      return existsSync(out) ? { url: fileUrl(out) } : { error: 'Photoshop finished without writing the preview.' }
+    }
+    if (prev) {
+      // Same photo and kind already waiting: replace it (it never started), keep its place.
+      prev.resolve({ superseded: true })
+      previewWaiting.set(slot, { resolve, start })
+      return
+    }
+    previewWaiting.set(slot, { resolve, start })
+    psSchedule(async () => {
+      const w = previewWaiting.get(slot)
+      previewWaiting.delete(slot)
+      if (!w) return
+      const p = w.start()
+      previewInFlight.set(out, p)
+      try {
+        w.resolve(await p)
+      } finally {
+        previewInFlight.delete(out)
+      }
+    }, 1)
   })
 }
 
@@ -349,6 +475,36 @@ function registerIpc(): void {
     enqueueExport({ ...req, genLayers, outputDir: editedDirFor(req.photoPath), formats: loadSettings().formats })
     return true
   })
+  ipcMain.handle(
+    'camera-raw-base',
+    async (_e, photoPath: string, look: { crs?: Record<string, string>; lens?: PhotoEdits['lens'] }, width: number, height: number, asShotKelvin?: number) => {
+      if (process.platform !== 'win32' || !isRaw(realPath(photoPath))) return { error: 'unavailable' }
+      if (!(width > 0 && height > 0 && width <= 20000 && height <= 20000)) return { error: 'bad size' }
+      const key = hashOf(['base', 1, await sourceStamp(photoPath), look.crs ?? null, look.lens ?? null, width, height, asShotKelvin ?? null])
+      const out = path.join(cameraRawDir, `base-${key}.jpg`)
+      const r = await requestPreview(`base\n${realPath(photoPath)}`, out, () => renderCameraRawBase(photoPath, look, asShotKelvin, out, width, height))
+      if ('url' in r) pruneCache('base-', 40).catch(() => undefined)
+      return r
+    }
+  )
+  ipcMain.handle(
+    'true-color',
+    async (_e, req: { photoPath: string; edits: PhotoEdits; layers: ExportRequest['layers']; asShotKelvin?: number }, width: number, height: number) => {
+      if (process.platform !== 'win32') return { error: 'unavailable' }
+      if (!(width > 0 && height > 0 && width <= 8000 && height <= 8000)) return { error: 'bad size' }
+      // Only what changes the pixels goes into the key (not pin threads, timestamps…).
+      const e = req.edits
+      const pins = e.points.filter((p) => req.layers.some((l) => l.pinIds.includes(p.id))).map((p) => [p.id, p.adjustments])
+      const globals = e.points.filter((p) => p.enabled && p.scope === 'global').map((p) => p.adjustments)
+      const key = hashOf(['true', 1, await sourceStamp(req.photoPath), e.global, globals, pins, e.crs ?? null, e.lens ?? null, req.layers, width, height, req.asShotKelvin ?? null])
+      const out = path.join(cameraRawDir, `true-${key}.jpg`)
+      const r = await requestPreview(`true\n${req.photoPath}`, out, () =>
+        renderTrueColor({ photoPath: req.photoPath, edits: req.edits, layers: req.layers }, req.asShotKelvin, out, width, height)
+      )
+      if ('url' in r) pruneCache('true-', 200).catch(() => undefined)
+      return r
+    }
+  )
   ipcMain.handle('get-settings', () => publicSettings(loadSettings()))
   ipcMain.handle('update-settings', async (_e, patch: Partial<StoredSettings>) => {
     const { apiKeyEnc: _ignored, openaiKeyEnc: _ignored2, ...safe } = patch

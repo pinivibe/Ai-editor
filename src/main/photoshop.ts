@@ -17,7 +17,8 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { exiftool } from 'exiftool-vendored'
-import type { ExportRequest, ExportResult, PointEdit } from '../shared/types'
+import type { ExportRequest, ExportResult, PhotoEdits, PointEdit } from '../shared/types'
+import { ZERO_ADJUSTMENTS } from '../shared/types'
 import { lookExtras } from '../shared/templates'
 import { buildXmp, effectiveGlobal, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
 import { embeddedXmp, isRaw, isSupported } from './library'
@@ -46,6 +47,12 @@ export interface JsxJob {
   outBase: string
   formats: Array<'psd' | 'tiff' | 'jpeg'>
   resultFile: string
+  /**
+   * Preview render for the editor instead of an export: the full frame (no crop, so it lines up
+   * with the editor's image and masks), converted to sRGB, resized to exactly width x height and
+   * saved as one JPEG. 8-bit, since it is only for the screen.
+   */
+  preview?: { width: number; height: number; out: string }
 }
 
 const ext = (p: string) => path.extname(p).slice(1).toLowerCase()
@@ -106,10 +113,10 @@ function openRaw(path) {
   try {
     opts = new CameraRAWOpenOptions();
     opts.settings = CameraRAWSettingsType.SELECTEDIMAGE;
-    opts.bitsPerChannel = BitsPerChannelType.SIXTEEN;
+    opts.bitsPerChannel = JOB.preview ? BitsPerChannelType.EIGHT : BitsPerChannelType.SIXTEEN;
   } catch (e) { opts = null; log.push('Camera Raw open options unavailable, using your Camera Raw defaults'); }
   var doc = opts ? app.open(file, opts) : app.open(file);
-  if (doc.bitsPerChannel == BitsPerChannelType.EIGHT) {
+  if (!JOB.preview && doc.bitsPerChannel == BitsPerChannelType.EIGHT) {
     log.push('Camera Raw delivered 8-bit; set Camera Raw workflow options to 16 bits/channel for best quality');
   }
   return doc;
@@ -189,6 +196,19 @@ try {
     log.push('Generated layer ' + G.name);
   }
   for (var w = 0; w < (JOB.warnings || []).length; w++) log.push(JOB.warnings[w]);
+  if (JOB.preview) {
+    // Editor preview: whole frame, sRGB, exact editor size, one JPEG.
+    base.flatten();
+    try { base.convertProfile('sRGB IEC61966-2.1', Intent.RELATIVECOLORIMETRIC, true, true); } catch (e) { log.push('sRGB conversion failed: ' + e); }
+    if (base.bitsPerChannel != BitsPerChannelType.EIGHT) base.bitsPerChannel = BitsPerChannelType.EIGHT;
+    if (base.width.as('px') != JOB.preview.width || base.height.as('px') != JOB.preview.height) {
+      base.resizeImage(UnitValue(JOB.preview.width, 'px'), UnitValue(JOB.preview.height, 'px'), base.resolution, ResampleMethod.BICUBIC);
+    }
+    var pv = new File(JOB.preview.out);
+    var pvo = new JPEGSaveOptions(); pvo.quality = 10; pvo.embedColorProfile = true; pvo.formatOptions = FormatOptions.STANDARDBASELINE;
+    base.saveAs(pv, pvo, true, Extension.LOWERCASE);
+    outFiles.push(pv.fsName);
+  } else {
   if (JOB.straighten) {
     var W0 = base.width.as('px'), H0 = base.height.as('px');
     var ang = JOB.straighten.angle;
@@ -225,6 +245,7 @@ try {
       copy.close(SaveOptions.DONOTSAVECHANGES);
       outFiles.push(jpg.fsName);
     }
+  }
   }
   base.close(SaveOptions.DONOTSAVECHANGES);
   app.preferences.rulerUnits = oldUnits;
@@ -282,57 +303,68 @@ export async function outputName(photoPath: string): Promise<string> {
   return clash ? `${stem}_${ext(photoPath).toUpperCase()}` : stem
 }
 
-/** Render one photo at full quality into `<folder>/edited/`. */
-export async function renderWithPhotoshop(job0: ExportRequest, asShotKelvin?: number): Promise<ExportResult> {
+/** What a render needs besides the photo and edits. */
+interface RenderTarget {
+  /** Export into `outputDir` in `formats`, or a preview JPEG (see JsxJob.preview). */
+  preview?: JsxJob['preview']
+}
+
+/** Prepare the Camera Raw variants and the Photoshop job for one render. */
+async function prepareJob(req: ExportRequest, asShotKelvin: number | undefined, jobDir: string, target: RenderTarget): Promise<JsxJob> {
+  const preview = target.preview
+  // Previews keep the lens geometry (no distortion correction) so they line up pixel for pixel
+  // with the image the masks were drawn on; colour and vignetting corrections still apply.
+  const lens = lensSettings(req.edits.lens, !!preview || req.layers.length > 0 || (req.genLayers?.length ?? 0) > 0)
+  const raw = isRaw(req.photoPath)
+  const global = effectiveGlobal(req.edits)
+  const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) })
+  const layers: JsxLayer[] = []
+  for (let i = 0; i < req.layers.length; i++) {
+    const L = req.layers[i]
+    const pins = L.pinIds.map((id) => req.edits.points.find((p) => p.id === id)).filter((p): p is PointEdit => !!p)
+    if (!pins.length) continue
+    const adj = pins.reduce((acc, p) => stackAdjustments(acc, p.adjustments), global)
+    const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) })
+    const maskFile = path.join(jobDir, `layer${i}-mask.png`)
+    await fs.writeFile(maskFile, Buffer.from(L.maskPng.replace(/^data:image\/png;base64,/, ''), 'base64'))
+    layers.push({ file, mask: maskFile, name: L.name })
+  }
+  const resultFile = path.join(jobDir, 'result.json')
+  if (preview) return { base, layers, outBase: '', formats: [], resultFile, preview }
+
+  // A virtual copy renders from the same original file, into its own "_copyN" output.
+  const copyN = copyNumber(req.photoPath)
+  await fs.mkdir(req.outputDir, { recursive: true })
+  const lrSidecar = lrSidecarFor(req.photoPath)
+  // Raw crops live in the Lightroom sidecar; DNG, JPEG and TIFF keep them inside the file.
+  const settingsXml = raw && ext(req.photoPath) !== 'dng' ? (existsSync(lrSidecar) ? await fs.readFile(lrSidecar, 'utf8') : '') : await embeddedXmp(req.photoPath)
+  const own = req.edits.geometry && !isIdentity(req.edits.geometry) ? req.edits.geometry : undefined
+  const { crop, warning } = own ? {} : readCrop(settingsXml)
+  return {
+    base,
+    crop,
+    straighten: own ? { angle: own.angle, crop: own.crop } : undefined,
+    warnings: warning ? [warning] : [],
+    layers,
+    genLayers: (req.genLayers ?? []).filter((g) => existsSync(g.file)),
+    outBase: path.join(req.outputDir, (await outputName(req.photoPath)) + (copyN ? `_copy${copyN}` : '')),
+    formats: req.formats,
+    resultFile
+  }
+}
+
+async function runRender(req0: ExportRequest, asShotKelvin: number | undefined, target: RenderTarget, timeoutMs: number): Promise<ExportResult> {
   if (process.platform !== 'win32') {
     return { ok: false, files: [], log: '', error: 'Photoshop rendering needs Windows with Photoshop installed.' }
   }
-  // A virtual copy renders from the same original file, into its own "_copyN" output.
-  const copyN = copyNumber(job0.photoPath)
-  const req = { ...job0, photoPath: realPath(job0.photoPath) }
-  const lens = lensSettings(req.edits.lens, req.layers.length > 0 || (req.genLayers?.length ?? 0) > 0)
-  const raw = isRaw(req.photoPath)
+  const req = { ...req0, photoPath: realPath(req0.photoPath) }
   const jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-editor-job-'))
   try {
-    const global = effectiveGlobal(req.edits)
-    const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) })
-    const layers: JsxLayer[] = []
-    for (let i = 0; i < req.layers.length; i++) {
-      const L = req.layers[i]
-      const pins = L.pinIds.map((id) => req.edits.points.find((p) => p.id === id)).filter((p): p is PointEdit => !!p)
-      if (!pins.length) continue
-      const adj = pins.reduce((acc, p) => stackAdjustments(acc, p.adjustments), global)
-      const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) })
-      const maskFile = path.join(jobDir, `layer${i}-mask.png`)
-      await fs.writeFile(maskFile, Buffer.from(L.maskPng.replace(/^data:image\/png;base64,/, ''), 'base64'))
-      layers.push({ file, mask: maskFile, name: L.name })
-    }
-
-    await fs.mkdir(req.outputDir, { recursive: true })
-    const lrSidecar = lrSidecarFor(req.photoPath)
-    // Raw crops live in the Lightroom sidecar; DNG, JPEG and TIFF keep them inside the file.
-    const settingsXml = raw && ext(req.photoPath) !== 'dng' ? (existsSync(lrSidecar) ? await fs.readFile(lrSidecar, 'utf8') : '') : await embeddedXmp(req.photoPath)
-    const own = req.edits.geometry && !isIdentity(req.edits.geometry) ? req.edits.geometry : undefined
-    const { crop, warning } = own ? {} : readCrop(settingsXml)
-    const job: JsxJob = {
-      base,
-      crop,
-      straighten: own ? { angle: own.angle, crop: own.crop } : undefined,
-      warnings: warning ? [warning] : [],
-      layers,
-      genLayers: (req.genLayers ?? []).filter((g) => existsSync(g.file)),
-      outBase: path.join(req.outputDir, (await outputName(req.photoPath)) + (copyN ? `_copy${copyN}` : '')),
-      formats: req.formats,
-      resultFile: path.join(jobDir, 'result.json')
-    }
+    const job = await prepareJob(req, asShotKelvin, jobDir, target)
     const jsxFile = path.join(jobDir, 'render.jsx')
     await fs.writeFile(jsxFile, buildJsx(job), 'utf8')
-
     const psPath = jsxFile.replace(/'/g, "''")
-    const { out } = await runPowerShell(
-      `$ps = New-Object -ComObject Photoshop.Application; $null = $ps.DoJavaScriptFile('${psPath}')`,
-      20 * 60_000
-    )
+    const { out } = await runPowerShell(`$ps = New-Object -ComObject Photoshop.Application; $null = $ps.DoJavaScriptFile('${psPath}')`, timeoutMs)
     const resultText = await fs.readFile(job.resultFile, 'utf8').catch(() => '')
     if (!resultText) return { ok: false, files: [], log: out, error: 'Photoshop did not finish the render. ' + out.trim() }
     const result = JSON.parse(resultText) as { ok: boolean; files: string[]; log: string; error: string }
@@ -340,4 +372,42 @@ export async function renderWithPhotoshop(job0: ExportRequest, asShotKelvin?: nu
   } finally {
     fs.rm(jobDir, { recursive: true, force: true }).catch(() => undefined)
   }
+}
+
+/** Render one photo at full quality into `<folder>/edited/`. */
+export function renderWithPhotoshop(req: ExportRequest, asShotKelvin?: number): Promise<ExportResult> {
+  return runRender(req, asShotKelvin, {}, 20 * 60_000)
+}
+
+/**
+ * Render exactly what the export will look like (same Camera Raw settings, same masked layers),
+ * as an sRGB JPEG of `width` x `height` for the editor. Generated layers are left out: the editor
+ * draws those on top itself, as the export stacks them on top.
+ */
+export function renderTrueColor(
+  req: Omit<ExportRequest, 'outputDir' | 'formats' | 'genLayers'>,
+  asShotKelvin: number | undefined,
+  out: string,
+  width: number,
+  height: number
+): Promise<ExportResult> {
+  return runRender({ ...req, outputDir: '', formats: [] }, asShotKelvin, { preview: { width, height, out } }, 5 * 60_000)
+}
+
+/**
+ * Camera Raw's own rendering of the photo with every slider the editor controls at zero (your
+ * Lightroom profile, calibration, lens fixes and any template look kept). The editor's live
+ * engine starts from this instead of the camera's embedded JPEG, so it begins from Adobe's
+ * colours, as the export does.
+ */
+export function renderCameraRawBase(
+  photoPath: string,
+  look: { crs?: Record<string, string>; lens?: PhotoEdits['lens'] },
+  asShotKelvin: number | undefined,
+  out: string,
+  width: number,
+  height: number
+): Promise<ExportResult> {
+  const edits: PhotoEdits = { version: 1, global: { ...ZERO_ADJUSTMENTS }, points: [], updatedAt: '', crs: look.crs, lens: look.lens }
+  return runRender({ photoPath, edits, layers: [], outputDir: '', formats: [] }, asShotKelvin, { preview: { width, height, out } }, 5 * 60_000)
 }
