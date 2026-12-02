@@ -97,6 +97,11 @@ export default function App() {
     if (selectedId) setSideTab('edits')
   }, [selectedId])
   const [showOriginal, setShowOriginal] = useState(false)
+  // A look being tried on (hovered or browsed with the arrow keys in Looks). Only the preview
+  // shows it: the photo's saved edits don't change until it is applied.
+  const [previewLook, setPreviewLook] = useState<{ path: string; t: StyleTemplate } | null>(null)
+  const previewLookRef = useRef(previewLook)
+  previewLookRef.current = previewLook
   // Hide the pin bubbles to see the photo clean (H). Remembered between sessions.
   const [hidePins, setHidePinsState] = useState(() => {
     try {
@@ -677,6 +682,12 @@ export default function App() {
 
   // ---------- preview rendering ----------
 
+  /** The edits the preview shows: the photo's own, or with a look being tried on. */
+  const shownEdits = useMemo(() => {
+    if (!edits || !loaded || !previewLook || previewLook.path !== loaded.path) return edits
+    return { ...edits, global: applyTemplate(edits, previewLook.t).global }
+  }, [edits, loaded, previewLook])
+
   const featheredMasks = useMemo(() => {
     const out = new Map<string, Float32Array>()
     if (!loaded || !edits) return out
@@ -744,7 +755,13 @@ export default function App() {
     return () => w.removeEventListener('message', onMsg)
   }, [pump])
 
+  // Trying on looks: draw the fast proxy at once, then the full preview when browsing pauses.
   useEffect(() => {
+    if (previewLook) bumpQuality()
+  }, [previewLook, bumpQuality])
+
+  useEffect(() => {
+    const edits = shownEdits
     if (!loaded || !edits || !proxy || !worker.current) return
     const useProxy = quality === 'proxy'
     const masks = useProxy ? proxyMasks : featheredMasks
@@ -761,7 +778,7 @@ export default function App() {
     pending.current = { pixels: new Uint8ClampedArray(base.data), layers, w: base.width, h: base.height, path: loaded.path }
     holdTrue.current = false
     pump()
-  }, [loaded, edits, featheredMasks, proxyMasks, proxy, quality, pump, fastTick])
+  }, [loaded, shownEdits, featheredMasks, proxyMasks, proxy, quality, pump, fastTick])
 
   // A different template profile or lens fix changes Camera Raw's base: ask for the new one.
   const baseLook = edits ? baseLookKey(edits) : ''
@@ -800,7 +817,9 @@ export default function App() {
   const [trueRetry, setTrueRetry] = useState(0)
   useEffect(() => {
     const seq = ++trueSeq.current
-    if (!trueOn || !onWindows || !loaded || !edits) {
+    // While a look is being tried on, show the live fast preview of it, not the applied edits.
+    const tryingLook = !!previewLook && previewLook.path === loaded?.path
+    if (!trueOn || !onWindows || !loaded || !edits || tryingLook) {
       if (holdTrue.current) {
         // Put the fast preview back.
         holdTrue.current = false
@@ -845,7 +864,7 @@ export default function App() {
     }, 1200)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trueOn, loaded, edits, featheredMasks, trueRetry])
+  }, [trueOn, loaded, edits, featheredMasks, trueRetry, previewLook])
 
   // ---------- point comments ----------
 
@@ -1332,8 +1351,9 @@ export default function App() {
   // Whole-photo slider changes made after a patch was painted are applied to the patch too,
   // as the difference from the look it was painted with.
   const [lookedGen, setLookedGen] = useState<Record<string, string>>({})
-  const lookKey = edits ? JSON.stringify(effectiveGlobal(edits)) : ''
+  const lookKey = shownEdits ? JSON.stringify(effectiveGlobal(shownEdits)) : ''
   useEffect(() => {
+    const edits = shownEdits
     if (!loaded || !edits) return
     const current = effectiveGlobal(edits)
     let cancelled = false
@@ -1355,7 +1375,7 @@ export default function App() {
       clearTimeout(t)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, lookKey, genUrls, edits?.points, featheredMasks])
+  }, [loaded, lookKey, genUrls, shownEdits?.points, featheredMasks])
 
   // ---------- zoom (100% and closer) and side-by-side compare ----------
 
@@ -1392,7 +1412,9 @@ export default function App() {
   const featherCache = useRef(new Map<string, { raw: Float32Array; feather: number; out: Float32Array }>())
   const renderDetail = useCallback(
     async (path: string, original: boolean, u0: number, v0: number, u1: number, v1: number, w: number, h: number) => {
-      const e = editsByPath.current.get(path)
+      const saved = editsByPath.current.get(path)
+      const trying = previewLookRef.current
+      const e = saved && trying && trying.path === path ? { ...saved, global: applyTemplate(saved, trying.t).global } : saved
       const info = infoByPath.current.get(path)
       if (!e || !info) return null
       const img = await fullImage(path, info.url)
@@ -1743,6 +1765,50 @@ export default function App() {
     api.listTemplates().then(setTemplates).catch(() => undefined)
   }, [])
 
+  // Stop trying on a look when the photo, the tab or the list changes.
+  useEffect(() => {
+    setPreviewLook((v) => (v && (v.path !== loaded?.path || sideTab !== 'looks' || !templates.some((t) => t.id === v.t.id)) ? null : v))
+  }, [loaded?.path, sideTab, templates])
+  const tryLook = useCallback((t: StyleTemplate | null) => {
+    const path = currentPath.current
+    setPreviewLook((v) => (!t || !path ? null : v && v.path === path && v.t === t ? v : { path, t }))
+  }, [])
+
+  // Small pictures of this photo in each look, so the list itself shows what each one does.
+  // Made from a tiny copy of the photo with the whole-photo edits, a few looks at a time.
+  const [lookThumbs, setLookThumbs] = useState<{ path: string; urls: Record<string, string> }>({ path: '', urls: {} })
+  const thumbKey = edits && sideTab === 'looks' ? JSON.stringify([edits.global, edits.points.filter((p) => p.enabled && p.scope === 'global').map((p) => p.adjustments)]) : ''
+  useEffect(() => {
+    if (!loaded || !edits || !thumbKey) return
+    const path = loaded.path
+    const small = toCanvas(loaded.canvas, 112)
+    const base = small.getContext('2d')!.getImageData(0, 0, small.width, small.height)
+    const pins = edits.points.filter((p) => p.enabled && p.scope === 'global').map((p) => ({ adjustments: p.adjustments }))
+    const jobs: Array<[string, PhotoEdits['global']]> = [['current', edits.global], ...templates.map((t) => [t.id, applyTemplate(edits, t).global] as [string, PhotoEdits['global']])]
+    let cancelled = false
+    let i = 0
+    const urls: Record<string, string> = {}
+    const step = () => {
+      if (cancelled) return
+      const started = performance.now()
+      while (i < jobs.length && performance.now() - started < 12) {
+        const [id, global] = jobs[i++]
+        const px = new Uint8ClampedArray(base.data)
+        renderPreview(px, [{ adjustments: global }, ...pins])
+        small.getContext('2d')!.putImageData(new ImageData(px, base.width, base.height), 0, 0)
+        urls[id] = small.toDataURL('image/jpeg', 0.82)
+      }
+      setLookThumbs({ path, urls: { ...urls } })
+      if (i < jobs.length) setTimeout(step, 0)
+    }
+    const t = setTimeout(step, 120)
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, thumbKey, templates])
+
   const saveLookAsTemplate = async (name: string) => {
     if (!loaded) return
     const e = editsByPath.current.get(loaded.path)
@@ -1775,6 +1841,7 @@ export default function App() {
   // Apply a template to this photo or every photo. Each photo autosaves, and photos other than
   // the open one are rendered into the edited folder when auto-export is on.
   const applyTemplateTo = async (t: StyleTemplate, all: boolean) => {
+    setPreviewLook(null)
     const paths = all ? photos.map((p) => p.path) : loaded ? [loaded.path] : []
     let done = 0
     const failed: string[] = []
@@ -2619,6 +2686,10 @@ export default function App() {
       }
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
       if (showCrop) return
+      if (e.key === 'Escape' && previewLook) {
+        setPreviewLook(null)
+        return
+      }
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
       if (plain && (e.key === 'z' || e.key === 'Z') && current && !compare) {
@@ -3008,7 +3079,7 @@ export default function App() {
                 setZoom(v)
               }}
               render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
-              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}`}
+              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}:${previewLook?.path === current.path ? previewLook.t.id : ''}`}
               placeholder={showOriginal ? loaded.base : edits.points.some((p) => p.enabled && p.gen?.status === 'ready') ? null : rendered}
               animateIn={!zoomWasOpen.current}
               startGesture={zoomGesture}
@@ -3133,7 +3204,7 @@ export default function App() {
               }
             >
               <span className="dot" />
-              {zoom
+              {zoom || previewLook?.path === current.path
                 ? 'Fast preview'
                 : trueState.s === 'shown'
                   ? 'True colour'
@@ -3145,6 +3216,15 @@ export default function App() {
                         ? 'True colour unavailable'
                         : 'Fast preview · true colour off'}
             </button>
+          )}
+          {current && !compare && previewLook?.path === current.path && (
+            <div className="look-hud" role="status">
+              <span className="look-hud-name">{previewLook.t.name}</span>
+              <span className="look-hud-keys">
+                <kbd>↑</kbd>
+                <kbd>↓</kbd> browse · <kbd>↵</kbd> apply · <kbd>esc</kbd> revert
+              </span>
+            </div>
           )}
           {current && !compare && !zoom && (
             <div className="caption">
@@ -3257,7 +3337,7 @@ export default function App() {
                       const t = templates.find((x) => x.id === p.templateId)
                       if (!t) return null
                       return (
-                        <div key={p.templateId} className="suggest-item">
+                        <div key={p.templateId} className="suggest-item" onMouseEnter={() => tryLook(t)} onMouseLeave={() => tryLook(null)}>
                           <div>
                             <b>{t.name}</b>
                             <div className="muted">{p.reason}</div>
@@ -3285,6 +3365,10 @@ export default function App() {
               </div>
               <TemplatesPanel
                 templates={templates}
+                previewId={previewLook?.path === loaded.path ? previewLook.t.id : null}
+                appliedId={edits.look?.id ?? null}
+                thumbs={lookThumbs.path === loaded.path ? lookThumbs.urls : {}}
+                onPreview={tryLook}
                 photoCount={photos.length}
                 editedCount={photos.filter((p) => p.edited).length}
                 busy={templateBusy}
