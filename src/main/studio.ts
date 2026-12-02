@@ -322,11 +322,14 @@ interface Row {
   original_filename: string | null
   sort_order: number
   file_url: string
+  thumbnail_url?: string | null
   edited_file_url: string | null
   edited_thumbnail_url: string | null
 }
 
 const RENDERED = /\.jpe?g$/i
+
+const activePushes = new Set<string>()
 
 export async function syncProject(
   projectId: string,
@@ -337,11 +340,28 @@ export async function syncProject(
 ): Promise<{ link: StudioLink; result: SyncResult }> {
   const link = await getLink(projectId)
   if (!link) throw new Error('Choose a gallery for this project first.')
+  if (activePushes.has(link.galleryId)) throw new Error('This gallery is already being updated. Wait for that to finish.')
+  activePushes.add(link.galleryId)
+  try {
+    return await runSync(link, projectId, folder, opts, progress, onPicks)
+  } finally {
+    activePushes.delete(link.galleryId)
+  }
+}
+
+async function runSync(
+  link: StudioLink,
+  projectId: string,
+  folder: string,
+  opts: SyncOptions,
+  progress: (p: SyncProgress) => void,
+  onPicks: () => Promise<void>
+): Promise<{ link: StudioLink; result: SyncResult }> {
   const result: SyncResult = { proofsAdded: 0, editsSent: 0, picks: 0, notes: 0, failed: [] }
 
   const entries = (await listFolder(folder)).filter((e) => !e.copy)
   const rows = await restAll<Row>(
-    `gallery_photos?gallery_id=eq.${link.galleryId}&select=id,original_filename,sort_order,file_url,edited_file_url,edited_thumbnail_url&order=sort_order.asc`
+    `gallery_photos?gallery_id=eq.${link.galleryId}&select=id,original_filename,sort_order,file_url,thumbnail_url,edited_file_url,edited_thumbnail_url&order=sort_order.asc`
   )
   const allRows: Row[] = [...rows]
   const rowByName = new Map<string, Row>()
@@ -362,8 +382,10 @@ export async function syncProject(
   // RAW+JPEG pairs share a stem; the exporter then names the finished files IMG_0001_CR3.jpg and
   // IMG_0001_JPG.jpg (see outputName), so they are told apart by extension, not by stem.
   const stemCount = new Map<string, number>()
-  for (const e of entries) stemCount.set(photoKeyOf(e.name), (stemCount.get(photoKeyOf(e.name)) ?? 0) + 1)
-  const clashes = (e: PhotoEntry): boolean => (stemCount.get(photoKeyOf(e.name)) ?? 0) > 1
+  // Same test as the exporter's outputName(): literal, case-insensitive stems.
+  const litStem = (e: PhotoEntry): string => e.name.replace(/\.[^.]+$/, '').toLowerCase()
+  for (const e of entries) stemCount.set(litStem(e), (stemCount.get(litStem(e)) ?? 0) + 1)
+  const clashes = (e: PhotoEntry): boolean => (stemCount.get(litStem(e)) ?? 0) > 1
   const exporterBase = (e: PhotoEntry): string => (clashes(e) ? `${e.name.replace(/\.[^.]+$/, '')}_${e.name.split('.').pop()}` : e.name.replace(/\.[^.]+$/, '')).toLowerCase()
   // A photo's row: its own name, else the finished-only row an earlier push made under the
   // exporter's name, else (not for a RAW+JPEG pair) the unambiguous photo-identity match.
@@ -424,7 +446,7 @@ export async function syncProject(
       const pv = await getPreview(e.path)
       const v = await jpegVariants(pv.file)
       const [fileUrl, thumbUrl] = [await up.put(v.proof, e.name.replace(/\.[^.]+$/, '') + '.jpg', 'image/jpeg'), await up.put(v.thumb, 'thumb_' + e.name.replace(/\.[^.]+$/, '') + '.jpg', 'image/jpeg')]
-      const made = await rest<Row[]>('gallery_photos?select=id,original_filename,sort_order,file_url,edited_file_url,edited_thumbnail_url', {
+      const made = await rest<Row[]>('gallery_photos?select=id,original_filename,sort_order,file_url,thumbnail_url,edited_file_url,edited_thumbnail_url', {
         method: 'POST',
         prefer: 'return=representation',
         body: { gallery_id: link.galleryId, file_url: fileUrl, thumbnail_url: thumbUrl, original_filename: e.name, file_size: v.size, sort_order: order++ }
@@ -454,11 +476,11 @@ export async function syncProject(
       if (row) {
         await rest(`gallery_photos?id=eq.${row.id}`, { method: 'PATCH', body: { edited_file_url: fileUrl, edited_thumbnail_url: thumbUrl, edited_at: now } })
         // Only after the row points at the new file is the old one safe to remove.
-        await deleteStored([row.edited_file_url, row.edited_thumbnail_url].filter((u) => u && u !== row.file_url))
+        await deleteStored([row.edited_file_url, row.edited_thumbnail_url].filter((u) => u && u !== row.file_url && u !== row.thumbnail_url))
         row.edited_file_url = fileUrl
       } else {
         // An edit whose original isn't in the folder goes up as its own finished photograph.
-        const made = await rest<Row[]>('gallery_photos?select=id,original_filename,sort_order,file_url,edited_file_url,edited_thumbnail_url', {
+        const made = await rest<Row[]>('gallery_photos?select=id,original_filename,sort_order,file_url,thumbnail_url,edited_file_url,edited_thumbnail_url', {
           method: 'POST',
           prefer: 'return=representation',
           body: {
