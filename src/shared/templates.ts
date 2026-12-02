@@ -2,7 +2,7 @@
 // Made from your own edits, learned from many edited photos, or imported from someone else
 // (an AI Photo Editor template file or a Lightroom / Camera Raw .xmp preset).
 
-import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, clampAdjustments, type Adjustments } from './types'
+import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, HUE_ANGLE_KEYS, clampAdjustments, type Adjustments } from './types'
 import { COLOR_CRS, effectiveGlobal, parseCrs } from './xmp'
 
 export interface StyleTemplate {
@@ -57,6 +57,12 @@ export function applyTemplate(
   const out = { ...edits.global }
   const unreachable: Array<keyof Adjustments> = []
   for (const k of Object.keys(target) as Array<keyof Adjustments>) {
+    if (HUE_ANGLE_KEYS.includes(k)) {
+      // Grading hues are angles: a whole-photo pin grading that zone overrides the slider.
+      out[k] = target[k] ?? 0
+      if (effective[k] !== edits.global[k] && effective[k] !== out[k]) unreachable.push(k)
+      continue
+    }
     const fromPins = (effective[k] ?? 0) - (edits.global[k] ?? 0)
     out[k] = (target[k] ?? 0) - fromPins
     const r = ADJUSTMENT_RANGES[k]
@@ -195,8 +201,10 @@ export function parseTemplateFile(
   const trimmed = text.trim()
   if (trimmed.startsWith('{')) {
     const j = JSON.parse(trimmed) as Partial<TemplateFile>
-    const adjustments = clampAdjustments(j.adjustments ?? {})
-    const crs = j.crs && typeof j.crs === 'object' ? lookExtras(j.crs) : undefined
+    // Files from older versions keep colour mixer / grading in `crs`; they are sliders now.
+    const lifted = liftColorSettings({ crs: j.crs && typeof j.crs === 'object' ? j.crs : undefined }, j.adjustments ?? {})
+    const adjustments = clampAdjustments(lifted.adjustments)
+    const crs = lifted.item.crs ? lookExtras(lifted.item.crs) : undefined
     if (!Object.keys(adjustments).length && !crs) throw new Error('This template has no settings.')
     return { name: typeof j.name === 'string' && j.name.trim() ? j.name.trim().slice(0, 80) : base, adjustments, crs }
   }

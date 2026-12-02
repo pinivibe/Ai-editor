@@ -100,3 +100,14 @@ describe('colour mixer and grading from older templates', () => {
     expect(item.crs).toEqual({ GrainAmount: '10' })
   })
 })
+
+describe('older template files', () => {
+  it('keeps colour mixer values from a JSON template made by an earlier version', () => {
+    const t = parseTemplateFile(JSON.stringify({ kind: 'ai-photo-editor-template', version: 1, name: 'Old', adjustments: { exposure: 0.3 }, crs: { SaturationAdjustmentOrange: '-15' } }), 'Old.aitemplate')
+    expect(t.adjustments).toEqual({ exposure: 0.3, satOrange: -15 })
+  })
+  it('reports a grading hue a whole-photo pin overrides', () => {
+    const edits = { global: { ...ZERO_ADJUSTMENTS, gradeShadowHue: 220, gradeShadowSat: 10 }, points: [{ enabled: true, scope: 'global', adjustments: { gradeShadowHue: 40, gradeShadowSat: 5 } }] }
+    expect(applyTemplate(edits, { adjustments: { gradeShadowHue: 100 } }).unreachable).toContain('gradeShadowHue')
+  })
+})
