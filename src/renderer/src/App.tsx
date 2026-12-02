@@ -8,8 +8,10 @@ import {
   type PhotoEdits,
   type PhotoEntry,
   type PointEdit,
-  type PreviewInfo
+  type PreviewInfo,
+  RAW_EXTENSIONS
 } from '@shared/types'
+import { realPath } from '@shared/photoKey'
 import { renderPreview, type PreviewLayer } from '@shared/preview'
 import { effectiveGlobal } from '@shared/xmp'
 import { api, type AppSettings, type ExportStatus } from './api'
@@ -22,7 +24,7 @@ import { Viewer, type DraftState, type MaskTool } from './components/Viewer'
 import { DetailView, type ZoomState } from './components/DetailView'
 import { renderRegion } from './detail'
 import { analyzeImage, blurryFlags, burstBatches, groupBursts, type PhotoStats } from './cullAnalysis'
-import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, teethWeight, type RetouchTool } from './retouch'
+import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, eyeMask, teethMask, type RetouchTool } from './retouch'
 import { PinPanel, type MaskOp } from './components/PinPanel'
 import { FixesPanel, type FixesState } from './components/FixesPanel'
 import { Sliders } from './components/Sliders'
@@ -43,11 +45,15 @@ import { addJob, createLimiter, quoteComment, removeJob, type AiBusy, type AiJob
 import { buildSelection, describeSelection, refine } from './selection'
 import { brushStroke, coverage, invertMask, subtractMask, unionMasks } from '@shared/maskOps'
 import { distanceFrom } from '@shared/blend'
+import { Icon } from './components/Icons'
 
 const WORKING_EDGE = 2048
 const PROXY_EDGE = 640
 const uid = () => Math.random().toString(36).slice(2, 10)
 const now = () => new Date().toISOString()
+
+const onWindows = typeof navigator !== 'undefined' && /Windows/.test(navigator.userAgent)
+const isRawFile = (p: string) => RAW_EXTENSIONS.includes((realPath(p).split('.').pop() ?? '').toLowerCase())
 
 interface Loaded {
   path: string
@@ -68,6 +74,10 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [edits, setEdits] = useState<PhotoEdits | null>(null)
   const [rendered, setRendered] = useState<ImageData | null>(null)
+  /** The true-colour render is on screen (see "true colour" below). */
+  const holdTrue = useRef(false)
+  /** Bumped to re-run the fast preview with nothing else changed. */
+  const [fastTick, setFastTick] = useState(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<DraftState | null>(null)
   const [showMask, setShowMask] = useState(false)
@@ -88,6 +98,11 @@ export default function App() {
     if (selectedId) setSideTab('edits')
   }, [selectedId])
   const [showOriginal, setShowOriginal] = useState(false)
+  // A look being tried on (hovered or browsed with the arrow keys in Looks). Only the preview
+  // shows it: the photo's saved edits don't change until it is applied.
+  const [previewLook, setPreviewLook] = useState<{ path: string; t: StyleTemplate } | null>(null)
+  const previewLookRef = useRef(previewLook)
+  previewLookRef.current = previewLook
   // Hide the pin bubbles to see the photo clean (H). Remembered between sessions.
   const [hidePins, setHidePinsState] = useState(() => {
     try {
@@ -307,6 +322,45 @@ export default function App() {
 
   // ---------- export to edited/ ----------
 
+  /**
+   * The masked layers Photoshop stacks over the base render (see shared/layers.ts), with masks
+   * at `maskW` x `maskH`. Used by the export and by the true-colour preview, so both match.
+   */
+  const buildLayers = useCallback(async (path: string, e: PhotoEdits, info: PreviewInfo & { workW: number; workH: number }, maskW: number, maskH: number) => {
+    const fullW = maskW
+    const fullH = maskH
+    const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng && Object.values(p.adjustments).some((v) => v))
+    const exportMasks = new Map<string, string>()
+    for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
+    const previewMasks = masksByPath.current.get(path)
+    // Overlaps are judged on the blended masks: two nearby selections whose fades meet need
+    // a combined layer there, as in the preview.
+    const blended = new Map<string, Float32Array>()
+    for (const p of pins) {
+      const m = previewMasks?.get(p.id)
+      if (m) blended.set(p.id, blendMask(m, info.workW, info.workH, p.feather))
+    }
+    const overlaps = (a: string, b: string) => {
+      const ma = blended.get(a)
+      const mb = blended.get(b)
+      return !!ma && !!mb && masksOverlap(ma, mb)
+    }
+    const label = (id: string) => {
+      const i = e.points.findIndex((p) => p.id === id)
+      return `${i + 1}. ${(e.points[i]?.thread.find((m) => m.role === 'user')?.text ?? 'Point edit').slice(0, 50)}`
+    }
+    const layers = []
+    for (const plan of planLayers(pins.map((p) => p.id), overlaps)) {
+      const masks = plan.pinIds.map((id) => exportMasks.get(id)!)
+      layers.push({
+        pinIds: plan.pinIds,
+        maskPng: masks.length === 1 ? masks[0] : await multiplyMaskPngs(masks),
+        name: plan.pinIds.length === 1 ? label(plan.pinIds[0]) : `Overlap of ${plan.pinIds.map((id) => label(id).split('.')[0]).join(' + ')}`
+      })
+    }
+    return layers
+  }, [])
+
   const exportSeq = useRef(new Map<string, number>())
   const exportPhoto = useCallback(
     async (path: string, quiet = false) => {
@@ -319,35 +373,8 @@ export default function App() {
       if (!e || !info) return
       const fullW = info.fullWidth ?? info.workW
       const fullH = info.fullHeight ?? info.workH
-      const pins = e.points.filter((p) => p.enabled && p.scope === 'local' && p.maskPng && Object.values(p.adjustments).some((v) => v))
-      const exportMasks = new Map<string, string>()
-      for (const p of pins) exportMasks.set(p.id, await exportMaskPng(p.maskPng!, p.feather, fullW, fullH))
+      const layers = await buildLayers(path, e, info, fullW, fullH)
       const previewMasks = masksByPath.current.get(path)
-      // Overlaps are judged on the blended masks: two nearby selections whose fades meet need
-      // a combined layer there, as in the preview.
-      const blended = new Map<string, Float32Array>()
-      for (const p of pins) {
-        const m = previewMasks?.get(p.id)
-        if (m) blended.set(p.id, blendMask(m, info.workW, info.workH, p.feather))
-      }
-      const overlaps = (a: string, b: string) => {
-        const ma = blended.get(a)
-        const mb = blended.get(b)
-        return !!ma && !!mb && masksOverlap(ma, mb)
-      }
-      const label = (id: string) => {
-        const i = e.points.findIndex((p) => p.id === id)
-        return `${i + 1}. ${(e.points[i]?.thread.find((m) => m.role === 'user')?.text ?? 'Point edit').slice(0, 50)}`
-      }
-      const layers = []
-      for (const plan of planLayers(pins.map((p) => p.id), overlaps)) {
-        const masks = plan.pinIds.map((id) => exportMasks.get(id)!)
-        layers.push({
-          pinIds: plan.pinIds,
-          maskPng: masks.length === 1 ? masks[0] : await multiplyMaskPngs(masks),
-          name: plan.pinIds.length === 1 ? label(plan.pinIds[0]) : `Overlap of ${plan.pinIds.map((id) => label(id).split('.')[0]).join(' + ')}`
-        })
-      }
       // Edits made while the masks were prepared stay dirty, so they get their own render.
       if (exportSeq.current.get(path) !== seq) return
       if (editsByPath.current.get(path) === e) dirty.current.delete(path)
@@ -371,7 +398,7 @@ export default function App() {
       await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin })
       if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
     },
-    [flash]
+    [flash, buildLayers]
   )
 
   const autoExportRef = useRef(false)
@@ -395,15 +422,80 @@ export default function App() {
     while (fullImages.current.size > 8) fullImages.current.delete(fullImages.current.keys().next().value!)
   }
 
+  // ---------- Camera Raw colours in the editor ----------
+  //
+  // Raw photos: the live engine starts from Camera Raw's own rendering (every editor slider at
+  // zero) instead of the camera's embedded JPEG, so even the fast preview begins from Adobe's
+  // colours. The embedded JPEG shows first; Camera Raw's swaps in when ready (cached after).
+
+  /** The Camera Raw base each photo is using, and the look (template profile, lens fixes) it was rendered for. */
+  const baseApplied = useRef(new Map<string, { key: string; url: string }>())
+  const baseRequested = useRef(new Map<string, string>())
+  /** Photoshop failed: don't keep asking until this time. */
+  const psDownUntil = useRef(0)
+  const baseLookKey = (e: PhotoEdits) => JSON.stringify([e.crs ?? null, e.lens ?? null])
+
+  /** Swap a photo's working image for Camera Raw's base, keeping the exact same size. */
+  const swapBase = useCallback(async (path: string, url: string, key: string) => {
+    const img = await loadImage(url)
+    const info = infoByPath.current.get(path)
+    if (!info) return
+    const canvas = document.createElement('canvas')
+    canvas.width = info.workW
+    canvas.height = info.workH
+    const ctx = canvas.getContext('2d')!
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    const base = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    baseApplied.current.set(path, { key, url })
+    const next = { ...info, url }
+    infoByPath.current.set(path, next)
+    keepFullImage(path, Promise.resolve(img))
+    const cur = loadedRef.current
+    if (cur?.path === path) setLoaded({ path, info: next, canvas, base })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /** Ask for (or reuse) the Camera Raw base of a raw photo; swaps it in when it arrives. */
+  const ensureBase = useCallback(
+    (path: string, e: PhotoEdits, width: number, height: number, asShotKelvin?: number) => {
+      if (!onWindows || !isRawFile(path) || Date.now() < psDownUntil.current) return null
+      const key = baseLookKey(e)
+      if (baseApplied.current.get(path)?.key === key || baseRequested.current.get(path) === key) return null
+      baseRequested.current.set(path, key)
+      const req = api.cameraRawBase(path, { crs: e.crs, lens: e.lens }, width, height, asShotKelvin)
+      req
+        .then(async (r) => {
+          if (baseRequested.current.get(path) === key) baseRequested.current.delete(path)
+          if ('url' in r) {
+            // Only if it's still the look the photo has.
+            const now = editsByPath.current.get(path)
+            if (!now || baseLookKey(now) === key) await swapBase(path, r.url, key)
+          } else if ('error' in r && r.error !== 'unavailable') psDownUntil.current = Date.now() + 5 * 60_000
+        })
+        .catch(() => baseRequested.current.delete(path))
+      return { key, req }
+    },
+    [swapBase]
+  )
+
   /** Load a photo's preview, edits and masks into memory (used to open it, or to work on it in the background). */
   const prepare = useCallback(async (path: string) => {
-    const info = await api.getPreview(path)
-    const img = await loadImage(info.url)
+    const info0 = await api.getPreview(path)
+    // Already have Camera Raw's base for this photo: start from it straight away.
+    const applied = baseApplied.current.get(path)
+    let info = applied ? { ...info0, url: applied.url } : info0
+    let img = await loadImage(info.url).catch(() => null)
+    if (!img) {
+      baseApplied.current.delete(path)
+      info = info0
+      img = await loadImage(info.url)
+    }
     // The close-up view uses this same full-size image, so zooming in never waits to load it again.
     keepFullImage(path, Promise.resolve(img))
     setFullDims((d) => (d[path]?.w === img.naturalWidth && d[path]?.h === img.naturalHeight ? d : { ...d, [path]: { w: img.naturalWidth, h: img.naturalHeight } }))
     const canvas = toCanvas(img, WORKING_EDGE)
-    const base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+    let base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
     const full = {
       ...info,
       fullWidth: info.fullWidth ?? img.naturalWidth,
@@ -418,6 +510,24 @@ export default function App() {
       if (!editsByPath.current.has(path)) editsByPath.current.set(path, e)
       e = editsByPath.current.get(path)!
     }
+    // Camera Raw base: if it's already rendered (cached), use it before showing anything, so
+    // the photo doesn't change colour a moment after opening. Otherwise it swaps in later.
+    const asked = ensureBase(path, e, img.naturalWidth, img.naturalHeight, info.asShotKelvin)
+    if (asked) {
+      const quick = await Promise.race([asked.req, new Promise<null>((r) => setTimeout(() => r(null), 150))]).catch(() => null)
+      if (quick && 'url' in quick) {
+        const cr = await loadImage(quick.url).catch(() => null)
+        if (cr && cr.naturalWidth === img.naturalWidth && cr.naturalHeight === img.naturalHeight) {
+          const ctx = canvas.getContext('2d')!
+          ctx.imageSmoothingQuality = 'high'
+          ctx.drawImage(cr, 0, 0, canvas.width, canvas.height)
+          base = ctx.getImageData(0, 0, canvas.width, canvas.height)
+          full.url = quick.url
+          baseApplied.current.set(path, { key: asked.key, url: quick.url })
+          keepFullImage(path, Promise.resolve(cr))
+        }
+      }
+    }
     // Decode stored masks at working resolution.
     const maskMap = masksByPath.current.get(path) ?? new Map<string, Float32Array>()
     for (const p of e.points) {
@@ -428,7 +538,7 @@ export default function App() {
     }
     masksByPath.current.set(path, maskMap)
     return { full, canvas, base, e }
-  }, [])
+  }, [ensureBase])
 
   const openIndex = useCallback(
     async (i: number, list = photos) => {
@@ -573,6 +683,12 @@ export default function App() {
 
   // ---------- preview rendering ----------
 
+  /** The edits the preview shows: the photo's own, or with a look being tried on. */
+  const shownEdits = useMemo(() => {
+    if (!edits || !loaded || !previewLook || previewLook.path !== loaded.path) return edits
+    return { ...edits, global: applyTemplate(edits, previewLook.t).global }
+  }, [edits, loaded, previewLook])
+
   const featheredMasks = useMemo(() => {
     const out = new Map<string, Float32Array>()
     if (!loaded || !edits) return out
@@ -631,7 +747,8 @@ export default function App() {
       if (!b || ev.data.id !== b.id) return
       busy.current = null
       // Drop frames that belong to a photo we've since navigated away from.
-      if (b.path === currentPath.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
+      // While the true-colour render is on screen, a late fast frame mustn't cover it.
+      if (b.path === currentPath.current && !holdTrue.current) setRendered(new ImageData(ev.data.pixels as Uint8ClampedArray<ArrayBuffer>, b.w, b.h))
       if (!pending.current) setPreviewBusy(false)
       pump()
     }
@@ -639,7 +756,13 @@ export default function App() {
     return () => w.removeEventListener('message', onMsg)
   }, [pump])
 
+  // Trying on looks: draw the fast proxy at once, then the full preview when browsing pauses.
   useEffect(() => {
+    if (previewLook) bumpQuality()
+  }, [previewLook, bumpQuality])
+
+  useEffect(() => {
+    const edits = shownEdits
     if (!loaded || !edits || !proxy || !worker.current) return
     const useProxy = quality === 'proxy'
     const masks = useProxy ? proxyMasks : featheredMasks
@@ -654,8 +777,95 @@ export default function App() {
     }
     const base = useProxy ? proxy.base : loaded.base
     pending.current = { pixels: new Uint8ClampedArray(base.data), layers, w: base.width, h: base.height, path: loaded.path }
+    holdTrue.current = false
     pump()
-  }, [loaded, edits, featheredMasks, proxyMasks, proxy, quality, pump])
+  }, [loaded, shownEdits, featheredMasks, proxyMasks, proxy, quality, pump, fastTick])
+
+  // A different template profile or lens fix changes Camera Raw's base: ask for the new one.
+  const baseLook = edits ? baseLookKey(edits) : ''
+  useEffect(() => {
+    if (!loaded || !edits) return
+    const t = setTimeout(() => {
+      const info = infoByPath.current.get(loaded.path)
+      const dims = fullDims[loaded.path]
+      if (info && dims) ensureBase(loaded.path, edits, dims.w, dims.h, info.asShotKelvin)
+    }, 800)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded?.path, baseLook])
+
+  // ---------- true colour ----------
+  //
+  // Once you pause, Photoshop renders exactly what the export will be (Camera Raw, same settings,
+  // same masked layers) at the editor's size, and it replaces the fast preview on screen.
+  const [trueOn, setTrueOnState] = useState(() => {
+    try {
+      return localStorage.getItem('trueColor') !== '0'
+    } catch {
+      return true
+    }
+  })
+  const setTrueOn = (v: boolean) => {
+    setTrueOnState(v)
+    try {
+      localStorage.setItem('trueColor', v ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+  }
+  const [trueState, setTrueState] = useState<{ s: 'off' | 'waiting' | 'rendering' | 'shown' | 'error'; msg?: string }>({ s: 'off' })
+  const trueSeq = useRef(0)
+  const [trueRetry, setTrueRetry] = useState(0)
+  useEffect(() => {
+    const seq = ++trueSeq.current
+    // While a look is being tried on, show the live fast preview of it, not the applied edits.
+    const tryingLook = !!previewLook && previewLook.path === loaded?.path
+    if (!trueOn || !onWindows || !loaded || !edits || tryingLook) {
+      if (holdTrue.current) {
+        // Put the fast preview back.
+        holdTrue.current = false
+        setFastTick((n) => n + 1)
+      }
+      setTrueState({ s: 'off' })
+      return
+    }
+    if (Date.now() < psDownUntil.current) return
+    setTrueState({ s: 'waiting' })
+    const path = loaded.path
+    const W = loaded.canvas.width
+    const H = loaded.canvas.height
+    const t = setTimeout(async () => {
+      try {
+        const info = infoByPath.current.get(path)
+        if (!info) return
+        setTrueState({ s: 'rendering' })
+        const layers = await buildLayers(path, edits, info, W, H)
+        if (seq !== trueSeq.current) return
+        const r = await api.trueColor({ photoPath: path, edits, layers, asShotKelvin: info.asShotKelvin }, W, H)
+        if (seq !== trueSeq.current || 'superseded' in r) return
+        if ('error' in r) {
+          if (r.error === 'unavailable') return setTrueState({ s: 'off' })
+          psDownUntil.current = Date.now() + 5 * 60_000
+          return setTrueState({ s: 'error', msg: r.error })
+        }
+        const img = await loadImage(r.url)
+        if (seq !== trueSeq.current) return
+        const c = document.createElement('canvas')
+        c.width = W
+        c.height = H
+        const ctx = c.getContext('2d')!
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, 0, 0, W, H)
+        holdTrue.current = true
+        setRendered(ctx.getImageData(0, 0, W, H))
+        setTrueState({ s: 'shown' })
+      } catch (err) {
+        if (seq === trueSeq.current) setTrueState({ s: 'error', msg: String(err) })
+      }
+    }, 1200)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trueOn, loaded, edits, featheredMasks, trueRetry, previewLook])
 
   // ---------- point comments ----------
 
@@ -724,17 +934,14 @@ export default function App() {
           gen: { kind: 'remove', description: tool === 'heal' ? 'Healed spot' : 'Smoothed skin', status: 'ready', file, baked: { ...HEAL_BAKED }, bakedLocal: {} }
         }
       } else {
-        const sam = await segmentAt(path, canvas, x, y).catch(() => null)
-        // The clicked object (eye, mouth), limited to the brush so a whole face is never changed.
-        const disc = discMask(W, H, x, y, brush * (tool === 'eyes' ? 1.3 : 2.2))
-        const both = sam ? multiplyMasks(sam, disc) : null
-        const area = both && maskSum(both) > 10 ? both : disc
-        mask = tool === 'teeth' ? multiplyMasks(area, teethWeight(base.data, W * H)) : area
-        if (maskSum(mask) < 5) {
-          flash(tool === 'teeth' ? 'Couldn’t find teeth there. Click right on them, or make the brush bigger.' : 'Nothing to change there.')
+        // Only the eye (iris and white) or the teeth connected to the click, never the skin around them.
+        const found = tool === 'eyes' ? eyeMask(base.data, W, H, x, y, brush * 1.3) : teethMask(base.data, W, H, x, y, brush * 2.2)
+        if (!found || maskSum(found) < 5) {
+          flash(tool === 'teeth' ? 'Couldn’t find teeth there. Click right on them, or make the brush bigger.' : 'Couldn’t find an eye there. Click on the iris, and size the brush to the eye.')
           return
         }
-        pin = { id, x, y, scope: 'local', thread, adjustments: { ...RETOUCH_PRESET[tool as 'eyes' | 'teeth'] }, maskPng: maskToPng(mask, W, H), feather: 0.002, enabled: true, status: 'applied' }
+        mask = found
+        pin = { id, x, y, scope: 'local', thread, adjustments: { ...RETOUCH_PRESET[tool as 'eyes' | 'teeth'] }, maskPng: maskToPng(mask, W, H), feather: 0.0005, enabled: true, status: 'applied' }
       }
       masksByPath.current.get(path)?.set(id, mask)
       mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
@@ -1142,8 +1349,9 @@ export default function App() {
   // Whole-photo slider changes made after a patch was painted are applied to the patch too,
   // as the difference from the look it was painted with.
   const [lookedGen, setLookedGen] = useState<Record<string, string>>({})
-  const lookKey = edits ? JSON.stringify(effectiveGlobal(edits)) : ''
+  const lookKey = shownEdits ? JSON.stringify(effectiveGlobal(shownEdits)) : ''
   useEffect(() => {
+    const edits = shownEdits
     if (!loaded || !edits) return
     const current = effectiveGlobal(edits)
     let cancelled = false
@@ -1165,19 +1373,14 @@ export default function App() {
       clearTimeout(t)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, lookKey, genUrls, edits?.points, featheredMasks])
+  }, [loaded, lookKey, genUrls, shownEdits?.points, featheredMasks])
 
   // ---------- zoom (100% and closer) and side-by-side compare ----------
 
-  /** Null: the normal editing view. Otherwise the close-up view, at `zoom` (null = fit). */
+  /** How far the photo is zoomed in (null, or a null zoom, fits it). Shared with compare. */
   const [zoom, setZoom] = useState<ZoomState | null>(null)
-  /** The pinch that opened the close-up view, so it carries on zooming from there. */
-  const [zoomGesture, setZoomGesture] = useState<{ fx: number; fy: number; deltaY: number } | null>(null)
-  const zoomWasOpen = useRef(false)
-  useEffect(() => {
-    zoomWasOpen.current = !!zoom
-    if (!zoom) setZoomGesture(null)
-  }, [zoom])
+  /** Zoomed in past fitting the photo (any tool still works; Esc or Z fits it again). */
+  const zoomedIn = !!zoom && zoom.zoom != null
   // Ctrl+wheel and touchpad pinches zoom photos, never the whole window.
   useEffect(() => {
     const stop = (e: WheelEvent) => {
@@ -1202,7 +1405,9 @@ export default function App() {
   const featherCache = useRef(new Map<string, { raw: Float32Array; feather: number; out: Float32Array }>())
   const renderDetail = useCallback(
     async (path: string, original: boolean, u0: number, v0: number, u1: number, v1: number, w: number, h: number) => {
-      const e = editsByPath.current.get(path)
+      const saved = editsByPath.current.get(path)
+      const trying = previewLookRef.current
+      const e = saved && trying && trying.path === path ? { ...saved, global: applyTemplate(saved, trying.t).global } : saved
       const info = infoByPath.current.get(path)
       if (!e || !info) return null
       const img = await fullImage(path, info.url)
@@ -1262,7 +1467,7 @@ export default function App() {
     return `${id}:${maskVersion}`
   }
   // The close-up needs each photo's full-size preview, its edits and masks.
-  const detailPaths = compare ?? (zoom && loaded ? [loaded.path] : [])
+  const detailPaths = compare ?? (zoomedIn && loaded ? [loaded.path] : [])
   const detailPathsKey = detailPaths.join('\n')
   useEffect(() => {
     let cancelled = false
@@ -1553,6 +1758,50 @@ export default function App() {
     api.listTemplates().then(setTemplates).catch(() => undefined)
   }, [])
 
+  // Stop trying on a look when the photo, the tab or the list changes.
+  useEffect(() => {
+    setPreviewLook((v) => (v && (v.path !== loaded?.path || sideTab !== 'looks' || !templates.some((t) => t.id === v.t.id)) ? null : v))
+  }, [loaded?.path, sideTab, templates])
+  const tryLook = useCallback((t: StyleTemplate | null) => {
+    const path = currentPath.current
+    setPreviewLook((v) => (!t || !path ? null : v && v.path === path && v.t === t ? v : { path, t }))
+  }, [])
+
+  // Small pictures of this photo in each look, so the list itself shows what each one does.
+  // Made from a tiny copy of the photo with the whole-photo edits, a few looks at a time.
+  const [lookThumbs, setLookThumbs] = useState<{ path: string; urls: Record<string, string> }>({ path: '', urls: {} })
+  const thumbKey = edits && sideTab === 'looks' ? JSON.stringify([edits.global, edits.points.filter((p) => p.enabled && p.scope === 'global').map((p) => p.adjustments)]) : ''
+  useEffect(() => {
+    if (!loaded || !edits || !thumbKey) return
+    const path = loaded.path
+    const small = toCanvas(loaded.canvas, 112)
+    const base = small.getContext('2d')!.getImageData(0, 0, small.width, small.height)
+    const pins = edits.points.filter((p) => p.enabled && p.scope === 'global').map((p) => ({ adjustments: p.adjustments }))
+    const jobs: Array<[string, PhotoEdits['global']]> = [['current', edits.global], ...templates.map((t) => [t.id, applyTemplate(edits, t).global] as [string, PhotoEdits['global']])]
+    let cancelled = false
+    let i = 0
+    const urls: Record<string, string> = {}
+    const step = () => {
+      if (cancelled) return
+      const started = performance.now()
+      while (i < jobs.length && performance.now() - started < 12) {
+        const [id, global] = jobs[i++]
+        const px = new Uint8ClampedArray(base.data)
+        renderPreview(px, [{ adjustments: global }, ...pins])
+        small.getContext('2d')!.putImageData(new ImageData(px, base.width, base.height), 0, 0)
+        urls[id] = small.toDataURL('image/jpeg', 0.82)
+      }
+      setLookThumbs({ path, urls: { ...urls } })
+      if (i < jobs.length) setTimeout(step, 0)
+    }
+    const t = setTimeout(step, 120)
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, thumbKey, templates])
+
   const saveLookAsTemplate = async (name: string) => {
     if (!loaded) return
     const e = editsByPath.current.get(loaded.path)
@@ -1585,6 +1834,7 @@ export default function App() {
   // Apply a template to this photo or every photo. Each photo autosaves, and photos other than
   // the open one are rendered into the edited folder when auto-export is on.
   const applyTemplateTo = async (t: StyleTemplate, all: boolean) => {
+    setPreviewLook(null)
     const paths = all ? photos.map((p) => p.path) : loaded ? [loaded.path] : []
     let done = 0
     const failed: string[] = []
@@ -2429,10 +2679,14 @@ export default function App() {
       }
       if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT') return
       if (showCrop) return
+      if (e.key === 'Escape' && previewLook) {
+        setPreviewLook(null)
+        return
+      }
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
       if (plain && (e.key === 'z' || e.key === 'Z') && current && !compare) {
-        setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))
+        setZoom((z) => (z && z.zoom != null ? null : { zoom: 1, cx: 0.5, cy: 0.5, aroundMouse: true }))
         return
       }
       if (plain && (e.key === 'c' || e.key === 'C') && current) {
@@ -2445,19 +2699,19 @@ export default function App() {
         activatePane(Math.max(0, Math.min(compare.length - 1, comparePane + (e.key === 'ArrowRight' ? 1 : -1))))
         return
       }
-      if (e.key === 'Escape' && paintSel && !compare && !zoom) {
+      if (e.key === 'Escape' && paintSel && !compare) {
         togglePaintSel(false)
         return
       }
-      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare && !zoom) {
+      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare) {
         togglePaintSel(!paintSel)
         return
       }
-      if (e.key === 'Escape' && retouch && !compare && !zoom) {
+      if (e.key === 'Escape' && retouch && !compare) {
         setRetouch(null)
         return
       }
-      if (e.key === 'Escape' && (compare || zoom)) {
+      if (e.key === 'Escape' && (compare || zoomedIn)) {
         if (compare) setCompare(null)
         else setZoom(null)
         return
@@ -2564,174 +2818,230 @@ export default function App() {
       onDrop={onDrop}
     >
       <header className="toolbar">
-        <div className="brand">AI Photo Editor</div>
-        <button
-          className="project-switch"
-          onClick={async () => {
-            setProjects(await api.listProjects())
-            setShowProjects(true)
-          }}
-          title="Your projects: every folder you've worked in"
-        >
-          <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
-          <span className="chev">▾</span>
-        </button>
-        {project && (
-          <button onClick={() => setShowStudio(true)} title="Link this project to a client gallery on your studio site">
-            Client gallery
-          </button>
-        )}
-        <div className="spacer" />
-        {current && (
-          <>
-            <span className={`save-state ${saveState}`}>
-              {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
+        <div className="tb-section tb-left">
+          <button
+            className="project-switch"
+            onClick={async () => {
+              setProjects(await api.listProjects())
+              setShowProjects(true)
+            }}
+            title="Your projects: every folder you've worked in"
+          >
+            <Icon name="folder" />
+            <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
+            <span className="chev">
+              <Icon name="chevron" size={12} />
             </span>
-            <span className="menu-anchor">
+          </button>
+          {project && (
+            <button className="tb-icon" onClick={() => setShowStudio(true)} title="Client gallery: link this project to a client gallery on your studio site" aria-label="Client gallery">
+              <Icon name="people" />
+            </button>
+          )}
+          {current && (
+            <>
+              <div className="tb-group" role="group" aria-label="History">
+                <button
+                  className="tb-icon"
+                  onClick={() => stepHistory(current.path, 'undo')}
+                  disabled={!ready || !historyByPath.current.get(current.path)?.past.length}
+                  title="Undo (Ctrl+Z)"
+                  aria-label="Undo"
+                  data-tick={historyTick}
+                >
+                  <Icon name="undo" />
+                </button>
+                <button
+                  className="tb-icon"
+                  onClick={() => stepHistory(current.path, 'redo')}
+                  disabled={!ready || !historyByPath.current.get(current.path)?.future.length}
+                  title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+                  aria-label="Redo"
+                >
+                  <Icon name="redo" />
+                </button>
+              </div>
+              <span className={`save-state ${saveState}`} title="Every change saves automatically">
+                {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'Saved'}
+              </span>
+            </>
+          )}
+        </div>
+
+        <div className="tb-section tb-center">
+          {current && (
+            <div className="tb-group" role="group" aria-label="View">
               <button
-                className={`copy-edits-btn ${copyPop ? 'active' : ''}`}
-                onClick={() => {
-                  setPhotoMenu(false)
-                  setCopyPop((v) => !v)
-                }}
-                disabled={!ready}
-                title="Copy this photo’s colour, grading and light to the next photo, a selection or every photo"
+                className={`tb-icon ${zoomedIn && !compare ? 'active' : ''}`}
+                onClick={() => setZoom((z) => (z && z.zoom != null ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
+                disabled={!ready || !!compare}
+                title={zoomedIn && !compare ? 'Fit photo (Z)' : 'Zoom to 100% to check sharpness, noise and detail (Z). You can keep editing while zoomed in.'}
+                aria-label="Zoom 100%"
+                aria-pressed={zoomedIn && !compare}
               >
-                Copy edits ▾
+                <Icon name="zoom" />
               </button>
-              {copyPop && current && (
-                <CopyEditsPopover
-                  fromName={current.name}
-                  groups={copyGroups}
-                  onGroups={setCopyGroups}
-                  nextName={visible[posInStrip() + 1] !== undefined ? photos[visible[posInStrip() + 1]].name : null}
-                  selectedCount={targets().filter((k) => k !== current.path).length}
-                  allCount={allOthers().length}
-                  filtered={filter !== 'all'}
-                  busy={copyBusy}
-                  clipFrom={clip?.from ?? null}
-                  undoLabel={lastPaste?.label ?? null}
-                  onNext={() => {
-                    setCopyPop(false)
-                    copyToNext()
+              <button
+                className={`tb-icon ${compare ? 'active' : ''}`}
+                onClick={() => (compare ? setCompare(null) : startCompare())}
+                title={compare ? 'Close compare (C)' : 'Compare the selected photos side by side, zoomed together (C). Ctrl+click photos to select them.'}
+                aria-label="Compare"
+                aria-pressed={!!compare}
+              >
+                <Icon name="compare" />
+              </button>
+              <button
+                className={`tb-icon ${showOriginal ? 'active' : ''}`}
+                onPointerDown={() => setShowOriginal(true)}
+                onPointerUp={() => setShowOriginal(false)}
+                onPointerLeave={() => setShowOriginal(false)}
+                title="Hold to see the original (or hold \\)"
+                aria-label="Hold for before"
+              >
+                <Icon name="before" />
+              </button>
+              <button
+                className={`tb-icon ${hidePins ? 'active' : ''}`}
+                onClick={() => setHidePins(!hidePins)}
+                title={hidePins ? 'Show the edit pins (H)' : 'Hide the edit pins to see the photo clean (H)'}
+                aria-label={hidePins ? 'Show pins' : 'Hide pins'}
+                aria-pressed={hidePins}
+              >
+                <Icon name={hidePins ? 'pinOff' : 'pin'} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="tb-section tb-right">
+          {current && (
+            <>
+              <span className="menu-anchor">
+                <button
+                  className={`tb-text ${copyPop ? 'active' : ''}`}
+                  onClick={() => {
+                    setPhotoMenu(false)
+                    setCopyPop((v) => !v)
                   }}
-                  onSelected={copyToSelected}
-                  onAll={copyToAll}
-                  onCopy={() => {
+                  disabled={!ready}
+                  title="Copy this photo’s colour, grading and light to the next photo, a selection or every photo"
+                >
+                  <Icon name="copy" />
+                  Copy edits
+                  <span className="chev">
+                    <Icon name="chevron" size={12} />
+                  </span>
+                </button>
+                {copyPop && current && (
+                  <CopyEditsPopover
+                    fromName={current.name}
+                    groups={copyGroups}
+                    onGroups={setCopyGroups}
+                    nextName={visible[posInStrip() + 1] !== undefined ? photos[visible[posInStrip() + 1]].name : null}
+                    selectedCount={targets().filter((k) => k !== current.path).length}
+                    allCount={allOthers().length}
+                    filtered={filter !== 'all'}
+                    busy={copyBusy}
+                    clipFrom={clip?.from ?? null}
+                    undoLabel={lastPaste?.label ?? null}
+                    onNext={() => {
+                      setCopyPop(false)
+                      copyToNext()
+                    }}
+                    onSelected={copyToSelected}
+                    onAll={copyToAll}
+                    onCopy={() => {
+                      setCopyPop(false)
+                      copySettings()
+                    }}
+                    onPaste={() => pasteSettings(targets())}
+                    onPastePrevious={pasteFromPrevious}
+                    onUndo={undoLastPaste}
+                  />
+                )}
+              </span>
+              <span className="menu-anchor">
+                <button
+                  className={`tb-icon ${photoMenu ? 'active' : ''}`}
+                  onClick={() => {
                     setCopyPop(false)
-                    copySettings()
+                    setPhotoMenu((v) => !v)
                   }}
-                  onPaste={() => pasteSettings(targets())}
-                  onPastePrevious={pasteFromPrevious}
-                  onUndo={undoLastPaste}
-                />
-              )}
+                  disabled={!ready}
+                  title="Photo: copy, paste and sync edits, virtual copies"
+                  aria-label="Photo menu"
+                  aria-haspopup="menu"
+                  aria-expanded={photoMenu}
+                >
+                  <Icon name="more" />
+                </button>
+                {photoMenu && (
+                  <div className="menu align-right" role="menu" onClick={() => setPhotoMenu(false)}>
+                    <button onClick={copySettings}>
+                      Copy edits <kbd>Ctrl+Shift+C</kbd>
+                    </button>
+                    <button onClick={() => pasteSettings(targets())} disabled={!clip}>
+                      Paste edits{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
+                    </button>
+                    <button onClick={pasteFromPrevious} disabled={posInStrip() <= 0}>
+                      Paste from previous photo <kbd>Ctrl+Alt+V</kbd>
+                    </button>
+                    <div className="menu-sep" />
+                    <button onClick={copyToNext} disabled={visible[posInStrip() + 1] === undefined}>
+                      Copy edits to next photo <kbd>Ctrl+Shift+→</kbd>
+                    </button>
+                    <button onClick={copyToSelected} disabled={targets().length < 2}>
+                      Copy edits to selected photos <kbd>Ctrl+Shift+S</kbd>
+                    </button>
+                    <button onClick={copyToAll} disabled={!allOthers().length}>
+                      Copy edits to all photos <kbd>Ctrl+Shift+A</kbd>
+                    </button>
+                    {lastPaste && <button onClick={undoLastPaste}>Undo {lastPaste.label}</button>}
+                    <div className="menu-sep" />
+                    <button onClick={makeVirtualCopy}>
+                      Make a virtual copy <kbd>Ctrl+'</kbd>
+                    </button>
+                    {current?.copy ? <button onClick={() => removeCopy(index)}>Remove this virtual copy</button> : null}
+                  </div>
+                )}
+              </span>
+            </>
+          )}
+          {update?.state === 'downloading' && (
+            <span className="update-pill" title="A new version is downloading in the background. Keep working.">
+              <span className="spinner" /> Updating{update.percent ? ` ${update.percent}%` : '…'}
+              <span className="update-bar">
+                <span style={{ width: `${Math.max(4, update.percent ?? 0)}%` }} />
+              </span>
             </span>
-            <span className="menu-anchor">
-              <button className={photoMenu ? 'active' : ''} onClick={() => {
-                setCopyPop(false)
-                setPhotoMenu((v) => !v)
-              }} disabled={!ready} title="Copy, paste and sync settings, virtual copies">
-                Photo ▾
-              </button>
-              {photoMenu && (
-                <div className="menu" onClick={() => setPhotoMenu(false)}>
-                  <button onClick={copySettings}>
-                    Copy edits <kbd>Ctrl+Shift+C</kbd>
-                  </button>
-                  <button onClick={() => pasteSettings(targets())} disabled={!clip}>
-                    Paste edits{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
-                  </button>
-                  <button onClick={pasteFromPrevious} disabled={posInStrip() <= 0}>
-                    Paste from previous photo <kbd>Ctrl+Alt+V</kbd>
-                  </button>
-                  <div className="menu-sep" />
-                  <button onClick={copyToNext} disabled={visible[posInStrip() + 1] === undefined}>
-                    Copy edits to next photo <kbd>Ctrl+Shift+→</kbd>
-                  </button>
-                  <button onClick={copyToSelected} disabled={targets().length < 2}>
-                    Copy edits to selected photos <kbd>Ctrl+Shift+S</kbd>
-                  </button>
-                  <button onClick={copyToAll} disabled={!allOthers().length}>
-                    Copy edits to all photos <kbd>Ctrl+Shift+A</kbd>
-                  </button>
-                  {lastPaste && <button onClick={undoLastPaste}>Undo {lastPaste.label}</button>}
-                  <div className="menu-sep" />
-                  <button onClick={makeVirtualCopy}>
-                    Make a virtual copy <kbd>Ctrl+'</kbd>
-                  </button>
-                  {current?.copy ? <button onClick={() => removeCopy(index)}>Remove this virtual copy</button> : null}
-                </div>
-              )}
-            </span>
-            <button
-              onClick={() => stepHistory(current.path, 'undo')}
-              disabled={!ready || !historyByPath.current.get(current.path)?.past.length}
-              title="Undo (Ctrl+Z)"
-              data-tick={historyTick}
-            >
-              Undo
+          )}
+          {update?.state === 'ready' && (
+            <button className="update-ready" onClick={() => api.installUpdate()} title={`Saves your work, installs the new version${update.version ? ` (${update.version})` : ''} and opens the app again`}>
+              Restart to update
             </button>
-            <button
-              onClick={() => stepHistory(current.path, 'redo')}
-              disabled={!ready || !historyByPath.current.get(current.path)?.future.length}
-              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
-            >
-              Redo
-            </button>
-            <button
-              className={zoom && !compare ? 'active' : ''}
-              onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
-              disabled={!ready || !!compare}
-              title="See the photo at 100% to check sharpness, noise and detail (Z)"
-            >
-              {zoom && !compare ? 'Back to editing' : 'Zoom 100%'}
-            </button>
-            <button
-              className={compare ? 'active' : ''}
-              onClick={() => (compare ? setCompare(null) : startCompare())}
-              title="Compare the selected photos side by side, zoomed together (C). Ctrl+click photos to select them."
-            >
-              {compare ? 'Close compare' : 'Compare'}
-            </button>
-            <button
-              className={showOriginal ? 'active' : ''}
-              onPointerDown={() => setShowOriginal(true)}
-              onPointerUp={() => setShowOriginal(false)}
-              onPointerLeave={() => setShowOriginal(false)}
-              title="Hold to see the original (or hold \\)"
-            >
-              Hold for before
-            </button>
-            <button className={hidePins ? 'active' : ''} onClick={() => setHidePins(!hidePins)} title="Hide the edit bubbles to see the photo clean (H)">
-              {hidePins ? 'Show pins' : 'Hide pins'}
-            </button>
-            <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!ready}>
-              {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
-            </button>
-            {status?.state === 'done' && status.files?.[0] && (
-              <button className="ghost" onClick={() => api.showInFolder(status.files![0])}>
-                Show file
-              </button>
-            )}
-          </>
-        )}
-        {update?.state === 'downloading' && (
-          <span className="update-pill" title="A new version is downloading in the background. Keep working.">
-            <span className="spinner" /> Updating{update.version ? ` to ${update.version}` : ''}… {update.percent ? `${update.percent}%` : ''}
-            <span className="update-bar">
-              <span style={{ width: `${Math.max(4, update.percent ?? 0)}%` }} />
-            </span>
-          </span>
-        )}
-        {update?.state === 'ready' && (
-          <button className="update-ready" onClick={() => api.installUpdate()} title="Saves your work, installs the new version and opens the app again">
-            Restart to update{update.version ? ` (${update.version})` : ''}
+          )}
+          <button className="tb-icon" onClick={() => setShowSettings(true)} title="Settings" aria-label="Settings">
+            <Icon name="gear" />
           </button>
-        )}
-        <button className="ghost" onClick={() => setShowSettings(true)}>
-          Settings
-        </button>
+          {current && (
+            <>
+              {status?.state === 'done' && status.files?.[0] && (
+                <button className="tb-icon" onClick={() => api.showInFolder(status.files![0])} title="Show the exported file in its folder" aria-label="Show file">
+                  <Icon name="check" />
+                </button>
+              )}
+              <button
+                className="primary tb-export"
+                onClick={() => exportPhoto(current.path)}
+                disabled={!ready}
+                title="Export through Photoshop to the edited folder next to your originals (PSD and JPEG)"
+              >
+                <Icon name="share" />
+                {status?.state === 'rendering' ? 'Exporting…' : 'Export'}
+              </button>
+            </>
+          )}
+        </div>
       </header>
 
       <div className="main">
@@ -2759,7 +3069,79 @@ export default function App() {
           )}
         </aside>
 
-        <section className={(retouch || paintSel) && !zoom && !compare ? "center retouching" : "center"}>
+        <section className={(retouch || paintSel) && !compare ? "center retouching" : "center"}>
+          {current && !compare && (
+            <div className="tool-strip" role="toolbar" aria-label="Tools">
+              <div className="tool-group">
+                <span className="tool-label">Brush</span>
+                <div className="tb-group">
+                  <button
+                    className={paintSel ? 'active' : ''}
+                    onClick={() => togglePaintSel(!paintSel)}
+                    disabled={!ready}
+                    title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted."
+                  >
+                    <Icon name="brush" size={14} />
+                    Paint to edit
+                  </button>
+                </div>
+                {paintSel && (
+                  <div className="tb-group sizes" role="group" aria-label="Brush size">
+                    {(
+                      [
+                        ['S', 0.01],
+                        ['M', 0.025],
+                        ['L', 0.05],
+                        ['XL', 0.09]
+                      ] as const
+                    ).map(([label, v]) => (
+                      <button key={label} className={paintSize === v ? 'active' : ''} onClick={() => setPaintSize(v)} title={`Brush size ${label}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <span className="tool-divider" />
+              <div className="tool-group">
+                <span className="tool-label">Retouch</span>
+                <div className="tb-group">
+                  {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
+                    <button
+                      key={t}
+                      className={retouch === t ? 'active' : ''}
+                      onClick={() => setRetouch(retouch === t ? null : t)}
+                      disabled={!ready}
+                      title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}
+                    >
+                      {RETOUCH_LABEL[t]}
+                    </button>
+                  ))}
+                </div>
+                {(retouch === 'heal' || retouch === 'eyes' || retouch === 'teeth') && (
+                  <label className="retouch-size" title="Brush size">
+                    Size
+                    <input type="range" min={0.003} max={0.05} step={0.001} value={brush} onChange={(e) => setBrush(Number(e.target.value))} />
+                  </label>
+                )}
+              </div>
+              <span className="tool-hint">
+                {retouch ? (
+                  retouchBusy ? (
+                    <>
+                      <span className="spinner" /> Working…
+                    </>
+                  ) : (
+                    'Click on the photo · Esc to stop'
+                  )
+                ) : paintSel ? (
+                  'Paint the area · Esc to stop'
+                ) : (
+                  'Click the photo to comment on any spot'
+                )}
+              </span>
+            </div>
+          )}
           {!current && (
             <div className="empty">
               <h1>Drop photos or a folder here</h1>
@@ -2807,26 +3189,7 @@ export default function App() {
               })}
             </div>
           )}
-          {!compare && zoom && current && loaded && edits && loaded.path === current.path && fullDims[current.path] && (
-            <DetailView
-              key={current.path}
-              fullW={fullDims[current.path].w}
-              fullH={fullDims[current.path].h}
-              view={zoom}
-              onView={(v) => {
-                setZoomGesture(null)
-                setZoom(v)
-              }}
-              render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
-              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}`}
-              placeholder={showOriginal ? loaded.base : edits.points.some((p) => p.enabled && p.gen?.status === 'ready') ? null : rendered}
-              animateIn={!zoomWasOpen.current}
-              startGesture={zoomGesture}
-              onPinchOutAtFit={() => setZoom(null)}
-              label="Click to zoom in or out · drag to move · Ctrl+scroll to zoom · Z to go back"
-            />
-          )}
-          {!compare && !zoom && current && loaded && edits && loaded.path === current.path && (
+          {!compare && current && loaded && edits && loaded.path === current.path && (
             <Viewer
               width={loaded.canvas.width}
               height={loaded.canvas.height}
@@ -2871,51 +3234,17 @@ export default function App() {
               }}
               onSubmitDraft={onSubmitDraft}
               onCancelDraft={() => setDraft(null)}
-              onZoomGesture={(fx, fy, deltaY) => {
-                setDraft(null)
-                setZoomGesture({ fx, fy, deltaY })
-                setZoom({ zoom: null, cx: 0.5, cy: 0.5 })
-              }}
+              fullW={fullDims[loaded.path]?.w ?? loaded.info.fullWidth}
+              fullH={fullDims[loaded.path]?.h ?? loaded.info.fullHeight}
+              view={zoom}
+              onView={setZoom}
+              renderRegion={(u0, v0, u1, v1, w, h) => renderDetail(loaded.path, showOriginal, u0, v0, u1, v1, w, h)}
+              renderKey={`${loaded.path}:${editKey(loaded.path)}:${showOriginal}:${previewLook?.path === loaded.path ? previewLook.t.id : ""}`}
             />
           )}
-          {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
+          {!compare && current && (!loaded || loaded.path !== current.path) && !loadError && (
             <div className="empty">
               <span className="spinner" /> Opening {current.name}…
-            </div>
-          )}
-          {!compare && !zoom && ready && (
-            <div className={retouch ? 'retouch-bar on' : 'retouch-bar'} role="toolbar" aria-label="Retouch">
-              <span className="retouch-title">Brush</span>
-              <button className={paintSel ? 'active' : ''} onClick={() => togglePaintSel(!paintSel)} title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted.">
-                Paint to edit
-              </button>
-              {paintSel &&
-                (
-                  [
-                    ['S', 0.01],
-                    ['M', 0.025],
-                    ['L', 0.05],
-                    ['XL', 0.09]
-                  ] as const
-                ).map(([label, v]) => (
-                  <button key={label} className={paintSize === v ? 'active' : ''} onClick={() => setPaintSize(v)} title={`Brush size ${label}`}>
-                    {label}
-                  </button>
-                ))}
-              {paintSel && <span className="retouch-hint">Paint the area · Esc to stop</span>}
-              <span className="retouch-title">Retouch</span>
-              {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
-                <button key={t} className={retouch === t ? 'active' : ''} onClick={() => setRetouch(retouch === t ? null : t)} title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}>
-                  {RETOUCH_LABEL[t]}
-                </button>
-              ))}
-              {(retouch === 'heal' || retouch === 'eyes' || retouch === 'teeth') && (
-                <label className="retouch-size" title="Brush size">
-                  Size
-                  <input type="range" min={0.003} max={0.05} step={0.001} value={brush} onChange={(e) => setBrush(Number(e.target.value))} />
-                </label>
-              )}
-              {retouch && <span className="retouch-hint">{retouchBusy ? <><span className="spinner" /> Working…</> : 'Click on the photo · Esc to stop'}</span>}
             </div>
           )}
           {current && loaded?.path === current.path && (busyLabel || slowPreview) && (
@@ -2923,7 +3252,49 @@ export default function App() {
               <span className="spinner" /> {busyLabel ?? 'Updating preview…'}
             </div>
           )}
-          {current && !compare && !zoom && (
+          {current && loaded?.path === current.path && onWindows && !compare && !showOriginal && (
+            <button
+              className={`true-color-chip ${zoomedIn ? 'fast' : trueState.s}`}
+              onClick={() => {
+                if (trueState.s === 'error') {
+                  psDownUntil.current = 0
+                  setTrueRetry((n) => n + 1)
+                } else setTrueOn(!trueOn)
+              }}
+              title={
+                zoomedIn
+                  ? 'Close-ups use the fast preview. Zoom back out to see the true colours from Photoshop.'
+                  : trueState.s === 'error'
+                    ? `Photoshop couldn't render the true colours: ${trueState.msg ?? ''} Click to try again.`
+                    : trueOn
+                      ? 'True colour: once you pause, Photoshop renders exactly what the export will look like and shows it here. Click to turn off.'
+                      : 'Showing the fast preview only. Click to see the true colours from Photoshop once you pause.'
+              }
+            >
+              <span className="dot" />
+              {zoomedIn || previewLook?.path === current.path
+                ? 'Fast preview'
+                : trueState.s === 'shown'
+                  ? 'True colour'
+                  : trueState.s === 'rendering'
+                    ? 'Fast preview · rendering true colour…'
+                    : trueState.s === 'waiting'
+                      ? 'Fast preview'
+                      : trueState.s === 'error'
+                        ? 'True colour unavailable'
+                        : 'Fast preview · true colour off'}
+            </button>
+          )}
+          {current && !compare && previewLook?.path === current.path && (
+            <div className="look-hud" role="status">
+              <span className="look-hud-name">{previewLook.t.name}</span>
+              <span className="look-hud-keys">
+                <kbd>↑</kbd>
+                <kbd>↓</kbd> browse · <kbd>↵</kbd> apply · <kbd>esc</kbd> revert
+              </span>
+            </div>
+          )}
+          {current && !compare && !zoomedIn && (
             <div className="caption">
               {current.name} · {index + 1} of {photos.length}
               {loaded?.info.fullWidth ? ` · ${loaded.info.fullWidth}×${loaded.info.fullHeight}` : ''}
@@ -3034,7 +3405,7 @@ export default function App() {
                       const t = templates.find((x) => x.id === p.templateId)
                       if (!t) return null
                       return (
-                        <div key={p.templateId} className="suggest-item">
+                        <div key={p.templateId} className="suggest-item" onMouseEnter={() => tryLook(t)} onMouseLeave={() => tryLook(null)}>
                           <div>
                             <b>{t.name}</b>
                             <div className="muted">{p.reason}</div>
@@ -3062,6 +3433,10 @@ export default function App() {
               </div>
               <TemplatesPanel
                 templates={templates}
+                previewId={previewLook?.path === loaded.path ? previewLook.t.id : null}
+                appliedId={edits.look?.id ?? null}
+                thumbs={lookThumbs.path === loaded.path ? lookThumbs.urls : {}}
+                onPreview={tryLook}
                 photoCount={photos.length}
                 editedCount={photos.filter((p) => p.edited).length}
                 busy={templateBusy}

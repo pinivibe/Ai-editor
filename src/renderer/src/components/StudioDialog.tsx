@@ -239,7 +239,7 @@ export function StudioDialog({ project, onClose }: Props) {
             )}
           </>
         )}
-        <div className="field">
+        <div className="modal-actions">
           <button onClick={onClose}>Close</button>
         </div>
       </div>

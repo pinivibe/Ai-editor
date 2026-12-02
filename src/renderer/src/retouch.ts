@@ -15,15 +15,15 @@ export const RETOUCH_LABEL: Record<RetouchTool, string> = {
 
 /** Slider values each tool sets on its pin (you can change them afterwards). */
 export const RETOUCH_PRESET: Record<'eyes' | 'teeth', Partial<Adjustments>> = {
-  eyes: { exposure: 0.35, clarity: 15, saturation: 8 },
-  teeth: { exposure: 0.25, saturation: -45, temperature: -8 }
+  eyes: { exposure: 0.25, clarity: 10, saturation: 5 },
+  teeth: { exposure: 0.2, saturation: -35, temperature: -6 }
 }
 
 export const RETOUCH_NOTE: Record<RetouchTool, string> = {
   heal: 'Healed the spot with matching skin from right next to it. Remove this edit to bring the spot back.',
   skin: 'Smoothed the skin and kept its fine grain, so it doesn’t look plastic. Eyes, hair, lips and clothes are left alone. Remove this edit to undo it.',
-  eyes: 'Brightened the eye and gave it a little more clarity. Drag the sliders to taste.',
-  teeth: 'Whitened the teeth (brighter, less yellow) without touching the lips. Drag the sliders to taste.'
+  eyes: 'Brightened just the iris and the white of the eye, with a little more clarity. Lids, lashes and skin are left alone. Drag the sliders to taste.',
+  teeth: 'Whitened just the teeth (brighter, less yellow). Lips, gums and skin are left alone. Drag the sliders to taste.'
 }
 
 /** The photo to retouch from: the original with earlier retouches on it, at the preview's size. */
@@ -69,22 +69,341 @@ export function skinWeight(px: Uint8ClampedArray, n: number): Float32Array {
   return out
 }
 
-/** How much each pixel looks like teeth: light and fairly neutral (lips and gums are saturated). */
-export function teethWeight(px: Uint8ClampedArray, n: number): Float32Array {
+/** Soft-edge window of a disc at (x, y) 0..1, radius rFrac of the long edge, clipped to the photo. */
+function discWindow(w: number, h: number, x: number, y: number, rFrac: number) {
+  const r = Math.max(2, rFrac * Math.max(w, h))
+  const cx = x * w
+  const cy = y * h
+  const x0 = Math.max(0, Math.floor(cx - r))
+  const y0 = Math.max(0, Math.floor(cy - r))
+  const x1 = Math.min(w, Math.ceil(cx + r) + 1)
+  const y1 = Math.min(h, Math.ceil(cy + r) + 1)
+  return { r, cx, cy, x0, y0, x1, y1 }
+}
+
+/** The widest gap (px) to join across: the dark line between two teeth, the rim of an iris. */
+const gapPx = (w: number, h: number) => Math.max(1, Math.round(Math.max(w, h) / 1024))
+
+/** Median of a list (0 if empty). */
+function median(v: number[]): number {
+  if (!v.length) return 0
+  const s = [...v].sort((a, b) => a - b)
+  return s[Math.floor(s.length / 2)]
+}
+
+/**
+ * The skin around a feature, from a ring just outside the brush: its brightness and its colour
+ * as chromaticity (r and g share of r+g+b, which stays the same in shade).
+ */
+function skinAround(px: Uint8ClampedArray, w: number, h: number, cx: number, cy: number, r: number) {
+  const ls: number[] = []
+  const rs: number[] = []
+  const gs: number[] = []
+  const step = Math.max(1, Math.round(r / 24))
+  for (let dy = -1.6 * r; dy <= 1.6 * r; dy += step)
+    for (let dx = -1.6 * r; dx <= 1.6 * r; dx += step) {
+      const d = Math.hypot(dx, dy)
+      if (d < 1.1 * r || d > 1.6 * r) continue
+      const i = Math.round(cx + dx)
+      const j = Math.round(cy + dy)
+      if (i < 0 || j < 0 || i >= w || j >= h) continue
+      const o = (j * w + i) * 4
+      const sum = px[o] + px[o + 1] + px[o + 2]
+      if (sum < 30) continue
+      ls.push(0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2])
+      rs.push(px[o] / sum)
+      gs.push(px[o + 1] / sum)
+    }
+  return { l: Math.max(30, median(ls)), r: median(rs) || 0.42, g: median(gs) || 0.32 }
+}
+
+/** Grow a 0/1 dilation of `ok` by `g` pixels (square), for bridging thin gaps. */
+function dilate(ok: Uint8Array, w: number, h: number, g: number): Uint8Array {
+  if (g <= 0) return ok
+  const tmp = new Uint8Array(w * h)
+  const out = new Uint8Array(w * h)
+  for (let j = 0; j < h; j++)
+    for (let i = 0; i < w; i++) {
+      let v = 0
+      for (let k = Math.max(0, i - g); k <= Math.min(w - 1, i + g) && !v; k++) v = ok[j * w + k]
+      tmp[j * w + i] = v
+    }
+  for (let j = 0; j < h; j++)
+    for (let i = 0; i < w; i++) {
+      let v = 0
+      for (let k = Math.max(0, j - g); k <= Math.min(h - 1, j + g) && !v; k++) v = tmp[k * w + i]
+      out[j * w + i] = v
+    }
+  return out
+}
+
+/**
+ * Keep only the part of `score` (w x h, 0..1) that is connected to the clicked point: pixels
+ * above `thr`, joined across gaps up to `bridge` px (between teeth, around the pupil). Returns
+ * null when nothing near the click qualifies. Everything not connected (a highlight on the
+ * cheek, a light patch of skin) is dropped, so the edit can't splatter across the face.
+ */
+function connectedToClick(score: Float32Array, w: number, h: number, lx: number, ly: number, seedR: number, thr: number, bridge: number): Float32Array | null {
+  const n = w * h
+  const ok = new Uint8Array(n)
+  for (let i = 0; i < n; i++) ok[i] = score[i] > thr ? 1 : 0
+  // The seed: the qualifying pixel nearest the click, within seedR.
+  let seed = -1
+  let bestD = Infinity
+  const r = Math.ceil(seedR)
+  for (let dy = -r; dy <= r; dy++)
+    for (let dx = -r; dx <= r; dx++) {
+      const i = Math.round(lx + dx)
+      const j = Math.round(ly + dy)
+      if (i < 0 || j < 0 || i >= w || j >= h || !ok[j * w + i]) continue
+      const d = Math.hypot(dx, dy)
+      if (d <= seedR && d < bestD) {
+        bestD = d
+        seed = j * w + i
+      }
+    }
+  if (seed < 0) return null
+  const join = dilate(ok, w, h, bridge)
+  const seen = new Uint8Array(n)
+  const stack = [seed]
+  seen[seed] = 1
+  while (stack.length) {
+    const p = stack.pop()!
+    const i = p % w
+    const j = (p - i) / w
+    for (let dj = -1; dj <= 1; dj++)
+      for (let di = -1; di <= 1; di++) {
+        const a = i + di
+        const b = j + dj
+        if (a < 0 || b < 0 || a >= w || b >= h) continue
+        const q = b * w + a
+        if (!seen[q] && join[q]) {
+          seen[q] = 1
+          stack.push(q)
+        }
+      }
+  }
+  const out = new Float32Array(n)
+  for (let i = 0; i < n; i++) if (seen[i] && ok[i]) out[i] = Math.min(1, score[i])
+  return out
+}
+
+/** A light blur (radius r px, two box passes) so the mask's edge is soft but stays put. */
+function soften(m: Float32Array, w: number, h: number, r: number): Float32Array {
+  if (r < 1) return m
+  const pass = (src: Float32Array, horiz: boolean) => {
+    const out = new Float32Array(w * h)
+    for (let j = 0; j < h; j++)
+      for (let i = 0; i < w; i++) {
+        let s = 0
+        let c = 0
+        for (let k = -r; k <= r; k++) {
+          const a = horiz ? i + k : i
+          const b = horiz ? j : j + k
+          if (a < 0 || b < 0 || a >= w || b >= h) continue
+          s += src[b * w + a]
+          c++
+        }
+        out[j * w + i] = s / c
+      }
+    return out
+  }
+  const b = pass(pass(m, true), false)
+  // Keep full strength in the middle; only the edge gets soft.
+  for (let i = 0; i < b.length; i++) b[i] = Math.min(1, Math.max(b[i], m[i] * 0.9) * 1.15)
+  return b
+}
+
+/** Crop the RGBA pixels of a window. */
+function crop(px: Uint8ClampedArray, w: number, x0: number, y0: number, x1: number, y1: number): Uint8ClampedArray {
+  const cw = x1 - x0
+  const out = new Uint8ClampedArray(cw * (y1 - y0) * 4)
+  for (let j = y0; j < y1; j++) out.set(px.subarray((j * w + x0) * 4, (j * w + x1) * 4), (j - y0) * cw * 4)
+  return out
+}
+
+/** Put a window's mask into a full-frame mask, limited to the soft-edged brush disc. */
+function place(local: Float32Array, w: number, h: number, win: ReturnType<typeof discWindow>): Float32Array {
+  const out = new Float32Array(w * h)
+  const cw = win.x1 - win.x0
+  for (let j = win.y0; j < win.y1; j++)
+    for (let i = win.x0; i < win.x1; i++) {
+      const d = Math.hypot(i + 0.5 - win.cx, j + 0.5 - win.cy) / win.r
+      out[j * w + i] = local[(j - win.y0) * cw + (i - win.x0)] * (1 - smooth(d, 0.85, 1))
+    }
+  return out
+}
+
+/** Shrink a 0/1 mask by `g` pixels (square). */
+function erode(ok: Uint8Array, w: number, h: number, g: number): Uint8Array {
+  const inv = new Uint8Array(w * h)
+  for (let i = 0; i < inv.length; i++) inv[i] = ok[i] ? 0 : 1
+  const grown = dilate(inv, w, h, g)
+  for (let i = 0; i < inv.length; i++) inv[i] = grown[i] ? 0 : 1
+  return inv
+}
+
+/** Pixels of `ok` reachable from `seeds` (8-connected). */
+function flood(ok: Uint8Array, w: number, h: number, seeds: number[]): Uint8Array {
+  const seen = new Uint8Array(w * h)
+  const stack: number[] = []
+  for (const s of seeds) if (ok[s] && !seen[s]) { seen[s] = 1; stack.push(s) }
+  while (stack.length) {
+    const p = stack.pop()!
+    const i = p % w
+    const j = (p - i) / w
+    for (let dj = -1; dj <= 1; dj++)
+      for (let di = -1; di <= 1; di++) {
+        const a = i + di
+        const b = j + dj
+        if (a < 0 || b < 0 || a >= w || b >= h) continue
+        const q = b * w + a
+        if (!seen[q] && ok[q]) { seen[q] = 1; stack.push(q) }
+      }
+  }
+  return seen
+}
+
+/**
+ * The eye under a click: the iris and the white of the eye, and nothing of the lids, lashes,
+ * brows or skin. The skin around the eye is sampled just outside the brush. The iris is the
+ * round blob at the click that is darker than the skin or a different colour (thin lash lines
+ * are cut off it); the white is what's neutral, or less red than the skin, inside the eye's
+ * opening around that iris (about three irises wide, one high) and joined to it. `px` is the
+ * W x H RGBA photo; (x, y) and rFrac are as for discMask. Null if the click isn't on an eye.
+ */
+export function eyeMask(px: Uint8ClampedArray, W: number, H: number, x: number, y: number, rFrac: number): Float32Array | null {
+  const win = discWindow(W, H, x, y, rFrac)
+  const skin = skinAround(px, W, H, win.cx, win.cy, win.r)
+  const w = win.x1 - win.x0
+  const h = win.y1 - win.y0
+  const n = w * h
+  const p = crop(px, W, win.x0, win.y0, win.x1, win.y1)
+  const irisS = new Float32Array(n)
+  const whiteS = new Float32Array(n)
+  const lum = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const R = p[i * 4]
+    const G = p[i * 4 + 1]
+    const B = p[i * 4 + 2]
+    const sum = R + G + B
+    const l = 0.299 * R + 0.587 * G + 0.114 * B
+    lum[i] = l
+    const rs = sum > 20 ? R / sum : skin.r
+    const dc = sum > 20 ? Math.hypot(rs - skin.r, G / sum - skin.g) : 0
+    // The iris: much darker than the skin (brown), or a different colour (blue, green, grey).
+    // (A light, neutral pixel is the white, not a colourful iris.)
+    const mxc = Math.max(R, G, B)
+    const sat = mxc ? (mxc - Math.min(R, G, B)) / mxc : 0
+    const whiteLike = (1 - smooth(sat, 0.08, 0.16)) * smooth(l, 0.55 * skin.l, 0.75 * skin.l)
+    irisS[i] = Math.max(smooth(dc, 0.04, 0.08) * (1 - whiteLike), 1 - smooth(l, 0.45 * skin.l, 0.65 * skin.l))
+    // The white: neutral or at least clearly less red than the skin, and not in shadow.
+    whiteS[i] = Math.max(smooth(dc, 0.04, 0.07), smooth(skin.r - rs, 0.004, 0.018)) * smooth(l, 0.5 * skin.l, 0.7 * skin.l)
+  }
+  // The iris blob at the click, with thin lash lines and lid creases opened away. The opening
+  // starts large and shrinks until the iris survives it (a small iris in a big brush).
+  const dark = new Uint8Array(n)
+  for (let i = 0; i < n; i++) dark[i] = irisS[i] > 0.4 ? 1 : 0
+  const lx = win.cx - win.x0
+  const ly = win.cy - win.y0
+  const sr = Math.ceil(win.r * 0.5)
+  let opened: Uint8Array = dark
+  let seed = -1
+  for (let k = Math.max(1, Math.round(win.r * 0.1)); k >= 1 && seed < 0; k = k > 1 ? Math.max(1, Math.floor(k / 2)) : 0) {
+    opened = dilate(erode(dark, w, h, k), w, h, k)
+    for (let i = 0; i < n; i++) opened[i] &= dark[i]
+    let best = Infinity
+    for (let dy = -sr; dy <= sr; dy++)
+      for (let dx = -sr; dx <= sr; dx++) {
+        const i = Math.round(lx + dx)
+        const j = Math.round(ly + dy)
+        const d = Math.hypot(dx, dy)
+        if (i >= 0 && j >= 0 && i < w && j < h && opened[j * w + i] && d <= sr && d < best) {
+          best = d
+          seed = j * w + i
+        }
+      }
+  }
+  if (seed < 0) return null
+  const iris = flood(opened, w, h, [seed])
+  let area = 0
+  let mx = 0
+  let my = 0
+  for (let i = 0; i < n; i++)
+    if (iris[i]) {
+      area++
+      mx += i % w
+      my += Math.floor(i / w)
+    }
+  mx /= area
+  my /= area
+  const ir = Math.min(win.r * 0.7, Math.sqrt(area / Math.PI))
+  if (ir < 1) return null
+  // The eye's opening around the iris; the white must be joined to the iris inside it.
+  const ax = 2.7 * ir
+  const ay = 0.9 * ir
+  const open = new Uint8Array(n)
+  const irisPx: number[] = []
+  for (let i = 0; i < n; i++) {
+    const e = ((i % w) - mx) ** 2 / (ax * ax) + (Math.floor(i / w) - my) ** 2 / (ay * ay)
+    if (iris[i]) irisPx.push(i)
+    // Dark pixels (the iris's rim) can join the white to the iris but get no edit themselves.
+    open[i] = e <= 1 && (iris[i] || dark[i] || whiteS[i] > 0.35) ? 1 : 0
+  }
+  // Joined across a pixel or two of soft rim, but only inside the opening.
+  const join = dilate(open, w, h, gapPx(W, H))
+  for (let i = 0; i < n; i++) {
+    const e = ((i % w) - mx) ** 2 / (ax * ax) + (Math.floor(i / w) - my) ** 2 / (ay * ay)
+    if (e > 1) join[i] = 0
+  }
+  const eye = flood(join, w, h, irisPx)
+  for (let i = 0; i < n; i++) eye[i] &= open[i]
   const out = new Float32Array(n)
   for (let i = 0; i < n; i++) {
-    const r = px[i * 4]
-    const g = px[i * 4 + 1]
-    const b = px[i * 4 + 2]
-    const mx = Math.max(r, g, b)
-    const mn = Math.min(r, g, b)
-    const sat = mx ? (mx - mn) / mx : 0
-    const l = 0.299 * r + 0.587 * g + 0.114 * b
-    // Red-dominant pixels (lips, gums) are left out even when light.
-    const red = r > g * 1.25 && r > b * 1.25 ? 0 : 1
-    out[i] = smooth(l, 70, 120) * (1 - smooth(sat, 0.3, 0.5)) * red
+    if (!eye[i]) continue
+    // The pupil is nearly black: leave it mostly as it is.
+    const pupil = 0.35 + 0.65 * smooth(lum[i], 0.1 * skin.l, 0.25 * skin.l)
+    // The white fades out towards the edge of the opening, so nothing of the lid edge shows.
+    const e = ((i % w) - mx) ** 2 / (ax * ax) + (Math.floor(i / w) - my) ** 2 / (ay * ay)
+    out[i] = Math.min(1, iris[i] ? Math.max(irisS[i], 0.6) * pupil : whiteS[i] * (1 - smooth(e, 0.6, 1)))
   }
-  return out
+  return place(soften(out, w, h, Math.max(1, Math.round(win.r * 0.03))), W, H, win)
+}
+
+/**
+ * The teeth under a click, and nothing else: teeth are less red than the skin around the mouth
+ * (and far less than lips and gums), not deeply shadowed, and not strongly coloured. Teeth
+ * separated by thin gaps are joined, but light skin, highlights and anything else that isn't
+ * connected to the clicked teeth are left out. Null if there are no teeth at the click.
+ */
+export function teethMask(px: Uint8ClampedArray, W: number, H: number, x: number, y: number, rFrac: number): Float32Array | null {
+  const win = discWindow(W, H, x, y, rFrac)
+  const skin = skinAround(px, W, H, win.cx, win.cy, win.r)
+  // How red the skin is (r share minus g share); teeth sit well under it.
+  const skinRed = skin.r - skin.g
+  const mid = Math.max(0.025, skinRed * 0.6)
+  const band = Math.max(0.012, skinRed * 0.2)
+  const w = win.x1 - win.x0
+  const h = win.y1 - win.y0
+  const p = crop(px, W, win.x0, win.y0, win.x1, win.y1)
+  const score = new Float32Array(w * h)
+  for (let i = 0; i < w * h; i++) {
+    const R = p[i * 4]
+    const G = p[i * 4 + 1]
+    const B = p[i * 4 + 2]
+    const sum = R + G + B
+    if (sum < 20) continue
+    const mx = Math.max(R, G, B)
+    const sat = mx ? (mx - Math.min(R, G, B)) / mx : 0
+    const l = 0.299 * R + 0.587 * G + 0.114 * B
+    const red = R / sum - G / sum
+    score[i] = (1 - smooth(red, mid - band, mid + band)) * smooth(l, 0.4 * skin.l, 0.6 * skin.l) * (1 - smooth(sat, 0.35, 0.5))
+  }
+  const lx = win.cx - win.x0
+  const ly = win.cy - win.y0
+  const kept = connectedToClick(score, w, h, lx, ly, win.r * 0.35, 0.35, gapPx(W, H))
+  if (!kept) return null
+  return place(soften(kept, w, h, Math.max(1, Math.round(win.r * 0.025))), W, H, win)
 }
 
 export function multiplyMasks(a: Float32Array, b: Float32Array): Float32Array {

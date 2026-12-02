@@ -69,13 +69,13 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 .thumb-status.error { color: var(--danger); }
 .thumb-status.rendering { color: var(--accent-2); }
 
-.viewer { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding-bottom: 18px; }
+.viewer { position: relative; overflow: hidden; flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding-bottom: 18px; }
 .stage { position: relative; cursor: crosshair; box-shadow: 0 4px 30px rgba(0,0,0,0.5); }
 .photo-canvas, .overlay-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .overlay-canvas { pointer-events: none; }
 .gen-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; user-select: none; }
 .pin {
-  position: absolute; transform: translate(-50%, -50%); width: 26px; height: 26px; border-radius: 50% 50% 50% 4px;
+  position: absolute; transform: translate(-50%, -50%) scale(var(--inv, 1)); width: 26px; height: 26px; border-radius: 50% 50% 50% 4px;
   background: var(--accent); color: #fff; border: 2px solid #fff; font-size: 12px; font-weight: 600; padding: 0;
   display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0,0,0,0.5); z-index: 5;
 }
@@ -86,11 +86,11 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 .pin.draft { background: var(--panel-2); }
 @keyframes pulse { 50% { box-shadow: 0 0 0 8px rgba(217,119,87,0.25); } }
 .draft-box {
-  position: absolute; transform: translate(18px, 10px); width: 300px; background: var(--panel); border: 1px solid var(--line);
+  position: absolute; transform-origin: 0 0; transform: scale(var(--inv, 1)) translate(18px, calc(10px + var(--up, 0px))); width: 300px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 10px; padding: 10px; z-index: 10; box-shadow: 0 8px 30px rgba(0,0,0,0.6); cursor: default;
 }
-.draft-box.left { transform: translate(calc(-100% - 18px), 10px); }
-.draft-box.up { margin-top: -140px; }
+.draft-box.left { transform: scale(var(--inv, 1)) translate(calc(-100% - 18px), calc(10px + var(--up, 0px))); }
+.draft-box.up { --up: -140px; }
 .draft-actions { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .draft-actions .hint { flex: 1; color: var(--muted); font-size: 11px; }
 
@@ -368,17 +368,81 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .compare-grid.n4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
 .compare-grid .detail-view.active::after { content: ''; position: absolute; inset: 0; border: 2px solid var(--accent); pointer-events: none; }
 
-/* One-click retouching */
-.retouch-bar { position: absolute; top: 12px; left: 12px; z-index: 6; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; max-width: calc(100% - 24px); padding: 4px 6px; border-radius: 10px; font-size: 12px; background: rgba(30,30,34,0.82); backdrop-filter: blur(12px); box-shadow: 0 4px 16px rgba(0,0,0,0.3), 0 0 0 0.5px rgba(255,255,255,0.12); }
-.retouch-bar button { font-size: 12px; padding: 3px 9px; }
-.retouch-title { color: var(--muted, #999); padding: 0 4px; }
-.retouch-size { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted, #999); }
+/* ---------- Toolbar: one calm row, grouped like a macOS window toolbar ---------- */
+.toolbar {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 12px;
+  height: 48px; padding: 0 12px; flex: none;
+}
+.tb-section { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.tb-center { justify-content: center; }
+.tb-right { justify-content: flex-end; }
+.toolbar button, .tool-strip button { white-space: nowrap; }
+.icon { display: block; flex: none; }
+
+/* Icon buttons: borderless until hovered, a soft fill when switched on. */
+.tb-icon {
+  display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 28px; padding: 0;
+  background: transparent; border: none; box-shadow: none; border-radius: 6px; color: #c9c9d1;
+}
+.tb-icon:hover:not(:disabled) { background: rgba(255,255,255,0.08); color: var(--text); border: none; }
+.tb-icon:active:not(:disabled) { background: rgba(255,255,255,0.12); }
+.tb-icon:disabled { opacity: 0.3; }
+.tb-icon.active, .tb-icon.active:hover:not(:disabled) { background: rgba(217,119,87,0.20); color: var(--accent-2); border: none; }
+
+/* Text buttons in the toolbar share the icon buttons' height. */
+.tb-text, .tb-export, .project-switch { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; }
+.tb-text { background: transparent; border-color: transparent; box-shadow: none; color: #d6d6dc; }
+.tb-text:hover:not(:disabled) { background: rgba(255,255,255,0.08); border-color: transparent; }
+.tb-text.active, .tb-text.active:hover:not(:disabled) { background: rgba(255,255,255,0.12); border-color: transparent; color: var(--text); }
+.tb-text .chev, .project-switch .chev { display: inline-flex; color: var(--muted); margin-left: -2px; }
+.tb-export { padding: 0 14px 0 11px; font-weight: 600; }
+
+/* Segmented group: a recessed well holding related buttons, like macOS. */
+.tb-group { display: inline-flex; align-items: center; gap: 1px; padding: 2px; border-radius: 8px; background: rgba(0,0,0,0.28); box-shadow: inset 0 0 0 0.5px rgba(255,255,255,0.06); flex: none; }
+.tb-group .tb-icon { height: 26px; width: 30px; }
+
+.project-switch { min-width: 0; max-width: 300px; flex: 0 1 auto; justify-content: flex-start; font-weight: 500; }
+.project-switch > .icon { color: var(--muted); }
+.project-switch-label { min-width: 0; flex: 1; max-width: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.save-state { font-size: 12px; white-space: nowrap; margin: 0 0 0 2px; }
+.update-pill, .update-ready { white-space: nowrap; height: 26px; }
+.menu.align-right { left: auto; right: 0; }
+
+/* ---------- Tool strip: Brush and Retouch tools above the photo, never on top of it ---------- */
+.tool-strip {
+  flex: none; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px;
+  border-bottom: 0.5px solid rgba(255,255,255,0.06); overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+}
+.tool-strip::-webkit-scrollbar { display: none; }
+.tool-group { display: flex; align-items: center; gap: 8px; flex: none; }
+.tool-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+.tool-divider { width: 1px; height: 18px; background: rgba(255,255,255,0.10); flex: none; }
+.tool-strip .tb-group button {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; font-size: 12px;
+  background: transparent; border: none; box-shadow: none; border-radius: 6px; color: #cfcfd6;
+}
+.tool-strip .tb-group button:hover:not(:disabled) { background: rgba(255,255,255,0.07); color: var(--text); }
+.tool-strip .tb-group button.active, .tool-strip .tb-group button.active:hover:not(:disabled) { background: #4a4a52; color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.35); }
+.tool-strip .tb-group button:disabled { opacity: 0.4; }
+.tool-strip .tb-group.sizes button { padding: 0 8px; min-width: 30px; justify-content: center; }
+.tool-hint { flex: 1 1 0; min-width: 0; padding-left: 12px; text-align: right; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.retouch-size { display: inline-flex; align-items: center; gap: 6px; padding: 0 4px; font-size: 12px; color: var(--muted); }
 .retouch-size input { width: 90px; }
-.retouch-hint { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted, #aaa); }
 .center.retouching .stage, .center.retouching .stage * { cursor: crosshair !important; }
 .center.retouching .stage.paint-select, .center.retouching .stage.paint-select * { cursor: none !important; }
-.retouch-bar button.active { background: rgba(255, 90, 110, 0.25); border-color: rgba(255, 90, 110, 0.7); }
-.center .busy-chip { top: 54px; }
+.center .busy-chip { top: 58px; }
+
+/* ---------- Consistency pass on the side panels ---------- */
+.cull-bar { padding: 10px 10px 4px; }
+.cull-count { padding: 2px 12px 8px; border-bottom: 0.5px solid rgba(255,255,255,0.06); }
+.filmstrip-wrap .filmstrip { padding: 8px; }
+.auto-row button, .auto-row button.ghost { background: linear-gradient(#36363c, #2e2e34); border: 0.5px solid rgba(255,255,255,0.10); box-shadow: 0 0.5px 1px rgba(0,0,0,0.4); color: var(--text); }
+.auto-row button:hover:not(:disabled) { background: linear-gradient(#3b3b42, #33333a); border-color: rgba(255,255,255,0.18); }
+.mask-tools button.active { background: #4a4a52; border-color: transparent; color: var(--text); }
+.studio .field > button { align-self: flex-end; min-width: 140px; }
+.studio .field > label:has(input[type='checkbox']) { display: flex; align-items: center; gap: 6px; }
+.modal-actions { gap: 8px; }
 
 /* Culling chips: bursts and problems */
 .cull-chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
@@ -477,3 +541,64 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .group-toggle { color: var(--muted); font-weight: 600; font-size: 11px; padding: 0; }
 .auto-row { display: flex; gap: 6px; margin: -4px 0 12px; }
 .auto-row button { flex: 1; white-space: nowrap; }
+
+/* True colour: is the photo on screen Photoshop's exact export render, or the fast preview? */
+.true-color-chip { position: absolute; right: 14px; bottom: 14px; z-index: 5; display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px; font-size: 12px; border: none; color: rgba(255,255,255,0.85); background: rgba(30,30,34,0.85); backdrop-filter: blur(12px); box-shadow: 0 4px 16px rgba(0,0,0,0.35), 0 0 0 0.5px rgba(255,255,255,0.12); cursor: pointer; }
+.true-color-chip .dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,0.35); flex: none; }
+.true-color-chip.shown .dot { background: #6fd18a; box-shadow: 0 0 6px rgba(111,209,138,0.7); }
+.true-color-chip.shown { color: #b9f0c9; }
+.true-color-chip.waiting .dot, .true-color-chip.rendering .dot { background: #ffcc4d; }
+.true-color-chip.rendering .dot { animation: true-color-pulse 1s ease-in-out infinite; }
+.true-color-chip.error .dot { background: #ff7a70; }
+.true-color-chip.off { color: rgba(255,255,255,0.55); }
+@keyframes true-color-pulse { 50% { opacity: 0.3; } }
+/* Looks: a source list you can browse, each look shown live on the photo. */
+.looks-header { margin-bottom: 8px; }
+.look-before { display: inline-flex; border-radius: 4px; overflow: hidden; box-shadow: 0 0 0 0.5px rgba(255,255,255,0.14); }
+.look-before img { display: block; height: 22px; }
+.look-filter { width: 100%; margin-bottom: 8px; padding: 5px 9px; font-size: 12px; }
+.look-list {
+  max-height: 340px; overflow-y: auto; padding: 4px; margin-bottom: 6px; border-radius: 9px;
+  background: rgba(0,0,0,0.22); box-shadow: inset 0 0 0 0.5px rgba(255,255,255,0.07); outline: none;
+  scroll-padding: 4px;
+}
+.look-list:focus-visible { box-shadow: inset 0 0 0 0.5px rgba(255,255,255,0.07), 0 0 0 3px rgba(217,119,87,0.28); }
+.look-row {
+  display: flex; align-items: center; gap: 10px; padding: 5px 8px 5px 5px; border-radius: 6px; cursor: default;
+  transition: background 0.08s;
+}
+.look-row:hover { background: rgba(255,255,255,0.06); }
+.look-row.selected { background: rgba(255,255,255,0.08); }
+.look-row.previewing { background: var(--accent); color: #fff; }
+.look-row.previewing .look-source { color: rgba(255,255,255,0.78); }
+.look-thumb { flex: none; width: 46px; height: 32px; border-radius: 4px; overflow: hidden; background: rgba(255,255,255,0.05); box-shadow: 0 0 0 0.5px rgba(0,0,0,0.5); }
+.look-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.look-thumb-empty { display: block; width: 100%; height: 100%; background: linear-gradient(90deg, rgba(255,255,255,0.03), rgba(255,255,255,0.08), rgba(255,255,255,0.03)); }
+.look-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.look-name { font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.look-source { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.look-check { flex: none; font-size: 12px; color: var(--accent-2); }
+.look-row.previewing .look-check { color: #fff; }
+.look-none { padding: 8px; margin: 0; }
+.look-hint { margin: 0 0 8px; line-height: 1.6; }
+.look-selected { font-size: 11px; color: var(--muted); margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+kbd {
+  display: inline-block; min-width: 16px; padding: 0 4px; border-radius: 4px; font: inherit; font-size: 10.5px; line-height: 16px; text-align: center;
+  background: rgba(255,255,255,0.08); box-shadow: inset 0 -0.5px 0 rgba(0,0,0,0.4), 0 0 0 0.5px rgba(255,255,255,0.1); color: var(--text);
+}
+/* Shown over the photo while a look is being tried on. */
+.look-hud {
+  position: absolute; bottom: 32px; left: 50%; transform: translateX(-50%); z-index: 5; pointer-events: none;
+  display: flex; align-items: center; gap: 12px; padding: 7px 14px; border-radius: 999px;
+  background: rgba(28,28,32,0.72); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: 0 8px 28px rgba(0,0,0,0.45), 0 0 0 0.5px rgba(255,255,255,0.12); animation: look-hud-in 0.16s ease-out;
+  white-space: nowrap; max-width: calc(100% - 32px);
+}
+.look-hud-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.look-hud-keys { color: var(--muted); font-size: 11.5px; display: inline-flex; gap: 3px; align-items: center; }
+@keyframes look-hud-in { from { opacity: 0; transform: translate(-50%, 4px); } to { opacity: 1; transform: translate(-50%, 0); } }
+/* Zoomed-in editing: the stage is moved and scaled; pins and the prompt box keep their size. */
+.hires-layer { position: absolute; pointer-events: none; }
+.viewer-zoom { z-index: 7; }
+.viewer.space-pan, .viewer.space-pan .stage, .viewer.space-pan .stage * { cursor: grab !important; }
+.viewer.panning, .viewer.panning .stage, .viewer.panning .stage * { cursor: grabbing !important; }

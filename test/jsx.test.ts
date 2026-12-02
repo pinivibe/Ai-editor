@@ -67,3 +67,105 @@ describe('readCrop element-form XMP (embedded in DNG/JPEG)', () => {
     expect(readCrop('')).toEqual({})
   })
 })
+
+describe('editor preview render (true colour / Camera Raw base)', () => {
+  /** Run the script against a tiny fake Photoshop and record what it did. */
+  function runFake(job: Parameters<typeof buildJsx>[0]) {
+    const calls: string[] = []
+    const written: Record<string, string> = {}
+    const px = (n: number) => ({ as: () => n })
+    const makeDoc = (name: string) => {
+      const doc: Record<string, unknown> = {
+        name,
+        width: px(6000),
+        height: px(4000),
+        resolution: 300,
+        bitsPerChannel: 'B8',
+        activeLayer: { isBackgroundLayer: true, name: '', duplicate: () => ({ name: '' }) },
+        flatten: () => calls.push('flatten'),
+        convertProfile: (p: string) => calls.push('convertProfile ' + p),
+        resizeImage: (w: { v: number }, h: { v: number }) => {
+          calls.push(`resize ${w.v}x${h.v}`)
+          doc.width = px(w.v)
+          doc.height = px(h.v)
+        },
+        crop: () => calls.push('crop'),
+        rotateCanvas: () => calls.push('rotate'),
+        saveAs: (f: { fsName: string }) => calls.push('save ' + f.fsName),
+        close: () => calls.push('close ' + name),
+        duplicate: () => makeDoc('dup')
+      }
+      return doc
+    }
+    class FakeFile {
+      fsName: string
+      encoding = ''
+      constructor(public path: string) {
+        this.fsName = path
+      }
+      open() {}
+      write(s: string) {
+        written[this.path] = s
+      }
+      close() {}
+    }
+    const app = { displayDialogs: 0, preferences: { rulerUnits: 0 }, activeDocument: null, open: (f: FakeFile) => makeDoc(f.path) }
+    const env = {
+      app,
+      File: FakeFile,
+      CameraRAWOpenOptions: class {},
+      CameraRAWSettingsType: { SELECTEDIMAGE: 1 },
+      BitsPerChannelType: { EIGHT: 'B8', SIXTEEN: 'B16' },
+      DialogModes: { NO: 0 },
+      Units: { PIXELS: 0 },
+      SaveOptions: { DONOTSAVECHANGES: 0 },
+      Intent: { RELATIVECOLORIMETRIC: 0 },
+      ResampleMethod: { BICUBIC: 0 },
+      UnitValue: (v: number) => ({ v }),
+      JPEGSaveOptions: class {},
+      PhotoshopSaveOptions: class {},
+      TiffSaveOptions: class {},
+      FormatOptions: { STANDARDBASELINE: 0 },
+      Extension: { LOWERCASE: 0 },
+      ElementPlacement: { PLACEATBEGINNING: 0 },
+      TIFFEncoding: { TIFFZIP: 0 }
+    }
+    const body = buildJsx(job).replace(/^#target photoshop\n/, '')
+    new Function(...Object.keys(env), body)(...Object.values(env))
+    return { calls, result: JSON.parse(written[job.resultFile]) as { ok: boolean; files: string[]; error: string } }
+  }
+
+  it('renders the whole frame in sRGB at exactly the editor size, without cropping', () => {
+    const { calls, result } = runFake({
+      base: 'C:\\t\\base\\IMG.CR3',
+      layers: [],
+      outBase: '',
+      formats: [],
+      resultFile: 'C:\\t\\result.json',
+      crop: { top: 0.1, left: 0.1, bottom: 0.9, right: 0.9 },
+      preview: { width: 2048, height: 1365, out: 'C:\\cache\\true-abc.jpg' }
+    })
+    expect(result.error).toBe('')
+    expect(result.ok).toBe(true)
+    expect(result.files).toEqual(['C:\\cache\\true-abc.jpg'])
+    expect(calls).toContain('convertProfile sRGB IEC61966-2.1')
+    expect(calls).toContain('resize 2048x1365')
+    expect(calls).not.toContain('crop')
+    expect(calls.filter((c) => c.startsWith('save '))).toEqual(['save C:\\cache\\true-abc.jpg'])
+  })
+
+  it('still exports normally without a preview target', () => {
+    const { calls, result } = runFake({
+      base: 'b',
+      layers: [],
+      outBase: 'D:\\edited\\IMG',
+      formats: ['jpeg'],
+      resultFile: 'r.json',
+      crop: { top: 0.1, left: 0.1, bottom: 0.9, right: 0.9 }
+    })
+    expect(result.ok).toBe(true)
+    expect(calls).toContain('crop')
+    expect(calls).not.toContain('convertProfile sRGB IEC61966-2.1')
+    expect(result.files).toEqual(['D:\\edited\\IMG.jpg'])
+  })
+})
