@@ -1422,7 +1422,8 @@ export default function App() {
   const [copyPop, setCopyPop] = useState(false)
   const [copyBusy, setCopyBusy] = useState<string | null>(null)
   // The last paste, so every photo it touched can be put back in one click.
-  const [lastPaste, setLastPaste] = useState<{ label: string; before: Map<string, PhotoEdits> } | null>(null)
+  // `after` is each photo's state right after the paste: a photo edited since then is left alone on undo.
+  const [lastPaste, setLastPaste] = useState<{ label: string; before: Map<string, PhotoEdits>; after: Map<string, PhotoEdits> } | null>(null)
   const [undoToast, setUndoToast] = useState<string | null>(null)
   const undoToastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const showUndoToast = (msg: string) => {
@@ -1473,7 +1474,9 @@ export default function App() {
     const list = c ? keys.filter((k) => k !== c.fromPath) : []
     if (!c || !list.length || copyBusy) return 0
     const before = new Map<string, PhotoEdits>()
+    const after = new Map<string, PhotoEdits>()
     let n = 0
+    let unmatched = 0
     for (const path of list) {
       if (list.length > 2) setCopyBusy(`Copying to ${n + 1} of ${list.length}…`)
       try {
@@ -1482,6 +1485,10 @@ export default function App() {
         if (!prev) continue
         before.set(path, prev)
         mutate(path, (e) => pasteEdits(e, c, uid))
+        const pasted = editsByPath.current.get(path)!
+        after.set(path, pasted)
+        const eff = effectiveGlobal(pasted)
+        if (Object.entries(c.values).some(([k, v]) => Math.abs((eff[k as AdjustmentKey] ?? 0) - v) > 0.01)) unmatched++
         if (c.locals?.length) await ensureMasks(path)
         if (path !== currentPath.current && autoExportRef.current) {
           await saveNow(path)
@@ -1499,8 +1506,11 @@ export default function App() {
       return 0
     }
     const label = n === 1 ? `copy to ${nameOf([...before.keys()][0])}` : `copy to ${n} photos`
-    setLastPaste({ label, before })
-    showUndoToast(`Copied ${describeCopy(c)} from ${c.from} to ${where ?? (n === 1 ? nameOf([...before.keys()][0]) : `${n} photos`)}.`)
+    setLastPaste({ label, before, after })
+    const note = unmatched
+      ? ` On ${unmatched === 1 ? '1 photo' : `${unmatched} photos`} a whole-photo comment edit pulls too far for the sliders to match exactly; turn that edit off for the exact look.`
+      : ''
+    showUndoToast(`Copied ${describeCopy(c)} from ${c.from} to ${where ?? (n === 1 ? nameOf([...before.keys()][0]) : `${n} photos`)}.${note}`)
     return n
   }
 
@@ -1510,7 +1520,13 @@ export default function App() {
     if (!last || copyBusy) return
     setLastPaste(null)
     setUndoToast(null)
+    const kept: string[] = []
     for (const [path, e] of last.before) {
+      // Edited again since the paste: undoing here would throw those later edits away.
+      if (editsByPath.current.get(path) !== last.after.get(path)) {
+        kept.push(nameOf(path))
+        continue
+      }
       mutate(path, (cur) => {
         // Camera Raw keys ever written stay listed, so autosave takes a removed preset out of the sidecar.
         const crsHistory = [...new Set([...(cur.crsHistory ?? []), ...Object.keys(cur.crs ?? {}), ...(e.crsHistory ?? [])])]
@@ -1521,7 +1537,11 @@ export default function App() {
         exportPhotoRef.current(path, true).catch(() => undefined)
       }
     }
-    flash(`Undid the ${last.label}.`)
+    flash(
+      kept.length
+        ? `Undid the ${last.label}, except on ${kept.slice(0, 3).join(', ')}${kept.length > 3 ? ` and ${kept.length - 3} more` : ''}, edited since. Use Ctrl+Z there.`
+        : `Undid the ${last.label}.`
+    )
   }
 
   // One-click destinations. "Next" and "all" follow the strip as filtered.
