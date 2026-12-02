@@ -19,6 +19,9 @@ export interface AppSettings {
   imageEditCost: number
 }
 
+/** A Camera Raw preview: its URL, or why there is none ("superseded" by a newer request). */
+export type PreviewOutcome = { url: string } | { superseded: true } | { error: string }
+
 export interface ExportStatus extends Partial<ExportResult> {
   photoPath: string
   state: 'queued' | 'rendering' | 'done' | 'error'
@@ -94,6 +97,20 @@ const api = {
     asShotKelvin?: number
   }): Promise<boolean> =>
     ipcRenderer.invoke('export', req),
+  /** Camera Raw's rendering of a raw photo with the editor's sliders at zero (Windows + Photoshop). */
+  cameraRawBase: (
+    photoPath: string,
+    look: { crs?: Record<string, string>; lens?: PhotoEdits['lens'] },
+    width: number,
+    height: number,
+    asShotKelvin?: number
+  ): Promise<PreviewOutcome> => ipcRenderer.invoke('camera-raw-base', photoPath, look, width, height, asShotKelvin),
+  /** The exact export look of the current edits, rendered by Camera Raw at editor size. */
+  trueColor: (
+    req: { photoPath: string; edits: PhotoEdits; layers: ExportRequest['layers']; asShotKelvin?: number },
+    width: number,
+    height: number
+  ): Promise<PreviewOutcome> => ipcRenderer.invoke('true-color', req, width, height),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('get-settings'),
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> => ipcRenderer.invoke('update-settings', patch),
   setApiKey: (key: string | null): Promise<AppSettings> => ipcRenderer.invoke('set-api-key', key),
