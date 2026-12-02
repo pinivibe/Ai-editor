@@ -11,7 +11,7 @@
 
 import { ADJUSTMENT_RANGES, clampAdjustments, type AdjustmentKey, type Adjustments, type PhotoEdits, type PointEdit } from './types'
 import { effectiveGlobal } from './xmp'
-import type { Geometry, LensFixes } from './geometry'
+import type { CropRect, Geometry, LensFixes } from './geometry'
 
 export type CopyGroup = 'light' | 'color' | 'presence' | 'curve' | 'detail' | 'look' | 'lens' | 'crop' | 'local'
 
@@ -112,7 +112,13 @@ function joinWords(w: string[]): string {
  * Apply a copy to a photo. Sliders are solved so the target's effective look matches the source
  * (its own whole-photo comment edits are kept and allowed for). Everything not in the copy stays.
  */
-export function pasteEdits(target: PhotoEdits, c: CopiedEdits, newId: () => string): PhotoEdits {
+export function pasteEdits(
+  target: PhotoEdits,
+  c: CopiedEdits,
+  newId: () => string,
+  /** Where it's pasted: the photo's path and pixel size (for aspect-locked crops). */
+  dest: { path?: string; width?: number; height?: number } = {}
+): PhotoEdits {
   const g = new Set(c.groups)
   const eff = effectiveGlobal(target)
   const global: Adjustments = { ...target.global }
@@ -132,14 +138,36 @@ export function pasteEdits(target: PhotoEdits, c: CopiedEdits, newId: () => stri
     }
   }
   if (g.has('lens')) next = { ...next, lens: c.lens ? { ...c.lens } : undefined }
-  if (g.has('crop')) next = { ...next, geometry: c.geometry ? { ...c.geometry } : undefined }
+  if (g.has('crop')) {
+    const geo = c.geometry ? { ...c.geometry, crop: { ...c.geometry.crop } } : undefined
+    if (geo?.aspect && dest.width && dest.height) geo.crop = fitCrop(geo.crop, geo.aspect, dest.width / dest.height)
+    next = { ...next, geometry: geo }
+  }
   if (g.has('local') && c.locals) {
     // Pasting again from the same photo replaces everything pasted from it before (including
     // edits since deleted there) instead of stacking duplicates.
     const fromSource = `${c.fromPath}#`
-    const kept = next.points.filter((p) => !p.copiedFrom?.startsWith(fromSource))
+    // Pasted back onto the source itself: the copied pins replace their originals.
+    const originals = dest.path === c.fromPath ? new Set(c.locals.map((p) => `${c.fromPath}#${p.id}`)) : new Set<string>()
+    const kept = next.points.filter((p) => !p.copiedFrom?.startsWith(fromSource) && !originals.has(`${c.fromPath}#${p.id}`))
     const pasted = c.locals.map((p) => ({ ...p, id: newId(), thread: [...p.thread], adjustments: { ...p.adjustments } }))
     next = { ...next, points: [...kept, ...pasted] }
   }
   return next
+}
+
+/**
+ * Refit a crop locked to `aspect` (width / height in pixels) for a photo whose frame is
+ * `frameAspect` wide per unit of height: same centre and width where possible, inside the frame.
+ */
+export function fitCrop(r: CropRect, aspect: number, frameAspect: number): CropRect {
+  let w = r.right - r.left
+  let h = (w * frameAspect) / aspect
+  if (h > 1) {
+    w /= h
+    h = 1
+  }
+  const cx = Math.min(1 - w / 2, Math.max(w / 2, (r.left + r.right) / 2))
+  const cy = Math.min(1 - h / 2, Math.max(h / 2, (r.top + r.bottom) / 2))
+  return { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy + h / 2 }
 }

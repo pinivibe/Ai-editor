@@ -1485,7 +1485,8 @@ export default function App() {
         const prev = editsByPath.current.get(path)
         if (!prev) continue
         before.set(path, prev)
-        mutate(path, (e) => pasteEdits(e, c, uid))
+        const size = infoByPath.current.get(path)
+        mutate(path, (e) => pasteEdits(e, c, uid, { path, width: size?.workW, height: size?.workH }))
         const pasted = editsByPath.current.get(path)!
         after.set(path, pasted)
         const eff = effectiveGlobal(pasted)

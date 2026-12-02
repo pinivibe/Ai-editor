@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_COPY_GROUPS, captureEdits, describeCopy, normalizeGroups, pasteEdits } from '../src/shared/copyEdits'
+import { DEFAULT_COPY_GROUPS, captureEdits, fitCrop, describeCopy, normalizeGroups, pasteEdits } from '../src/shared/copyEdits'
 import { emptyEdits, type PhotoEdits, type PointEdit } from '../src/shared/types'
 import { effectiveGlobal } from '../src/shared/xmp'
 
@@ -27,7 +27,7 @@ function source(): PhotoEdits {
   e.crs = { SplitToningShadowHue: '210' }
   e.look = { id: 't1', name: 'Warm film', before: { ...e.global, exposure: 0 } }
   e.lens = { profile: true } as PhotoEdits['lens']
-  e.geometry = { angle: 2 } as PhotoEdits['geometry']
+  e.geometry = { angle: 2, crop: { left: 0, top: 0, right: 1, bottom: 1 } }
   return e
 }
 let n = 0
@@ -78,7 +78,7 @@ describe('copy edits', () => {
     expect(twice.points).toHaveLength(1)
     expect(twice.points[0].maskPng).toBe('data:image/png;base64,AAAA')
     expect(twice.points[0].id).not.toBe('sky')
-    expect(twice.geometry).toEqual({ angle: 2 })
+    expect(twice.geometry).toEqual({ angle: 2, crop: { left: 0, top: 0, right: 1, bottom: 1 } })
     expect(describeCopy(c)).toBe('the whole look plus local edits and crop and straighten')
   })
 
@@ -104,5 +104,20 @@ describe('copy edits', () => {
   it('normalizes stored group choices', () => {
     expect(normalizeGroups(null)).toEqual(DEFAULT_COPY_GROUPS)
     expect(normalizeGroups(['crop', 'bogus', 'light'])).toEqual(['light', 'crop'])
+  })
+
+  it('pasting local edits back onto their source replaces the originals', () => {
+    const src = source()
+    const c = captureEdits(src, ['local'], { name: 'A.jpg', path: '/a.jpg' })
+    const out = pasteEdits(src, c, id, { path: '/a.jpg' })
+    expect(out.points.filter((p) => p.scope === 'local' && !p.gen)).toHaveLength(1)
+  })
+
+  it('refits an aspect-locked crop for a photo of other proportions', () => {
+    // A square crop on a 3:2 photo, pasted on a 2:3 photo.
+    const r = fitCrop({ left: 1 / 6, top: 0, right: 5 / 6, bottom: 1 }, 1, 2 / 3)
+    expect(((r.right - r.left) * 2) / ((r.bottom - r.top) * 3)).toBeCloseTo(1)
+    expect(r.left).toBeGreaterThanOrEqual(0)
+    expect(r.bottom).toBeLessThanOrEqual(1)
   })
 })
