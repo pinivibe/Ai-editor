@@ -375,6 +375,8 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .retouch-size input { width: 90px; }
 .retouch-hint { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--muted, #aaa); }
 .center.retouching .stage, .center.retouching .stage * { cursor: crosshair !important; }
+.center.retouching .stage.paint-select, .center.retouching .stage.paint-select * { cursor: none !important; }
+.retouch-bar button.active { background: rgba(255, 90, 110, 0.25); border-color: rgba(255, 90, 110, 0.7); }
 .center .busy-chip { top: 54px; }
 
 /* Culling chips: bursts and problems */

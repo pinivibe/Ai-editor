@@ -341,6 +341,9 @@ export class ClaudeInterpreter {
 
     const context = [
       `Pin position: x=${(pin.x * 100).toFixed(1)}%, y=${(pin.y * 100).toFixed(1)}% from the top-left.`,
+      pin.painted
+        ? 'The photographer PAINTED the area to change with a brush (the red area in the second image): it is exactly the area meant, and it is final. Use selection "clicked", scope "local", never widen or move it. For generative edits, change only that painted area: leave every face, person and anything outside it exactly as it is (unless the painted area itself covers them and the request is about them).'
+        : '',
       req.selectionCoverage !== undefined
         ? `The current selection covers ${Math.round(req.selectionCoverage * 100)}% of the photo${pin.selection ? ` (made as: ${pin.selection.kind})` : ' (made from the click alone)'}.${pin.maskEdited ? ' The photographer has since corrected it by hand: use selection "clicked" unless this comment asks to change the selected area.' : ''}`
         : '',

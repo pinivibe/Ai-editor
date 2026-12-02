@@ -71,6 +71,10 @@ export default function App() {
   const [maskBrush, setMaskBrush] = useState(0.03)
   const [autoMask, setAutoMask] = useState(true)
   const [maskBusy, setMaskBusy] = useState(false)
+  // Brush-to-select: paint the area, a prompt box opens beside it, and the paint is the mask.
+  const [paintSel, setPaintSel] = useState(false)
+  const [paintSize, setPaintSize] = useState(0.025)
+  const paintStroke = useRef<{ mask: Float32Array; last: { x: number; y: number }; raf: number } | null>(null)
   /** The selection while a brush stroke is under way (drawn live, committed on release). */
   const [liveMask, setLiveMask] = useState<Float32Array | null>(null)
   // Encouragement for Esther: one when the app opens, sometimes after an export.
@@ -767,7 +771,7 @@ export default function App() {
         // before the edit is applied, and say plainly what got selected.
         let selNote = ''
         let newSel: { mask: Float32Array; png: string } | null = null
-        const wantsSel = res.selection && (gen ? gen.kind === 'remove' : res.scope === 'local')
+        const wantsSel = !pin.painted && res.selection && (gen ? gen.kind === 'remove' : res.scope === 'local')
         if (res.selection && wantsSel) {
           try {
             const m = await buildSelection(res.selection, {
@@ -794,7 +798,7 @@ export default function App() {
         }
         updatePin(path, pinId, (p) => ({
           ...p,
-          scope: gen ? 'local' : res.scope,
+          scope: gen || pin.painted ? 'local' : res.scope,
           adjustments: res.adjustments,
           status: 'applied',
           error: undefined,
@@ -871,8 +875,12 @@ export default function App() {
         // The area to paint: a whole zone (sky, water...) grown from the click, the selected
         // object, or a round area for something new.
         const canvas = loadedRef.current?.path === path ? loadedRef.current.canvas : null
-        const area =
-          !removing && g.target === 'background'
+        // A painted selection is exactly the area to change, whatever target Claude named.
+        const painted = !!pin.painted && !!mask
+        const tgt = painted ? (g.target === 'area' ? 'area' : 'object') : g.target
+        const area = painted
+          ? growMask(mask!, W, H, removing ? 0.008 : 0.004)
+          : !removing && g.target === 'background'
             ? await (async () => {
                 if (!canvas || canvas.width !== W || canvas.height !== H) throw new Error('Open this photo to replace its background.')
                 if (!g.keep?.length) throw new Error('Claude didn’t mark who to keep. Send the comment again.')
@@ -895,9 +903,9 @@ export default function App() {
                 : growMask(mask!, W, H, removing ? 0.008 : 0.004)
         // Adding something (sunglasses, a hat, a sticker): only pixels that really changed are
         // kept, so a face or anything else the image AI re-drew around it stays the original.
-        const addOnly = !removing && g.target !== 'region' && g.target !== 'object' && g.target !== 'background'
+        const addOnly = !removing && tgt !== 'region' && tgt !== 'object' && tgt !== 'background'
         const coverage = maskCoverage(area)
-        if (g.target === 'background' && coverage < 0.15) {
+        if (!painted && g.target === 'background' && coverage < 0.15) {
           throw new Error('The person to keep covers almost the whole photo, so there was too little background to replace.')
         }
         const asked = [...pin.thread].reverse().find((m) => m.role === 'user')?.text ?? ''
@@ -936,14 +944,14 @@ export default function App() {
         const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height, photoPath: path })
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
-        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly, g.target === 'background')
+        const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly, tgt === 'background')
         if (superseded()) return
         const file = await api.saveGenPng(path, pinId, png)
         // Say what really changed, measured from the pixels, not what was hoped for.
         const pct = Math.max(1, Math.round(coverage * 100))
         const report = removing
           ? `Done: removed it and filled about ${pct}% of the photo around it.`
-          : g.target === 'background'
+          : tgt === 'background'
             ? `Done: repainted ${pct}% of the photo, everything except who you’re keeping, who stays exactly as shot. Click “Show mask” to see the area.`
             : addOnly
               ? 'Done: added it. Only the pixels that changed were placed on the photo; click “Show mask” to see them.'
@@ -1126,16 +1134,17 @@ export default function App() {
     const path = loaded.path
     const { x, y } = draft
     const chosen = draft.pick
+    const painted = !!draft.painted
     const id = uid()
     setDraft(null)
     const r = (await draftMask.current) ?? { masks: [radialMask(loaded.canvas.width, loaded.canvas.height, x, y)], pick: 0, fallback: true }
     const fallback = r.fallback
     const raw = r.masks[Math.min(r.masks.length - 1, chosen ?? r.pick)]
-    if (fallback) flash('Couldn’t detect an object there, so the edit uses a soft circle around your click. Adjust Blend to taste.')
+    if (fallback && !painted) flash('Couldn’t detect an object there, so the edit uses a soft circle around your click. Adjust Blend to taste.')
     // Snap the model's coarse outline onto the photo's real edges before anything uses it.
     const W0 = loaded.canvas.width
     const H0 = loaded.canvas.height
-    const mask = fallback ? raw : await refine(raw, loaded.base.data, W0, H0, { keep: [[x, y]] }).catch(() => raw)
+    const mask = fallback || painted ? raw : await refine(raw, loaded.base.data, W0, H0, { keep: [[x, y]] }).catch(() => raw)
     masksByPath.current.get(path)?.set(id, mask)
     const maskPng = maskToPng(mask, loaded.canvas.width, loaded.canvas.height)
     maskSrc.current.set(`${path}\n${id}`, maskPng)
@@ -1148,6 +1157,7 @@ export default function App() {
       adjustments: {},
       maskPng,
       feather: fallback ? DEFAULT_BLEND * 1.25 : DEFAULT_BLEND,
+      ...(painted ? { painted: true, maskEdited: true } : {}),
       enabled: true,
       status: 'thinking'
     }
@@ -1286,12 +1296,78 @@ export default function App() {
     setPinMask(path, selectedId, st.mask, W, H)
   }
 
+  /** Brush-to-select: drag paints a fresh selection; on release the prompt box opens beside it. */
+  const onPaintSelect = (phase: 'down' | 'move' | 'up', nx: number, ny: number) => {
+    if (!loaded || !paintSel) return
+    const { canvas } = loaded
+    const W = canvas.width
+    const H = canvas.height
+    const pt = { x: nx * W, y: ny * H }
+    const opts = { radius: paintSize * Math.max(W, H), hardness: 0.7, erase: false }
+    if (phase === 'down') {
+      // Painting again while the box is open adds to the same selection.
+      const prev = draft?.painted && draft.masks?.[0]
+      const m = prev ? new Float32Array(prev) : new Float32Array(W * H)
+      brushStroke(m, W, H, pt, pt, opts)
+      paintStroke.current = { mask: m, last: pt, raf: 0 }
+      setSelectedId(null)
+      setShowMask(false)
+      setLiveMask(new Float32Array(m))
+      return
+    }
+    const st = paintStroke.current
+    if (!st) return
+    brushStroke(st.mask, W, H, st.last, pt, opts)
+    st.last = pt
+    if (phase === 'move') {
+      if (!st.raf) st.raf = requestAnimationFrame(() => {
+        if (paintStroke.current === st) {
+          st.raf = 0
+          setLiveMask(new Float32Array(st.mask))
+        }
+      })
+      return
+    }
+    if (st.raf) cancelAnimationFrame(st.raf)
+    paintStroke.current = null
+    setLiveMask(null)
+    // The pin sits at the middle of what was painted; the box opens where the stroke ended.
+    let sx = 0
+    let sy = 0
+    let n = 0
+    for (let y = 0; y < H; y += 3) for (let x = 0; x < W; x += 3) if (st.mask[y * W + x] > 0.5) { sx += x; sy += y; n++ }
+    if (n < 3) {
+      setDraft(null)
+      return
+    }
+    const mask = st.mask
+    draftMask.current = Promise.resolve({ masks: [mask], pick: 0, fallback: false })
+    setDraft({ x: sx / n / W, y: sy / n / H, ax: nx, ay: ny, masking: false, masks: [mask], pick: 0, fallback: false, painted: true })
+  }
+
+  const togglePaintSel = (on: boolean) => {
+    setPaintSel(on)
+    paintStroke.current = null
+    setLiveMask(null)
+    if (on) {
+      setRetouch(null)
+      setMaskTool(null)
+      setSelectedId(null)
+      setDraft(null)
+      setShowMask(false)
+    } else setDraft((d) => (d?.painted ? null : d))
+  }
+
   // Leaving the pin (or the photo) ends selection editing.
   useEffect(() => {
     setMaskTool(null)
     setLiveMask(null)
     stroke.current = null
+    paintStroke.current = null
   }, [selectedId, loaded?.path])
+  useEffect(() => {
+    setDraft((d) => (d?.painted ? null : d))
+  }, [loaded?.path])
 
   // ---------- style templates ----------
 
@@ -1789,6 +1865,14 @@ export default function App() {
         activatePane(Math.max(0, Math.min(compare.length - 1, comparePane + (e.key === 'ArrowRight' ? 1 : -1))))
         return
       }
+      if (e.key === 'Escape' && paintSel && !compare && !zoom) {
+        togglePaintSel(false)
+        return
+      }
+      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare && !zoom) {
+        togglePaintSel(!paintSel)
+        return
+      }
       if (e.key === 'Escape' && retouch && !compare && !zoom) {
         setRetouch(null)
         return
@@ -2043,7 +2127,7 @@ export default function App() {
           )}
         </aside>
 
-        <section className={retouch && !zoom && !compare ? "center retouching" : "center"}>
+        <section className={(retouch || paintSel) && !zoom && !compare ? "center retouching" : "center"}>
           {!current && (
             <div className="empty">
               <h1>Drop photos or a folder here</h1>
@@ -2117,26 +2201,28 @@ export default function App() {
                 .map((p) => lookedGen[p.gen!.file!] ?? genUrls[p.gen!.file!])}
               crop={edits.geometry && !isIdentity(edits.geometry) && !showCrop ? cropCorners(loaded.canvas.width, loaded.canvas.height, edits.geometry) : null}
               overlayMask={
-                draft?.masks && !showOriginal
+                liveMask ??
+                (draft?.masks && !showOriginal
                   ? draft.masks[draft.pick ?? 0] ?? null
-                  : liveMask ??
-                    (showMask && selectedId && !hidePins && !showOriginal
+                  : (showMask && selectedId && !hidePins && !showOriginal
                       ? genAreaFile && genArea?.file === genAreaFile
                         ? genArea.mask
                         : featheredMasks.get(selectedId) ?? null
-                      : null)
+                      : null))
               }
               outlineMask={
-                draft?.masks && !showOriginal
+                liveMask ??
+                (draft?.masks && !showOriginal
                   ? draft.masks[draft.pick ?? 0] ?? null
-                  : liveMask ??
-                    (showMask && selectedId && !hidePins && !showOriginal && !genAreaFile
-                      ? masksByPath.current.get(loaded.path)?.get(selectedId) ?? null
-                      : null)
+                  : showMask && selectedId && !hidePins && !showOriginal && !genAreaFile
+                    ? masksByPath.current.get(loaded.path)?.get(selectedId) ?? null
+                    : null)
               }
               maskTool={selectedId ? maskTool : null}
-              brushSize={maskBrush}
+              brushSize={paintSel ? paintSize : maskBrush}
               onBrush={onBrush}
+              paintSelect={paintSel}
+              onPaintSelect={onPaintSelect}
               onDraftPick={(pick) => setDraft((d) => (d ? { ...d, pick } : d))}
               onClickImage={onClickImage}
               onSelectPin={(id) => {
@@ -2154,6 +2240,24 @@ export default function App() {
           )}
           {!compare && !zoom && ready && (
             <div className={retouch ? 'retouch-bar on' : 'retouch-bar'} role="toolbar" aria-label="Retouch">
+              <span className="retouch-title">Brush</span>
+              <button className={paintSel ? 'active' : ''} onClick={() => togglePaintSel(!paintSel)} title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted.">
+                Paint to edit
+              </button>
+              {paintSel &&
+                (
+                  [
+                    ['S', 0.01],
+                    ['M', 0.025],
+                    ['L', 0.05],
+                    ['XL', 0.09]
+                  ] as const
+                ).map(([label, v]) => (
+                  <button key={label} className={paintSize === v ? 'active' : ''} onClick={() => setPaintSize(v)} title={`Brush size ${label}`}>
+                    {label}
+                  </button>
+                ))}
+              {paintSel && <span className="retouch-hint">Paint the area · Esc to stop</span>}
               <span className="retouch-title">Retouch</span>
               {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
                 <button key={t} className={retouch === t ? 'active' : ''} onClick={() => setRetouch(retouch === t ? null : t)} title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}>
