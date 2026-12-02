@@ -20,6 +20,8 @@ export interface ZoomState {
   /** Centre of the view in 0-1 photo coordinates. */
   cx: number
   cy: number
+  /** Zoom in around the mouse (when it's over the photo) rather than around (cx, cy). */
+  aroundMouse?: boolean
 }
 
 interface Props {

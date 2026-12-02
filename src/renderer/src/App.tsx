@@ -1169,15 +1169,10 @@ export default function App() {
 
   // ---------- zoom (100% and closer) and side-by-side compare ----------
 
-  /** Null: the normal editing view. Otherwise the close-up view, at `zoom` (null = fit). */
+  /** How far the photo is zoomed in (null, or a null zoom, fits it). Shared with compare. */
   const [zoom, setZoom] = useState<ZoomState | null>(null)
-  /** The pinch that opened the close-up view, so it carries on zooming from there. */
-  const [zoomGesture, setZoomGesture] = useState<{ fx: number; fy: number; deltaY: number } | null>(null)
-  const zoomWasOpen = useRef(false)
-  useEffect(() => {
-    zoomWasOpen.current = !!zoom
-    if (!zoom) setZoomGesture(null)
-  }, [zoom])
+  /** Zoomed in past fitting the photo (any tool still works; Esc or Z fits it again). */
+  const zoomedIn = !!zoom && zoom.zoom != null
   // Ctrl+wheel and touchpad pinches zoom photos, never the whole window.
   useEffect(() => {
     const stop = (e: WheelEvent) => {
@@ -1262,7 +1257,7 @@ export default function App() {
     return `${id}:${maskVersion}`
   }
   // The close-up needs each photo's full-size preview, its edits and masks.
-  const detailPaths = compare ?? (zoom && loaded ? [loaded.path] : [])
+  const detailPaths = compare ?? (zoomedIn && loaded ? [loaded.path] : [])
   const detailPathsKey = detailPaths.join('\n')
   useEffect(() => {
     let cancelled = false
@@ -2432,7 +2427,7 @@ export default function App() {
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey
       const pos = visible.indexOf(index)
       if (plain && (e.key === 'z' || e.key === 'Z') && current && !compare) {
-        setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))
+        setZoom((z) => (z && z.zoom != null ? null : { zoom: 1, cx: 0.5, cy: 0.5, aroundMouse: true }))
         return
       }
       if (plain && (e.key === 'c' || e.key === 'C') && current) {
@@ -2445,19 +2440,19 @@ export default function App() {
         activatePane(Math.max(0, Math.min(compare.length - 1, comparePane + (e.key === 'ArrowRight' ? 1 : -1))))
         return
       }
-      if (e.key === 'Escape' && paintSel && !compare && !zoom) {
+      if (e.key === 'Escape' && paintSel && !compare) {
         togglePaintSel(false)
         return
       }
-      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare && !zoom) {
+      if (plain && (e.key === 'b' || e.key === 'B') && current && !compare) {
         togglePaintSel(!paintSel)
         return
       }
-      if (e.key === 'Escape' && retouch && !compare && !zoom) {
+      if (e.key === 'Escape' && retouch && !compare) {
         setRetouch(null)
         return
       }
-      if (e.key === 'Escape' && (compare || zoom)) {
+      if (e.key === 'Escape' && (compare || zoomedIn)) {
         if (compare) setCompare(null)
         else setZoom(null)
         return
@@ -2680,12 +2675,12 @@ export default function App() {
               Redo
             </button>
             <button
-              className={zoom && !compare ? 'active' : ''}
-              onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
+              className={zoomedIn && !compare ? 'active' : ''}
+              onClick={() => setZoom((z) => (z && z.zoom != null ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
               disabled={!ready || !!compare}
               title="See the photo at 100% to check sharpness, noise and detail (Z)"
             >
-              {zoom && !compare ? 'Back to editing' : 'Zoom 100%'}
+              {zoomedIn && !compare ? 'Fit photo' : 'Zoom 100%'}
             </button>
             <button
               className={compare ? 'active' : ''}
@@ -2759,7 +2754,7 @@ export default function App() {
           )}
         </aside>
 
-        <section className={(retouch || paintSel) && !zoom && !compare ? "center retouching" : "center"}>
+        <section className={(retouch || paintSel) && !compare ? "center retouching" : "center"}>
           {!current && (
             <div className="empty">
               <h1>Drop photos or a folder here</h1>
@@ -2807,26 +2802,7 @@ export default function App() {
               })}
             </div>
           )}
-          {!compare && zoom && current && loaded && edits && loaded.path === current.path && fullDims[current.path] && (
-            <DetailView
-              key={current.path}
-              fullW={fullDims[current.path].w}
-              fullH={fullDims[current.path].h}
-              view={zoom}
-              onView={(v) => {
-                setZoomGesture(null)
-                setZoom(v)
-              }}
-              render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
-              renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}`}
-              placeholder={showOriginal ? loaded.base : edits.points.some((p) => p.enabled && p.gen?.status === 'ready') ? null : rendered}
-              animateIn={!zoomWasOpen.current}
-              startGesture={zoomGesture}
-              onPinchOutAtFit={() => setZoom(null)}
-              label="Click to zoom in or out · drag to move · Ctrl+scroll to zoom · Z to go back"
-            />
-          )}
-          {!compare && !zoom && current && loaded && edits && loaded.path === current.path && (
+          {!compare && current && loaded && edits && loaded.path === current.path && (
             <Viewer
               width={loaded.canvas.width}
               height={loaded.canvas.height}
@@ -2871,19 +2847,20 @@ export default function App() {
               }}
               onSubmitDraft={onSubmitDraft}
               onCancelDraft={() => setDraft(null)}
-              onZoomGesture={(fx, fy, deltaY) => {
-                setDraft(null)
-                setZoomGesture({ fx, fy, deltaY })
-                setZoom({ zoom: null, cx: 0.5, cy: 0.5 })
-              }}
+              fullW={fullDims[loaded.path]?.w ?? loaded.info.fullWidth}
+              fullH={fullDims[loaded.path]?.h ?? loaded.info.fullHeight}
+              view={zoom}
+              onView={setZoom}
+              renderRegion={(u0, v0, u1, v1, w, h) => renderDetail(loaded.path, showOriginal, u0, v0, u1, v1, w, h)}
+              renderKey={`${loaded.path}:${editKey(loaded.path)}:${showOriginal}`}
             />
           )}
-          {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
+          {!compare && current && (!loaded || loaded.path !== current.path) && !loadError && (
             <div className="empty">
               <span className="spinner" /> Opening {current.name}…
             </div>
           )}
-          {!compare && !zoom && ready && (
+          {!compare && ready && (
             <div className={retouch ? 'retouch-bar on' : 'retouch-bar'} role="toolbar" aria-label="Retouch">
               <span className="retouch-title">Brush</span>
               <button className={paintSel ? 'active' : ''} onClick={() => togglePaintSel(!paintSel)} title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted.">
@@ -2923,7 +2900,7 @@ export default function App() {
               <span className="spinner" /> {busyLabel ?? 'Updating preview…'}
             </div>
           )}
-          {current && !compare && !zoom && (
+          {current && !compare && !zoomedIn && (
             <div className="caption">
               {current.name} · {index + 1} of {photos.length}
               {loaded?.info.fullWidth ? ` · ${loaded.info.fullWidth}×${loaded.info.fullHeight}` : ''}

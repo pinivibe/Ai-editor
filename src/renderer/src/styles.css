@@ -69,13 +69,13 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 .thumb-status.error { color: var(--danger); }
 .thumb-status.rendering { color: var(--accent-2); }
 
-.viewer { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding-bottom: 18px; }
+.viewer { position: relative; overflow: hidden; flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding-bottom: 18px; }
 .stage { position: relative; cursor: crosshair; box-shadow: 0 4px 30px rgba(0,0,0,0.5); }
 .photo-canvas, .overlay-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .overlay-canvas { pointer-events: none; }
 .gen-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; user-select: none; }
 .pin {
-  position: absolute; transform: translate(-50%, -50%); width: 26px; height: 26px; border-radius: 50% 50% 50% 4px;
+  position: absolute; transform: translate(-50%, -50%) scale(var(--inv, 1)); width: 26px; height: 26px; border-radius: 50% 50% 50% 4px;
   background: var(--accent); color: #fff; border: 2px solid #fff; font-size: 12px; font-weight: 600; padding: 0;
   display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0,0,0,0.5); z-index: 5;
 }
@@ -86,11 +86,11 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 .pin.draft { background: var(--panel-2); }
 @keyframes pulse { 50% { box-shadow: 0 0 0 8px rgba(217,119,87,0.25); } }
 .draft-box {
-  position: absolute; transform: translate(18px, 10px); width: 300px; background: var(--panel); border: 1px solid var(--line);
+  position: absolute; transform-origin: 0 0; transform: scale(var(--inv, 1)) translate(18px, calc(10px + var(--up, 0px))); width: 300px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 10px; padding: 10px; z-index: 10; box-shadow: 0 8px 30px rgba(0,0,0,0.6); cursor: default;
 }
-.draft-box.left { transform: translate(calc(-100% - 18px), 10px); }
-.draft-box.up { margin-top: -140px; }
+.draft-box.left { transform: scale(var(--inv, 1)) translate(calc(-100% - 18px), calc(10px + var(--up, 0px))); }
+.draft-box.up { --up: -140px; }
 .draft-actions { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .draft-actions .hint { flex: 1; color: var(--muted); font-size: 11px; }
 
@@ -477,3 +477,9 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .group-toggle { color: var(--muted); font-weight: 600; font-size: 11px; padding: 0; }
 .auto-row { display: flex; gap: 6px; margin: -4px 0 12px; }
 .auto-row button { flex: 1; white-space: nowrap; }
+
+/* Zoomed-in editing: the stage is moved and scaled; pins and the prompt box keep their size. */
+.hires-layer { position: absolute; pointer-events: none; }
+.viewer-zoom { z-index: 7; }
+.viewer.space-pan, .viewer.space-pan .stage, .viewer.space-pan .stage * { cursor: grab !important; }
+.viewer.panning, .viewer.panning .stage, .viewer.panning .stage * { cursor: grabbing !important; }
