@@ -43,6 +43,7 @@ import { addJob, createLimiter, quoteComment, removeJob, type AiBusy, type AiJob
 import { buildSelection, describeSelection, refine } from './selection'
 import { brushStroke, coverage, invertMask, subtractMask, unionMasks } from '@shared/maskOps'
 import { distanceFrom } from '@shared/blend'
+import { Icon } from './components/Icons'
 
 const WORKING_EDGE = 2048
 const PROXY_EDGE = 640
@@ -2564,174 +2565,230 @@ export default function App() {
       onDrop={onDrop}
     >
       <header className="toolbar">
-        <div className="brand">AI Photo Editor</div>
-        <button
-          className="project-switch"
-          onClick={async () => {
-            setProjects(await api.listProjects())
-            setShowProjects(true)
-          }}
-          title="Your projects: every folder you've worked in"
-        >
-          <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
-          <span className="chev">▾</span>
-        </button>
-        {project && (
-          <button onClick={() => setShowStudio(true)} title="Link this project to a client gallery on your studio site">
-            Client gallery
-          </button>
-        )}
-        <div className="spacer" />
-        {current && (
-          <>
-            <span className={`save-state ${saveState}`}>
-              {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'All changes saved'}
+        <div className="tb-section tb-left">
+          <button
+            className="project-switch"
+            onClick={async () => {
+              setProjects(await api.listProjects())
+              setShowProjects(true)
+            }}
+            title="Your projects: every folder you've worked in"
+          >
+            <Icon name="folder" />
+            <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
+            <span className="chev">
+              <Icon name="chevron" size={12} />
             </span>
-            <span className="menu-anchor">
+          </button>
+          {project && (
+            <button className="tb-icon" onClick={() => setShowStudio(true)} title="Client gallery: link this project to a client gallery on your studio site" aria-label="Client gallery">
+              <Icon name="people" />
+            </button>
+          )}
+          {current && (
+            <>
+              <div className="tb-group" role="group" aria-label="History">
+                <button
+                  className="tb-icon"
+                  onClick={() => stepHistory(current.path, 'undo')}
+                  disabled={!ready || !historyByPath.current.get(current.path)?.past.length}
+                  title="Undo (Ctrl+Z)"
+                  aria-label="Undo"
+                  data-tick={historyTick}
+                >
+                  <Icon name="undo" />
+                </button>
+                <button
+                  className="tb-icon"
+                  onClick={() => stepHistory(current.path, 'redo')}
+                  disabled={!ready || !historyByPath.current.get(current.path)?.future.length}
+                  title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+                  aria-label="Redo"
+                >
+                  <Icon name="redo" />
+                </button>
+              </div>
+              <span className={`save-state ${saveState}`} title="Every change saves automatically">
+                {saveState === 'saving' ? 'Saving…' : saveState === 'error' ? 'Not saved' : 'Saved'}
+              </span>
+            </>
+          )}
+        </div>
+
+        <div className="tb-section tb-center">
+          {current && (
+            <div className="tb-group" role="group" aria-label="View">
               <button
-                className={`copy-edits-btn ${copyPop ? 'active' : ''}`}
-                onClick={() => {
-                  setPhotoMenu(false)
-                  setCopyPop((v) => !v)
-                }}
-                disabled={!ready}
-                title="Copy this photo’s colour, grading and light to the next photo, a selection or every photo"
+                className={`tb-icon ${zoom && !compare ? 'active' : ''}`}
+                onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
+                disabled={!ready || !!compare}
+                title={zoom && !compare ? 'Back to editing (Z)' : 'Zoom to 100% to check sharpness, noise and detail (Z)'}
+                aria-label="Zoom 100%"
+                aria-pressed={!!zoom && !compare}
               >
-                Copy edits ▾
+                <Icon name="zoom" />
               </button>
-              {copyPop && current && (
-                <CopyEditsPopover
-                  fromName={current.name}
-                  groups={copyGroups}
-                  onGroups={setCopyGroups}
-                  nextName={visible[posInStrip() + 1] !== undefined ? photos[visible[posInStrip() + 1]].name : null}
-                  selectedCount={targets().filter((k) => k !== current.path).length}
-                  allCount={allOthers().length}
-                  filtered={filter !== 'all'}
-                  busy={copyBusy}
-                  clipFrom={clip?.from ?? null}
-                  undoLabel={lastPaste?.label ?? null}
-                  onNext={() => {
-                    setCopyPop(false)
-                    copyToNext()
+              <button
+                className={`tb-icon ${compare ? 'active' : ''}`}
+                onClick={() => (compare ? setCompare(null) : startCompare())}
+                title={compare ? 'Close compare (C)' : 'Compare the selected photos side by side, zoomed together (C). Ctrl+click photos to select them.'}
+                aria-label="Compare"
+                aria-pressed={!!compare}
+              >
+                <Icon name="compare" />
+              </button>
+              <button
+                className={`tb-icon ${showOriginal ? 'active' : ''}`}
+                onPointerDown={() => setShowOriginal(true)}
+                onPointerUp={() => setShowOriginal(false)}
+                onPointerLeave={() => setShowOriginal(false)}
+                title="Hold to see the original (or hold \\)"
+                aria-label="Hold for before"
+              >
+                <Icon name="before" />
+              </button>
+              <button
+                className={`tb-icon ${hidePins ? 'active' : ''}`}
+                onClick={() => setHidePins(!hidePins)}
+                title={hidePins ? 'Show the edit pins (H)' : 'Hide the edit pins to see the photo clean (H)'}
+                aria-label={hidePins ? 'Show pins' : 'Hide pins'}
+                aria-pressed={hidePins}
+              >
+                <Icon name={hidePins ? 'pinOff' : 'pin'} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="tb-section tb-right">
+          {current && (
+            <>
+              <span className="menu-anchor">
+                <button
+                  className={`tb-text ${copyPop ? 'active' : ''}`}
+                  onClick={() => {
+                    setPhotoMenu(false)
+                    setCopyPop((v) => !v)
                   }}
-                  onSelected={copyToSelected}
-                  onAll={copyToAll}
-                  onCopy={() => {
+                  disabled={!ready}
+                  title="Copy this photo’s colour, grading and light to the next photo, a selection or every photo"
+                >
+                  <Icon name="copy" />
+                  Copy edits
+                  <span className="chev">
+                    <Icon name="chevron" size={12} />
+                  </span>
+                </button>
+                {copyPop && current && (
+                  <CopyEditsPopover
+                    fromName={current.name}
+                    groups={copyGroups}
+                    onGroups={setCopyGroups}
+                    nextName={visible[posInStrip() + 1] !== undefined ? photos[visible[posInStrip() + 1]].name : null}
+                    selectedCount={targets().filter((k) => k !== current.path).length}
+                    allCount={allOthers().length}
+                    filtered={filter !== 'all'}
+                    busy={copyBusy}
+                    clipFrom={clip?.from ?? null}
+                    undoLabel={lastPaste?.label ?? null}
+                    onNext={() => {
+                      setCopyPop(false)
+                      copyToNext()
+                    }}
+                    onSelected={copyToSelected}
+                    onAll={copyToAll}
+                    onCopy={() => {
+                      setCopyPop(false)
+                      copySettings()
+                    }}
+                    onPaste={() => pasteSettings(targets())}
+                    onPastePrevious={pasteFromPrevious}
+                    onUndo={undoLastPaste}
+                  />
+                )}
+              </span>
+              <span className="menu-anchor">
+                <button
+                  className={`tb-icon ${photoMenu ? 'active' : ''}`}
+                  onClick={() => {
                     setCopyPop(false)
-                    copySettings()
+                    setPhotoMenu((v) => !v)
                   }}
-                  onPaste={() => pasteSettings(targets())}
-                  onPastePrevious={pasteFromPrevious}
-                  onUndo={undoLastPaste}
-                />
-              )}
+                  disabled={!ready}
+                  title="Photo: copy, paste and sync edits, virtual copies"
+                  aria-label="Photo menu"
+                  aria-haspopup="menu"
+                  aria-expanded={photoMenu}
+                >
+                  <Icon name="more" />
+                </button>
+                {photoMenu && (
+                  <div className="menu align-right" role="menu" onClick={() => setPhotoMenu(false)}>
+                    <button onClick={copySettings}>
+                      Copy edits <kbd>Ctrl+Shift+C</kbd>
+                    </button>
+                    <button onClick={() => pasteSettings(targets())} disabled={!clip}>
+                      Paste edits{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
+                    </button>
+                    <button onClick={pasteFromPrevious} disabled={posInStrip() <= 0}>
+                      Paste from previous photo <kbd>Ctrl+Alt+V</kbd>
+                    </button>
+                    <div className="menu-sep" />
+                    <button onClick={copyToNext} disabled={visible[posInStrip() + 1] === undefined}>
+                      Copy edits to next photo <kbd>Ctrl+Shift+→</kbd>
+                    </button>
+                    <button onClick={copyToSelected} disabled={targets().length < 2}>
+                      Copy edits to selected photos <kbd>Ctrl+Shift+S</kbd>
+                    </button>
+                    <button onClick={copyToAll} disabled={!allOthers().length}>
+                      Copy edits to all photos <kbd>Ctrl+Shift+A</kbd>
+                    </button>
+                    {lastPaste && <button onClick={undoLastPaste}>Undo {lastPaste.label}</button>}
+                    <div className="menu-sep" />
+                    <button onClick={makeVirtualCopy}>
+                      Make a virtual copy <kbd>Ctrl+'</kbd>
+                    </button>
+                    {current?.copy ? <button onClick={() => removeCopy(index)}>Remove this virtual copy</button> : null}
+                  </div>
+                )}
+              </span>
+            </>
+          )}
+          {update?.state === 'downloading' && (
+            <span className="update-pill" title="A new version is downloading in the background. Keep working.">
+              <span className="spinner" /> Updating{update.percent ? ` ${update.percent}%` : '…'}
+              <span className="update-bar">
+                <span style={{ width: `${Math.max(4, update.percent ?? 0)}%` }} />
+              </span>
             </span>
-            <span className="menu-anchor">
-              <button className={photoMenu ? 'active' : ''} onClick={() => {
-                setCopyPop(false)
-                setPhotoMenu((v) => !v)
-              }} disabled={!ready} title="Copy, paste and sync settings, virtual copies">
-                Photo ▾
-              </button>
-              {photoMenu && (
-                <div className="menu" onClick={() => setPhotoMenu(false)}>
-                  <button onClick={copySettings}>
-                    Copy edits <kbd>Ctrl+Shift+C</kbd>
-                  </button>
-                  <button onClick={() => pasteSettings(targets())} disabled={!clip}>
-                    Paste edits{clip ? ` from ${clip.from}` : ''} <kbd>Ctrl+Shift+V</kbd>
-                  </button>
-                  <button onClick={pasteFromPrevious} disabled={posInStrip() <= 0}>
-                    Paste from previous photo <kbd>Ctrl+Alt+V</kbd>
-                  </button>
-                  <div className="menu-sep" />
-                  <button onClick={copyToNext} disabled={visible[posInStrip() + 1] === undefined}>
-                    Copy edits to next photo <kbd>Ctrl+Shift+→</kbd>
-                  </button>
-                  <button onClick={copyToSelected} disabled={targets().length < 2}>
-                    Copy edits to selected photos <kbd>Ctrl+Shift+S</kbd>
-                  </button>
-                  <button onClick={copyToAll} disabled={!allOthers().length}>
-                    Copy edits to all photos <kbd>Ctrl+Shift+A</kbd>
-                  </button>
-                  {lastPaste && <button onClick={undoLastPaste}>Undo {lastPaste.label}</button>}
-                  <div className="menu-sep" />
-                  <button onClick={makeVirtualCopy}>
-                    Make a virtual copy <kbd>Ctrl+'</kbd>
-                  </button>
-                  {current?.copy ? <button onClick={() => removeCopy(index)}>Remove this virtual copy</button> : null}
-                </div>
-              )}
-            </span>
-            <button
-              onClick={() => stepHistory(current.path, 'undo')}
-              disabled={!ready || !historyByPath.current.get(current.path)?.past.length}
-              title="Undo (Ctrl+Z)"
-              data-tick={historyTick}
-            >
-              Undo
+          )}
+          {update?.state === 'ready' && (
+            <button className="update-ready" onClick={() => api.installUpdate()} title={`Saves your work, installs the new version${update.version ? ` (${update.version})` : ''} and opens the app again`}>
+              Restart to update
             </button>
-            <button
-              onClick={() => stepHistory(current.path, 'redo')}
-              disabled={!ready || !historyByPath.current.get(current.path)?.future.length}
-              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
-            >
-              Redo
-            </button>
-            <button
-              className={zoom && !compare ? 'active' : ''}
-              onClick={() => setZoom((z) => (z ? null : { zoom: 1, cx: 0.5, cy: 0.5 }))}
-              disabled={!ready || !!compare}
-              title="See the photo at 100% to check sharpness, noise and detail (Z)"
-            >
-              {zoom && !compare ? 'Back to editing' : 'Zoom 100%'}
-            </button>
-            <button
-              className={compare ? 'active' : ''}
-              onClick={() => (compare ? setCompare(null) : startCompare())}
-              title="Compare the selected photos side by side, zoomed together (C). Ctrl+click photos to select them."
-            >
-              {compare ? 'Close compare' : 'Compare'}
-            </button>
-            <button
-              className={showOriginal ? 'active' : ''}
-              onPointerDown={() => setShowOriginal(true)}
-              onPointerUp={() => setShowOriginal(false)}
-              onPointerLeave={() => setShowOriginal(false)}
-              title="Hold to see the original (or hold \\)"
-            >
-              Hold for before
-            </button>
-            <button className={hidePins ? 'active' : ''} onClick={() => setHidePins(!hidePins)} title="Hide the edit bubbles to see the photo clean (H)">
-              {hidePins ? 'Show pins' : 'Hide pins'}
-            </button>
-            <button className="primary" onClick={() => exportPhoto(current.path)} disabled={!ready}>
-              {status?.state === 'rendering' ? 'Rendering…' : 'Export to edited'}
-            </button>
-            {status?.state === 'done' && status.files?.[0] && (
-              <button className="ghost" onClick={() => api.showInFolder(status.files![0])}>
-                Show file
-              </button>
-            )}
-          </>
-        )}
-        {update?.state === 'downloading' && (
-          <span className="update-pill" title="A new version is downloading in the background. Keep working.">
-            <span className="spinner" /> Updating{update.version ? ` to ${update.version}` : ''}… {update.percent ? `${update.percent}%` : ''}
-            <span className="update-bar">
-              <span style={{ width: `${Math.max(4, update.percent ?? 0)}%` }} />
-            </span>
-          </span>
-        )}
-        {update?.state === 'ready' && (
-          <button className="update-ready" onClick={() => api.installUpdate()} title="Saves your work, installs the new version and opens the app again">
-            Restart to update{update.version ? ` (${update.version})` : ''}
+          )}
+          <button className="tb-icon" onClick={() => setShowSettings(true)} title="Settings" aria-label="Settings">
+            <Icon name="gear" />
           </button>
-        )}
-        <button className="ghost" onClick={() => setShowSettings(true)}>
-          Settings
-        </button>
+          {current && (
+            <>
+              {status?.state === 'done' && status.files?.[0] && (
+                <button className="tb-icon" onClick={() => api.showInFolder(status.files![0])} title="Show the exported file in its folder" aria-label="Show file">
+                  <Icon name="check" />
+                </button>
+              )}
+              <button
+                className="primary tb-export"
+                onClick={() => exportPhoto(current.path)}
+                disabled={!ready}
+                title="Export through Photoshop to the edited folder next to your originals (PSD and JPEG)"
+              >
+                <Icon name="share" />
+                {status?.state === 'rendering' ? 'Exporting…' : 'Export'}
+              </button>
+            </>
+          )}
+        </div>
       </header>
 
       <div className="main">
@@ -2760,6 +2817,80 @@ export default function App() {
         </aside>
 
         <section className={(retouch || paintSel) && !zoom && !compare ? "center retouching" : "center"}>
+          {current && !compare && (
+            <div className="tool-strip" role="toolbar" aria-label="Tools">
+              <div className="tool-group">
+                <span className="tool-label">Brush</span>
+                <div className="tb-group">
+                  <button
+                    className={paintSel ? 'active' : ''}
+                    onClick={() => togglePaintSel(!paintSel)}
+                    disabled={!ready || !!zoom}
+                    title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted."
+                  >
+                    <Icon name="brush" size={14} />
+                    Paint to edit
+                  </button>
+                </div>
+                {paintSel && (
+                  <div className="tb-group sizes" role="group" aria-label="Brush size">
+                    {(
+                      [
+                        ['S', 0.01],
+                        ['M', 0.025],
+                        ['L', 0.05],
+                        ['XL', 0.09]
+                      ] as const
+                    ).map(([label, v]) => (
+                      <button key={label} className={paintSize === v ? 'active' : ''} onClick={() => setPaintSize(v)} title={`Brush size ${label}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <span className="tool-divider" />
+              <div className="tool-group">
+                <span className="tool-label">Retouch</span>
+                <div className="tb-group">
+                  {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
+                    <button
+                      key={t}
+                      className={retouch === t ? 'active' : ''}
+                      onClick={() => setRetouch(retouch === t ? null : t)}
+                      disabled={!ready || !!zoom}
+                      title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}
+                    >
+                      {RETOUCH_LABEL[t]}
+                    </button>
+                  ))}
+                </div>
+                {(retouch === 'heal' || retouch === 'eyes' || retouch === 'teeth') && (
+                  <label className="retouch-size" title="Brush size">
+                    Size
+                    <input type="range" min={0.003} max={0.05} step={0.001} value={brush} onChange={(e) => setBrush(Number(e.target.value))} />
+                  </label>
+                )}
+              </div>
+              <span className="tool-hint">
+                {retouch ? (
+                  retouchBusy ? (
+                    <>
+                      <span className="spinner" /> Working…
+                    </>
+                  ) : (
+                    'Click on the photo · Esc to stop'
+                  )
+                ) : paintSel ? (
+                  'Paint the area · Esc to stop'
+                ) : zoom ? (
+                  'Zoom back out to use the tools'
+                ) : (
+                  'Click the photo to comment on any spot'
+                )}
+              </span>
+            </div>
+          )}
           {!current && (
             <div className="empty">
               <h1>Drop photos or a folder here</h1>
@@ -2881,41 +3012,6 @@ export default function App() {
           {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
             <div className="empty">
               <span className="spinner" /> Opening {current.name}…
-            </div>
-          )}
-          {!compare && !zoom && ready && (
-            <div className={retouch ? 'retouch-bar on' : 'retouch-bar'} role="toolbar" aria-label="Retouch">
-              <span className="retouch-title">Brush</span>
-              <button className={paintSel ? 'active' : ''} onClick={() => togglePaintSel(!paintSel)} title="Paint over the area you want to change, then say what you want (B). Colour tweaks and AI edits change only what you painted.">
-                Paint to edit
-              </button>
-              {paintSel &&
-                (
-                  [
-                    ['S', 0.01],
-                    ['M', 0.025],
-                    ['L', 0.05],
-                    ['XL', 0.09]
-                  ] as const
-                ).map(([label, v]) => (
-                  <button key={label} className={paintSize === v ? 'active' : ''} onClick={() => setPaintSize(v)} title={`Brush size ${label}`}>
-                    {label}
-                  </button>
-                ))}
-              {paintSel && <span className="retouch-hint">Paint the area · Esc to stop</span>}
-              <span className="retouch-title">Retouch</span>
-              {(Object.keys(RETOUCH_LABEL) as RetouchTool[]).map((t) => (
-                <button key={t} className={retouch === t ? 'active' : ''} onClick={() => setRetouch(retouch === t ? null : t)} title={`${RETOUCH_LABEL[t]}: click on the photo. No AI, nothing leaves your computer.`}>
-                  {RETOUCH_LABEL[t]}
-                </button>
-              ))}
-              {(retouch === 'heal' || retouch === 'eyes' || retouch === 'teeth') && (
-                <label className="retouch-size" title="Brush size">
-                  Size
-                  <input type="range" min={0.003} max={0.05} step={0.001} value={brush} onChange={(e) => setBrush(Number(e.target.value))} />
-                </label>
-              )}
-              {retouch && <span className="retouch-hint">{retouchBusy ? <><span className="spinner" /> Working…</> : 'Click on the photo · Esc to stop'}</span>}
             </div>
           )}
           {current && loaded?.path === current.path && (busyLabel || slowPreview) && (
