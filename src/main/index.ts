@@ -71,6 +71,8 @@ function createWindow(): void {
       nodeIntegration: false
     }
   })
+  // Touchpad pinches zoom the photo (the app handles them), never the whole window.
+  win.webContents.setVisualZoomLevelLimits(1, 1).catch(() => undefined)
   // Let the window flush autosaves (and queue final renders) before it closes.
   let readyToClose = false
   // Only used if the renderer never answers (e.g. it crashed).
