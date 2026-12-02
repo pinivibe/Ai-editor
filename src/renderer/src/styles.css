@@ -382,3 +382,16 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .cull-chips .chip { font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 999px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.7); }
 .cull-chips .chip.burst.best { background: rgba(111,209,138,0.18); color: #8fe0a6; }
 .cull-chips .chip.issue { background: rgba(255,122,112,0.16); color: #ff9a90; }
+
+/* Background AI work: per-photo badge in the filmstrip, and a notice when a job finishes elsewhere */
+.ai-badge { position: absolute; top: 9px; right: 9px; z-index: 1; display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10px; line-height: 16px; font-weight: 600; background: rgba(20,20,24,0.8); backdrop-filter: blur(8px); box-shadow: 0 0 0 0.5px rgba(255,255,255,0.15); pointer-events: auto; }
+.ai-badge.busy { color: var(--accent-2, #e8a27f); }
+.ai-badge.busy .spinner { width: 9px; height: 9px; border-width: 1.5px; }
+.ai-badge.fresh { color: #8fe0a6; background: rgba(30,60,40,0.85); }
+.ai-notices { position: fixed; right: 18px; bottom: 18px; z-index: 61; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; max-width: 420px; }
+.ai-notice { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; border-radius: 10px; font-size: 12px; background: rgba(34,34,38,0.92); backdrop-filter: blur(16px); box-shadow: 0 6px 24px rgba(0,0,0,0.45), 0 0 0 0.5px rgba(255,255,255,0.12); animation: ai-notice-in 0.2s ease-out; }
+.ai-notice-dot { width: 7px; height: 7px; border-radius: 50%; background: #6fd18a; flex: none; }
+.ai-notice.failed .ai-notice-dot { background: #ff7a70; }
+.ai-notice-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-notice-close { background: transparent; border: 0; padding: 2px 4px; color: var(--muted); cursor: pointer; font-size: 11px; }
+@keyframes ai-notice-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }

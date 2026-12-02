@@ -10,6 +10,7 @@ A Windows photo editor where you click a spot on a photo, say what should change
 2. **Click and comment:** click anything on the photo. The app selects the object you clicked (Segment Anything 2.1, running locally), and you type what to change. Claude sets the sliders for that area, or for the whole photo if that's what you asked for.
 3. **Refine:** reply on the pin ("a bit less", "warmer too"), drag the sliders it set, change the feather, or toggle the edit on and off. The right panel also has global sliders.
 4. **Move on:** use ← → to go through the photos. Use `\` to toggle before and after.
+   You don't have to wait for the AI: comments, AI paint, Auto colour and Suggest a look keep running on their own photo while you work on others. Busy photos show a spinning **AI** badge in the filmstrip; when one finishes, a small notice appears (click **View** to jump there) and the photo shows **New** until you open it. Results always land on, and autosave to, the photo they were made for. Up to three image AI paint jobs run at once; more wait their turn.
 
 ### Saving and output
 

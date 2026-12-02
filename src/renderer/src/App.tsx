@@ -35,6 +35,7 @@ import { adjustGenImage, areaMask, backgroundMask, boxAreaMask, compositePaint, 
 import { annotatedJpeg, blendMask, exportMaskPng, featherMask, resampleMask, loadImage, maskOverlayJpeg, maskToPng, multiplyMaskPngs, pngToMask, toCanvas } from './imageUtils'
 import { masksOverlap, planLayers } from '@shared/layers'
 import { radialMask, segmentAt, segmentSubjects, warmUp } from './sam'
+import { addJob, createLimiter, quoteComment, removeJob, type AiBusy, type AiJobKind } from './aiJobs'
 
 const WORKING_EDGE = 2048
 const PROXY_EDGE = 640
@@ -122,6 +123,50 @@ export default function App() {
     setToast(msg)
     setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000)
   }, [])
+
+  // ---------- background AI work ----------
+  // Every AI job belongs to one photo and keeps running when another photo is opened. Its result
+  // lands on (and autosaves to) its own photo; the filmstrip shows which photos are busy, and a
+  // small notice says when a job finishes on a photo that isn't open.
+  const [aiBusy, setAiBusy] = useState<AiBusy>({})
+  const aiBusyRef = useRef<AiBusy>({})
+  /** Photos whose AI results came in while another photo was open (cleared when opened). */
+  const [aiFresh, setAiFresh] = useState<Set<string>>(new Set())
+  const [notices, setNotices] = useState<Array<{ id: number; path: string; text: string; ok: boolean; pinId?: string }>>([])
+  const noticeSeq = useRef(0)
+  const photosRef = useRef<PhotoEntry[]>([])
+  photosRef.current = photos
+  const dismissNotice = useCallback((id: number) => setNotices((ns) => ns.filter((n) => n.id !== id)), [])
+  const trackAi = useCallback(
+    async <T,>(path: string, kind: AiJobKind, work: () => Promise<T>, finished: (r: T) => { ok: boolean; text: string; pinId?: string } | null) => {
+      aiBusyRef.current = addJob(aiBusyRef.current, path, kind)
+      setAiBusy(aiBusyRef.current)
+      let result: T | undefined
+      let failed = false
+      try {
+        result = await work()
+      } catch (err) {
+        failed = true
+        throw err
+      } finally {
+        aiBusyRef.current = removeJob(aiBusyRef.current, path, kind)
+        setAiBusy(aiBusyRef.current)
+        // Only a photo that isn't open needs telling: the open one shows its result already.
+        const outcome = failed ? { ok: false, text: 'An AI edit failed' } : finished(result as T)
+        if (outcome && currentPath.current !== path) {
+          const name = photosRef.current.find((p) => p.path === path)?.name ?? path.split(/[\\/]/).pop() ?? path
+          const id = ++noticeSeq.current
+          setNotices((ns) => [...ns.slice(-2), { id, path, text: `${outcome.text} on ${name}`, ok: outcome.ok, pinId: outcome.pinId }])
+          setTimeout(() => setNotices((ns) => ns.filter((n) => n.id !== id)), outcome.ok ? 8000 : 15000)
+          if (outcome.ok) setAiFresh((f) => new Set(f).add(path))
+        }
+      }
+      return result as T
+    },
+    []
+  )
+  /** At most three image AI requests at once, across all photos; the rest wait their turn. */
+  const paintQueue = useRef(createLimiter(3))
 
   useEffect(() => {
     api.getSettings().then((s) => {
@@ -367,6 +412,14 @@ export default function App() {
       }
       currentPath.current = photo.path
       setIndex(i)
+      // Results that came in while away are seen now.
+      setAiFresh((f) => {
+        if (!f.has(photo.path)) return f
+        const n = new Set(f)
+        n.delete(photo.path)
+        return n
+      })
+      setNotices((ns) => (ns.some((n) => n.path === photo.path) ? ns.filter((n) => n.path !== photo.path) : ns))
       setSelectedId(null)
       setDraft(null)
       setShowMask(false)
@@ -690,11 +743,30 @@ export default function App() {
       .finally(() => setDraft((d) => (d && d.x === x && d.y === y ? { ...d, masking: false } : d)))
   }
 
+  /** How a pin's AI job ended, for the notice shown when that photo isn't open. */
+  const pinOutcome = useCallback((path: string, pinId: string) => {
+    const pin = editsByPath.current.get(path)?.points.find((p) => p.id === pinId)
+    // Deleted, or a newer request for it is still running: nothing to say yet.
+    if (!pin || pin.status === 'thinking' || pin.gen?.status === 'working') return null
+    const asked = quoteComment([...pin.thread].reverse().find((m) => m.role === 'user')?.text)
+    if (pin.status === 'error' || pin.gen?.status === 'error') return { ok: false, text: `Edit ${asked} failed`.replace('  ', ' '), pinId }
+    return { ok: true, text: `Edit ${asked} is done`.replace('  ', ' '), pinId }
+  }, [])
+
+  /** Send a pin's comment to Claude. `photo` is the photo as it was open when the comment was made. */
   const runInterpret = useCallback(
-    async (path: string, pinId: string) => {
+    (path: string, pinId: string, photo: Loaded) =>
+      trackAi(path, 'comment', () => interpretRef.current(path, pinId, photo), () => pinOutcome(path, pinId)).catch((err) =>
+        console.error('AI comment failed', err)
+      ),
+    [trackAi, pinOutcome]
+  )
+
+  const interpretNow = useCallback(
+    async (path: string, pinId: string, photo: Loaded) => {
       const e = editsByPath.current.get(path)
       const pin = e?.points.find((p) => p.id === pinId)
-      const ctx = loaded && loaded.path === path ? loaded : null
+      const ctx = photo.path === path ? photo : null
       if (!e || !pin || !ctx) return
       const epoch = epochOf(path)
       try {
@@ -737,7 +809,8 @@ export default function App() {
           gen: gen ? { ...gen, status: 'working', file: p.gen?.file } : p.gen,
           thread: [...p.thread, { role: 'assistant', text: res.explanation, at: now() }]
         }))
-        if (gen) await runGenerativeRef.current(path, pinId)
+        // The photo stays prepared for painting even if another photo is opened meanwhile.
+        if (gen) await runGenerativeRef.current(path, pinId, ctx.canvas)
         // The photographer may have moved on while Claude was thinking: re-render that photo
         // so the edited folder includes this result.
         if (currentPath.current !== path && autoExportRef.current) exportPhotoRef.current(path, true).catch(() => undefined)
@@ -747,43 +820,56 @@ export default function App() {
         updatePin(path, pinId, (p) => ({ ...p, status: 'error', error: msg }))
       }
     },
-    [loaded, updatePin]
+    [updatePin]
   )
+  const interpretRef = useRef(interpretNow)
+  interpretRef.current = interpretNow
 
   // ---------- auto colour correction ----------
   // Claude looks at the photo as shot and sets the whole-photo sliders for a neutral, natural
   // correction. Point edits are kept; the sliders stay editable and autosave like any change.
-  const [autoBusy, setAutoBusy] = useState(false)
+  const autoBusy = !!loaded && !!aiBusy[loaded.path]?.includes('auto')
   const autoColor = useCallback(async () => {
     const ctx = loaded
-    if (!ctx || autoBusy) return
-    setAutoBusy(true)
-    try {
-      const W = ctx.canvas.width
-      const H = ctx.canvas.height
-      const c = document.createElement('canvas')
-      c.width = W
-      c.height = H
-      c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
-      const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), ctx.path)
-      setShowOriginal(false)
-      bumpQuality()
-      mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
-      if (currentPath.current !== ctx.path && autoExportRef.current) exportPhotoRef.current(ctx.path, true).catch(() => undefined)
-      flash(res.explanation || 'Colour corrected.')
-    } catch (err) {
-      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
-    } finally {
-      setAutoBusy(false)
-    }
-  }, [loaded, autoBusy, mutate])
+    if (!ctx || aiBusyRef.current[ctx.path]?.includes('auto')) return
+    let explanation = ''
+    await trackAi(
+      ctx.path,
+      'auto',
+      async () => {
+        try {
+          const W = ctx.canvas.width
+          const H = ctx.canvas.height
+          const c = document.createElement('canvas')
+          c.width = W
+          c.height = H
+          c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(ctx.base.data), W, H), 0, 0)
+          const res = await api.autoCorrect(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), ctx.path)
+          const here = currentPath.current === ctx.path
+          if (here) {
+            setShowOriginal(false)
+            bumpQuality()
+          }
+          mutate(ctx.path, (e) => ({ ...e, global: { ...emptyEdits().global, ...res.adjustments } }))
+          if (!here && autoExportRef.current) exportPhotoRef.current(ctx.path, true).catch(() => undefined)
+          if (here) flash(res.explanation || 'Colour corrected.')
+          return true
+        } catch (err) {
+          explanation = String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, '')
+          if (currentPath.current === ctx.path) flash(explanation)
+          return false
+        }
+      },
+      (ok) => (ok ? { ok: true, text: 'Colour corrected' } : { ok: false, text: `Colour correction failed (${explanation})` })
+    )
+  }, [loaded, mutate, trackAi])
 
   // ---------- generative changes (add / remove / replace) ----------
 
   // A newer request for the same pin wins; older results are dropped before they're saved.
   const genRevision = useRef(new Map<string, number>())
   const runGenerative = useCallback(
-    async (path: string, pinId: string) => {
+    async (path: string, pinId: string, photoCanvas?: HTMLCanvasElement) => {
       const revKey = `${path}\n${pinId}`
       const rev = (genRevision.current.get(revKey) ?? 0) + 1
       genRevision.current.set(revKey, rev)
@@ -805,7 +891,7 @@ export default function App() {
         // Removals grow the selection a little so edges and shadows go too.
         // The area to paint: a whole zone (sky, water...) grown from the click, the selected
         // object, or a round area for something new.
-        const canvas = loadedRef.current?.path === path ? loadedRef.current.canvas : null
+        const canvas = photoCanvas ?? (loadedRef.current?.path === path ? loadedRef.current.canvas : null)
         const area =
           !removing && g.target === 'background'
             ? await (async () => {
@@ -864,7 +950,11 @@ export default function App() {
           }
         }
         const crop = await preparePaintCrop(info.url, area, W, H, baked, local, overlays)
-        const res = await api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height, photoPath: path })
+        // Queued behind other photos' paint jobs if several are running.
+        if (superseded()) return
+        const res = await paintQueue.current(() =>
+          superseded() ? Promise.resolve({ ok: false, error: 'superseded' }) : api.paint({ imagePng: crop.imagePng, maskPng: crop.maskPng, prompt, width: crop.width, height: crop.height, photoPath: path })
+        )
         if (superseded()) return
         if (!res.ok || !res.png) throw new Error(res.error ?? 'The image AI failed.')
         const png = await compositePaint(crop, res.png, area, W, H, fullW, fullH, addOnly, g.target === 'background')
@@ -1049,11 +1139,14 @@ export default function App() {
   const regenerate = (pinId: string) => {
     if (!loaded) return
     updatePin(loaded.path, pinId, (p) => (p.gen ? { ...p, gen: { ...p.gen, status: 'working', error: undefined } } : p))
-    runGenerative(loaded.path, pinId)
+    const path = loaded.path
+    const canvas = loaded.canvas
+    trackAi(path, 'paint', () => runGenerative(path, pinId, canvas), () => pinOutcome(path, pinId)).catch((err) => console.error('AI paint failed', err))
   }
 
   const onSubmitDraft = async (text: string) => {
     if (!loaded || !draft) return
+    const photo = loaded
     const path = loaded.path
     const { x, y } = draft
     const id = uid()
@@ -1076,14 +1169,14 @@ export default function App() {
     mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
     setSelectedId(id)
     setMaskVersion((v) => v + 1)
-    runInterpret(path, id)
+    runInterpret(path, id, photo)
   }
 
   const onReply = (text: string) => {
     if (!loaded || !selectedId || loaded.path !== currentPath.current) return
     const path = loaded.path
     updatePin(path, selectedId, (p) => ({ ...p, status: 'thinking', thread: [...p.thread, { role: 'user', text, at: now() }] }))
-    runInterpret(path, selectedId)
+    runInterpret(path, selectedId, loaded)
   }
 
   const deletePin = (id: string) => {
@@ -1263,8 +1356,6 @@ export default function App() {
     if (first >= 0 && first !== index) openIndex(first)
   }
 
-  const photosRef = useRef(photos)
-  photosRef.current = photos
   const setMarks = useCallback(
     (keys: string[], patch: (m: CullMark, key: string) => CullMark) => {
       const updates: Array<{ key: string; mark: CullMark | null }> = []
@@ -1484,33 +1575,45 @@ export default function App() {
   }
 
   // ---------- AI suggested look (Claude Sonnet) ----------
-  const [suggestBusy, setSuggestBusy] = useState(false)
-  const [suggestion, setSuggestion] = useState<{
+  const suggestBusy = !!loaded && !!aiBusy[loaded.path]?.includes('look')
+  type LookSuggestion = {
     path: string
     picks: Array<{ templateId: string; reason: string }>
     custom: { name: string; adjustments: Partial<Adjustments>; explanation: string }
-  } | null>(null)
+  }
+  // One per photo, so asking on another photo meanwhile doesn't replace it.
+  const [suggestions, setSuggestions] = useState<Record<string, LookSuggestion>>({})
+  const suggestion = loaded ? suggestions[loaded.path] ?? null : null
   const suggestLook = async () => {
-    if (!loaded || suggestBusy) return
+    if (!loaded || aiBusyRef.current[loaded.path]?.includes('look')) return
     if (!settings?.hasApiKey) {
       flash('Add your Anthropic API key in Settings to get look suggestions.')
       return
     }
-    setSuggestBusy(true)
     const path = loaded.path
-    try {
-      const jpeg = toCanvas(loaded.canvas, 1024).toDataURL('image/jpeg', 0.85)
-      const res = await api.suggestLook(
-        jpeg,
-        templates.map((t) => ({ id: t.id, name: t.name, adjustments: t.adjustments })),
-        path
-      )
-      setSuggestion({ path, ...res })
-    } catch (err) {
-      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
-    } finally {
-      setSuggestBusy(false)
-    }
+    const canvas = loaded.canvas
+    let failure = ''
+    await trackAi(
+      path,
+      'look',
+      async () => {
+        try {
+          const jpeg = toCanvas(canvas, 1024).toDataURL('image/jpeg', 0.85)
+          const res = await api.suggestLook(
+            jpeg,
+            templates.map((t) => ({ id: t.id, name: t.name, adjustments: t.adjustments })),
+            path
+          )
+          setSuggestions((m) => ({ ...m, [path]: { path, ...res } }))
+          return true
+        } catch (err) {
+          failure = String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, '')
+          if (currentPath.current === path) flash(failure)
+          return false
+        }
+      },
+      (ok) => (ok ? { ok: true, text: 'Look ideas are ready' } : { ok: false, text: `Finding a look failed (${failure})` })
+    )
   }
   const applySuggestedCustom = () => {
     if (!loaded || !suggestion || suggestion.path !== loaded.path) return
@@ -1522,6 +1625,16 @@ export default function App() {
       crs: undefined,
       look: { id: 'suggested', name: c.name, before: e.look?.before ?? e.global }
     }))
+  }
+
+  /** Open the photo a finished AI job belongs to, with its edit selected. */
+  const openNotice = async (n: { id: number; path: string; pinId?: string }) => {
+    dismissNotice(n.id)
+    const i = photos.findIndex((p) => p.path === n.path)
+    if (i < 0) return
+    setSelected(new Set([n.path]))
+    await openIndex(i)
+    if (n.pinId && currentPath.current === n.path && editsByPath.current.get(n.path)?.points.some((p) => p.id === n.pinId)) setSelectedId(n.pinId)
   }
 
   // What's in progress on this photo, shown on the photo so a change never seems to do nothing.
@@ -1833,6 +1946,8 @@ export default function App() {
               onFilter={setFilter}
               cullBusy={cullBusy}
               onAiCull={aiCull}
+              aiBusy={aiBusy}
+              aiFresh={aiFresh}
             />
           ) : (
             <div className="empty-side">No photos yet</div>
@@ -2191,6 +2306,22 @@ export default function App() {
         />
       )}
       {toast && <div className="toast">{toast}</div>}
+      {notices.length > 0 && (
+        <div className="ai-notices" role="status">
+          {notices.map((n) => (
+            <div key={n.id} className={n.ok ? 'ai-notice' : 'ai-notice failed'}>
+              <span className="ai-notice-dot" />
+              <span className="ai-notice-text">{n.text}</span>
+              <button className="small" onClick={() => openNotice(n)}>
+                View
+              </button>
+              <button className="ai-notice-close" onClick={() => dismissNotice(n.id)} aria-label="Dismiss">
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {cheer && (
         <div className="cheer" role="status" onClick={() => setCheer(null)} title="Click to close">
           <span className="cheer-heart">♥</span> {cheer}
