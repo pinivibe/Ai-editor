@@ -27,6 +27,18 @@ import {
 } from './library'
 import { detectPhotoshop, renderWithPhotoshop } from './photoshop'
 import { paintWithImageAi } from './imageAi'
+import {
+  createStudioGallery,
+  getLink,
+  listStudioGalleries,
+  setLink,
+  studioSignIn,
+  studioSignOut,
+  studioStatus,
+  syncProject,
+  type NewGallery
+} from './studio'
+import type { StudioGallery, SyncOptions } from '../shared/studio'
 import { deleteTemplate, exportTemplate, importTemplates, listTemplates, saveTemplate } from './templates'
 import { promises as fsp } from 'node:fs'
 import { getApiKey, getOpenAiKey, loadSettings, setApiKey, setOpenAiKey, updateSettings, type StoredSettings } from './settings'
@@ -348,6 +360,16 @@ function registerIpc(): void {
   ipcMain.handle('projects-update', (_e, id: string, patch: { name?: string; lastPhoto?: string }) => updateProject(id, patch))
   ipcMain.handle('projects-remove', (_e, id: string) => removeProject(id))
   ipcMain.handle('projects-locate', (_e, id: string) => locateProject(win!, id))
+  ipcMain.handle('studio-status', () => studioStatus())
+  ipcMain.handle('studio-sign-in', (_e, email: string, password: string) => studioSignIn(email, password))
+  ipcMain.handle('studio-sign-out', () => studioSignOut())
+  ipcMain.handle('studio-galleries', () => listStudioGalleries())
+  ipcMain.handle('studio-create-gallery', (_e, g: NewGallery) => createStudioGallery(g))
+  ipcMain.handle('studio-get-link', (_e, projectId: string) => getLink(projectId))
+  ipcMain.handle('studio-set-link', (_e, projectId: string, g: StudioGallery | null) => setLink(projectId, g))
+  ipcMain.handle('studio-sync', async (_e, projectId: string, folder: string, opts: SyncOptions) =>
+    syncProject(projectId, folder, opts, (p) => send('studio-progress', p), async () => send('library-changed', await listPaths([folder])))
+  )
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
 }

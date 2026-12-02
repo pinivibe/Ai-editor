@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StyleTemplate } from '../shared/templates'
 import type { Project } from '../shared/projects'
 import type { UsageSummary } from '../shared/usage'
+import type { StudioClient, StudioGallery, StudioLink, StudioStatus, SyncOptions, SyncProgress, SyncResult } from '../shared/studio'
 import type { Adjustments, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
@@ -27,6 +28,26 @@ const api = {
   updateProject: (id: string, patch: { name?: string; lastPhoto?: string }): Promise<Project[]> => ipcRenderer.invoke('projects-update', id, patch),
   removeProject: (id: string): Promise<Project[]> => ipcRenderer.invoke('projects-remove', id),
   locateProject: (id: string): Promise<{ list: Project[]; project?: Project }> => ipcRenderer.invoke('projects-locate', id),
+  studioStatus: (): Promise<StudioStatus> => ipcRenderer.invoke('studio-status'),
+  studioSignIn: (email: string, password: string): Promise<StudioStatus> => ipcRenderer.invoke('studio-sign-in', email, password),
+  studioSignOut: (): Promise<StudioStatus> => ipcRenderer.invoke('studio-sign-out'),
+  studioGalleries: (): Promise<{ galleries: StudioGallery[]; clients: StudioClient[] }> => ipcRenderer.invoke('studio-galleries'),
+  studioCreateGallery: (g: {
+    title: string
+    clientId?: string
+    newClient?: { name: string; email?: string; phone?: string }
+  }): Promise<StudioGallery> => ipcRenderer.invoke('studio-create-gallery', g),
+  studioGetLink: (projectId: string): Promise<StudioLink | null> => ipcRenderer.invoke('studio-get-link', projectId),
+  studioSetLink: (projectId: string, g: StudioGallery | null): Promise<StudioLink | null> => ipcRenderer.invoke('studio-set-link', projectId, g),
+  studioSync: (projectId: string, folder: string, opts: SyncOptions): Promise<{ link: StudioLink; result: SyncResult }> =>
+    ipcRenderer.invoke('studio-sync', projectId, folder, opts),
+  onStudioProgress: (cb: (p: SyncProgress) => void) => {
+    const h = (_e: unknown, v: SyncProgress) => cb(v)
+    ipcRenderer.on('studio-progress', h)
+    return (): void => {
+      ipcRenderer.removeListener('studio-progress', h)
+    }
+  },
   listTemplates: (): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-list'),
   saveTemplate: (t: Omit<StyleTemplate, 'id' | 'createdAt'> & { id?: string }): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-save', t),
   deleteTemplate: (id: string): Promise<StyleTemplate[]> => ipcRenderer.invoke('templates-delete', id),
