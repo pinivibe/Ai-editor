@@ -7,7 +7,8 @@ A Windows photo editor where you click a spot on a photo, say what should change
 ## How it works
 
 1. **Load photos:** use *Open photos*, *Open folder*, drag files or a folder onto the window, or *Connect folder* to watch a folder so new photos show up on their own. RAW files (CR2, CR3, NEF, ARW, RAF, DNG, …), JPEG, and TIFF are supported.
-2. **Click and comment:** click anything on the photo. The app selects the object you clicked (Segment Anything 2.1, running locally), and you type what to change. Claude sets the sliders for that area, or for the whole photo if that's what you asked for.
+2. **Click and comment:** click anything on the photo. The app selects the object you clicked (Segment Anything 2.1, running locally), and you type what to change. Claude sets the sliders for that area, or for the whole photo if that's what you asked for. While you type, the selection is shown in red with Smaller / Bigger to step through the model's guesses. If your comment is about more than the click caught ("brighten the background", "the whole sky", "her, not just the jacket"), Claude widens the selection to the whole person, the background or the sky. Every selection's edge is snapped to the photo's real edges.
+   - **Fixing a selection:** in the edit's panel, *Selection* has + Add / − Subtract (click a thing), Brush / Erase (with Auto mask so it stops at edges), Expand, Contract, Invert and Refine edge. Or just reply "include her hair" or "not the trees". Press **O** to show or hide the selection.
 3. **Refine:** reply on the pin ("a bit less", "warmer too"), drag the sliders it set, change the feather, or toggle the edit on and off. The right panel also has global sliders.
 4. **Move on:** use ← → to go through the photos. Use `\` to toggle before and after.
 
