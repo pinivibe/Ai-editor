@@ -1,5 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import type { PointEdit } from '@shared/types'
+import { maskOutline } from '@shared/maskOps'
+
+/** A new pin being placed: the click, and the selection candidates the model offered. */
+export interface DraftState {
+  x: number
+  y: number
+  masking: boolean
+  /** Candidate selections, smallest first (once the model has answered). */
+  masks?: Float32Array[]
+  /** Which candidate is used. */
+  pick?: number
+  fallback?: boolean
+}
+
+/** Editing a pin's selection by hand. */
+export type MaskTool = 'add' | 'subtract' | 'brush' | 'erase'
 
 interface Props {
   width: number
@@ -9,8 +25,17 @@ interface Props {
   showOriginal: boolean
   pins: PointEdit[]
   selectedId: string | null
-  draft: { x: number; y: number; masking: boolean } | null
+  draft: DraftState | null
+  /** What the edit affects (with its blend), tinted over the photo. */
   overlayMask: Float32Array | null
+  /** The selection itself; its outline is drawn so the edge is easy to judge. */
+  outlineMask?: Float32Array | null
+  /** Selection editing: clicks add / subtract, drags paint. */
+  maskTool?: MaskTool | null
+  /** Brush radius as a fraction of the photo's long edge. */
+  brushSize?: number
+  onBrush?: (phase: 'down' | 'move' | 'up', x: number, y: number) => void
+  onDraftPick?: (pick: number) => void
   /** Generated layers (full-frame transparent images), drawn over the photo in pin order. */
   genUrls: string[]
   /** Crop outline (four corners in 0-1 photo coordinates); outside it is dimmed. */
@@ -64,22 +89,55 @@ export function Viewer(props: Props) {
     else if (original) ctx.drawImage(original, 0, 0)
   }, [rendered, original, showOriginal, width, height])
 
+  const outlineMask = props.outlineMask ?? null
   useEffect(() => {
     const c = overlayRef.current
     if (!c) return
     const ctx = c.getContext('2d')!
     ctx.clearRect(0, 0, c.width, c.height)
-    if (!overlayMask || overlayMask.length !== width * height) return
+    const fill = overlayMask && overlayMask.length === width * height ? overlayMask : null
+    const line = outlineMask && outlineMask.length === width * height ? maskOutline(outlineMask, width, height) : null
+    if (!fill && !line) return
     const id = ctx.createImageData(width, height)
-    for (let i = 0; i < overlayMask.length; i++) {
-      const a = overlayMask[i]
+    // Lightroom-style red tint where the edit applies (stronger where it applies more), and a
+    // bright outline on the selection's edge so it can be judged against the photo.
+    // Outline thickness scales with the canvas so it stays visible when the photo is shown small.
+    const thick = Math.max(1, Math.round(Math.max(width, height) / 900))
+    for (let i = 0; i < width * height; i++) {
+      const a = fill ? fill[i] : 0
       id.data[i * 4] = 255
-      id.data[i * 4 + 1] = 70
-      id.data[i * 4 + 2] = 90
-      id.data[i * 4 + 3] = Math.round(a * 110)
+      id.data[i * 4 + 1] = 40
+      id.data[i * 4 + 2] = 70
+      id.data[i * 4 + 3] = Math.round(a * 125)
+    }
+    if (line) {
+      for (let y = 0; y < height; y++)
+        for (let x = 0; x < width; x++) {
+          if (!line[y * width + x]) continue
+          for (let dy = 0; dy < thick; dy++)
+            for (let dx = 0; dx < thick; dx++) {
+              const xx = Math.min(width - 1, x + dx)
+              const yy = Math.min(height - 1, y + dy)
+              const o = (yy * width + xx) * 4
+              // Alternate white / dark so the edge shows on light and dark photos alike.
+              const dark = ((x + y) >> 3) & 1
+              id.data[o] = dark ? 20 : 255
+              id.data[o + 1] = dark ? 20 : 255
+              id.data[o + 2] = dark ? 20 : 255
+              id.data[o + 3] = 230
+            }
+        }
     }
     ctx.putImageData(id, 0, 0)
-  }, [overlayMask, width, height])
+  }, [overlayMask, outlineMask, width, height])
+
+  const painting = props.maskTool === 'brush' || props.maskTool === 'erase'
+  const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null)
+  const down = useRef(false)
+  const toPhoto = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect()
+    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, rw: r.width, rh: r.height }
+  }
 
   // A native listener, so a laptop touchpad pinch zooms the photo instead of the window.
   const zoomGesture = useRef(props.onZoomGesture)
@@ -103,6 +161,7 @@ export function Viewer(props: Props) {
   }, [draft?.x, draft?.y])
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (painting) return
     const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect()
     const x = (e.clientX - r.left) / r.width
     const y = (e.clientY - r.top) / r.height
@@ -120,10 +179,45 @@ export function Viewer(props: Props) {
 
   return (
     <div className="viewer" ref={wrapRef}>
-      <div className="stage" style={{ width: box.w, height: box.h }} onClick={handleClick}>
+      <div
+        className={['stage', props.maskTool ? `mask-${props.maskTool}` : ''].join(' ')}
+        style={{ width: box.w, height: box.h }}
+        onClick={handleClick}
+        onPointerDown={(e) => {
+          if (!painting || e.button !== 0) return
+          const p = toPhoto(e)
+          down.current = true
+          ;(e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId)
+          props.onBrush?.('down', p.x, p.y)
+        }}
+        onPointerMove={(e) => {
+          if (!painting) return
+          const p = toPhoto(e)
+          setCursor({ x: p.x, y: p.y })
+          if (down.current) props.onBrush?.('move', p.x, p.y)
+        }}
+        onPointerUp={(e) => {
+          if (!painting || !down.current) return
+          down.current = false
+          const p = toPhoto(e)
+          props.onBrush?.('up', p.x, p.y)
+        }}
+        onPointerLeave={() => setCursor(null)}
+      >
         <canvas ref={canvasRef} width={width} height={height} className="photo-canvas" />
         {!showOriginal && props.genUrls.map((u) => <img key={u} src={u} className="gen-layer" alt="" draggable={false} />)}
         <canvas ref={overlayRef} width={width} height={height} className="overlay-canvas" />
+        {painting && cursor && (
+          <div
+            className={`brush-cursor ${props.maskTool}`}
+            style={{
+              left: `${cursor.x * 100}%`,
+              top: `${cursor.y * 100}%`,
+              width: `${((props.brushSize ?? 0.03) * 2 * Math.max(width, height) * box.w) / width}px`,
+              height: `${((props.brushSize ?? 0.03) * 2 * Math.max(width, height) * box.w) / width}px`
+            }}
+          />
+        )}
         {props.crop && !showOriginal && (
           <svg className="crop-shade" viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden>
             <path
@@ -172,8 +266,23 @@ export function Viewer(props: Props) {
                 onKeyDown={onKey}
                 rows={3}
               />
+              {!draft.masking && draft.masks && draft.masks.length > 1 && (
+                <div className="draft-select" title="The red area is what this edit will change. Step through the model's other guesses.">
+                  <span>Selection</span>
+                  <button className="ghost small" disabled={(draft.pick ?? 0) <= 0} onClick={() => props.onDraftPick?.((draft.pick ?? 0) - 1)}>
+                    Smaller
+                  </button>
+                  <button
+                    className="ghost small"
+                    disabled={(draft.pick ?? 0) >= draft.masks.length - 1}
+                    onClick={() => props.onDraftPick?.((draft.pick ?? 0) + 1)}
+                  >
+                    Bigger
+                  </button>
+                </div>
+              )}
               <div className="draft-actions">
-                <span className="hint">{draft.masking ? 'Selecting…' : 'Enter to apply'}</span>
+                <span className="hint">{draft.masking ? 'Selecting…' : draft.fallback ? 'No object found: soft circle' : 'Enter to apply'}</span>
                 <button className="ghost" onClick={props.onCancelDraft}>
                   Cancel
                 </button>

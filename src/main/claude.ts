@@ -8,7 +8,7 @@ import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
 import type { Geometry } from '../shared/geometry'
 import { FIX_CATEGORIES, normalizeFixes, type FixSuggestion } from '../shared/fixes'
-import { ADJUSTMENT_RANGES, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
+import { ADJUSTMENT_RANGES, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult, type SelectionSpec } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
 
@@ -35,7 +35,27 @@ const AdjustmentSchema = z.object({
   colorNoise: z.number().describe('-25..75, added to the default colour noise reduction. Usually 0.')
 })
 
+const SelectionSchema = z
+  .object({
+    kind: z
+      .enum(['clicked', 'object', 'people', 'background', 'zone'])
+      .describe(
+        'Which area a LOCAL edit (or a "remove") applies to. clicked = keep the region the click selected, as shown in the highlighted image (only when it already matches what the photographer means). object = the whole clicked thing, re-found with include/exclude points (use when the click only got part of it, e.g. just a shirt when they mean the person, or got too much). people = every person / main subject at include_points, whole bodies including hair. background = everything EXCEPT the people / subjects at include_points ("brighten the background", "darken behind her"). zone = one surface or zone of the scene, like the sky, water, grass or a wall, grown from the click and limited by box.'
+      ),
+    include_points: z
+      .array(z.array(z.number()))
+      .describe(
+        'Points [x, y] (fractions 0-1 of width/height). object: 1-4 extra points on parts of the thing the click missed. people / background: 5-10 points per person or subject spread over all of it (hair, face, torso, both arms, hands, legs, feet, anything held). Empty for clicked and zone.'
+      ),
+    exclude_points: z
+      .array(z.array(z.number()))
+      .describe('Points [x, y] on things that must NOT be selected (a nearby person, an object that got picked up by mistake). Usually empty.'),
+    box: z.array(z.number()).describe('For zone: [left, top, right, bottom] fractions around the whole zone (the full sky down to the horizon). Empty otherwise.')
+  })
+  .describe('The area the edit applies to. Ignored for scope "global" and for generative "paint" (which has its own target).')
+
 const ResultSchema = z.object({
+  selection: SelectionSchema,
   scope: z.enum(['local', 'global']).describe('local = only the selected region around the pin; global = whole photo'),
   adjustments: AdjustmentSchema.describe(
     'The FULL set of values for this pin (not a delta from the previous turn). Use 0 for anything that should not change.'
@@ -95,6 +115,9 @@ How to decide:
 - Make the change the photographer asked for clearly visible at a glance, while keeping it natural and professional. Match the strength of the words: "a touch" is small, "too dark" or "make it pop" is a clear move. Typical ranges: exposure 0.3-1.5 stops, other sliders 15-60. Combine sliders the way a retoucher would (e.g. brighter face = exposure + shadows + a little clarity).
 - Ranges: exposure -5..5; every other slider -100..100.
 - On follow-ups like "a bit less" or "more", return the full new values for this pin, adjusted from the previous values shown.
+- Selection (masking) for local edits and removals: look at the highlighted image of what the click selected and decide if it is really the area the photographer means. A click often catches only part of a thing (a shirt instead of the person, one cloud instead of the sky, one tree instead of the background). Then set "selection" to the area they mean: the whole person ("object" or "people"), everything behind the people ("background"), or the whole sky / water / lawn ("zone" with a box). If the click's region is right, use "clicked". The selection is computed with a segmentation model from your points, so place points ON the thing (well inside it, not on its edge).
+  - Photographer says the mask / selection is wrong ("it also brightened her face", "include the hair", "only the sky, not the trees"): fix the selection (exclude_points on what must stay out, include_points on what's missing), keep the same slider values.
+  - Edits about the sky, background or a surface must never spill onto people: when people are near, use "background" or "zone", not a bigger circle.
 - If the request adds, removes or replaces something, set needs_generative true and fill in "generative". The change becomes its own layer at full resolution and touches nothing outside its area.
   - Removing something (a distraction, a person, a spot): kind "remove". The click's selection is erased and filled from the surroundings.
   - Adding or replacing anything (an object, a sticker, a person, a plant, a different sky): kind "paint" with a detailed prompt. Everything must look like it was really photographed in this scene: a "sticker" is a real physical sticker on the surface, not flat clip-art.
@@ -396,6 +419,9 @@ export class ClaudeInterpreter {
 
     const context = [
       `Pin position: x=${(pin.x * 100).toFixed(1)}%, y=${(pin.y * 100).toFixed(1)}% from the top-left.`,
+      req.selectionCoverage !== undefined
+        ? `The current selection covers ${Math.round(req.selectionCoverage * 100)}% of the photo${pin.selection ? ` (made as: ${pin.selection.kind})` : ' (made from the click alone)'}.${pin.maskEdited ? ' The photographer has since corrected it by hand: use selection "clicked" unless this comment asks to change the selected area.' : ''}`
+        : '',
       `Current global sliders (already applied to the photo you see, along with any other pins; this pin's own previous values are not applied in the image): ${JSON.stringify(req.global)}`,
       pin.thread.length > 1 ? `Previous values for this pin (scope ${pin.scope}): ${JSON.stringify(pin.adjustments)}` : '',
       pin.gen
@@ -413,7 +439,7 @@ export class ClaudeInterpreter {
     ]
     if (req.maskOverlayJpeg) {
       content.push(
-        { type: 'text', text: 'The region the click selected (highlighted, everything else dimmed):' },
+        { type: 'text', text: 'The current selection for this pin (highlighted, everything else dimmed):' },
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64(req.maskOverlayJpeg) } }
       )
     }
@@ -444,7 +470,18 @@ export class ClaudeInterpreter {
     for (const k of Object.keys(adjustments) as Array<keyof typeof ADJUSTMENT_RANGES>) {
       if (!adjustments[k]) delete adjustments[k]
     }
+    const pts = (a: number[][] | undefined, max: number): Array<[number, number]> =>
+      (a ?? [])
+        .filter((p) => p.length === 2 && p.every((v) => Number.isFinite(v)))
+        .map((p) => [Math.min(1, Math.max(0, p[0])), Math.min(1, Math.max(0, p[1]))] as [number, number])
+        .slice(0, max)
+    const sel = parsed.selection
+    const selection: SelectionSpec | undefined =
+      sel && sel.kind !== 'clicked'
+        ? { kind: sel.kind, include: pts(sel.include_points, 40), exclude: pts(sel.exclude_points, 20), box: validBox(sel.box) }
+        : undefined
     return {
+      selection: selection && (selection.kind === 'zone' || selection.kind === 'object' || selection.include.length) ? selection : undefined,
       scope: parsed.scope,
       adjustments,
       explanation: parsed.explanation,

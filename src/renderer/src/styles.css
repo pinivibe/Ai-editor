@@ -450,3 +450,15 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .copy-undo:hover:not(:disabled) { background: rgba(255,255,255,0.1); }
 .toast.with-action { display: flex; align-items: center; gap: 14px; }
 .toast.with-action button { flex: none; }
+/* Selection (mask) editing */
+.stage.mask-add, .stage.mask-subtract { cursor: copy; }
+.stage.mask-subtract { cursor: not-allowed; }
+.stage.mask-brush, .stage.mask-erase { cursor: none; touch-action: none; }
+.brush-cursor { position: absolute; transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none; border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,0.6), inset 0 0 0 1px rgba(0,0,0,0.6); }
+.brush-cursor.erase { border-style: dashed; }
+.draft-select { display: flex; gap: 6px; align-items: center; margin-top: 6px; font-size: 11px; color: var(--muted); }
+.draft-select span { flex: 1; }
+.mask-tools { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 8px; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; }
+.mask-tools .row { flex-wrap: wrap; gap: 4px; }
+.mask-tools .mask-note { font-size: 11px; color: var(--muted); }
+.mask-tools button.active { background: rgba(255, 90, 110, 0.25); border-color: rgba(255, 90, 110, 0.7); }

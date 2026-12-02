@@ -1,6 +1,9 @@
 import { useState, type KeyboardEvent } from 'react'
 import type { AdjustmentKey, PointEdit } from '@shared/types'
 import { Sliders } from './Sliders'
+import type { MaskTool } from './Viewer'
+
+export type MaskOp = 'invert' | 'expand' | 'contract' | 'refine'
 
 interface Props {
   pin: PointEdit
@@ -13,11 +16,35 @@ interface Props {
   showMask: boolean
   onToggleMask: () => void
   onRegenerate: () => void
+  maskTool: MaskTool | null
+  onMaskTool: (t: MaskTool | null) => void
+  brushSize: number
+  onBrushSize: (v: number) => void
+  autoMask: boolean
+  onAutoMask: (v: boolean) => void
+  onMaskOp: (op: MaskOp) => void
+  maskBusy: boolean
+}
+
+const TOOL_HELP: Record<MaskTool, string> = {
+  add: 'Click on anything to add it to the selection.',
+  subtract: 'Click on anything to take it out of the selection.',
+  brush: 'Paint over the photo to add to the selection.',
+  erase: 'Paint over the photo to remove from the selection.'
 }
 
 const GEN_LABEL = { remove: 'Removed by the image AI', paint: 'Painted by the image AI' } as const
 
-export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, onClose, showMask, onToggleMask, onRegenerate }: Props) {
+export function PinPanel(props: Props) {
+  const { pin, index, onReply, onAdjust, onUpdate, onDelete, onClose, showMask, onToggleMask, onRegenerate } = props
+  const { maskTool, onMaskTool, maskBusy } = props
+  // The selection can be edited for tonal edits and removals (paint edits have their own area).
+  const canEditMask = pin.scope === 'local' && (!pin.gen || pin.gen.kind === 'remove')
+  const tool = (t: MaskTool, label: string, title: string) => (
+    <button className={maskTool === t ? 'ghost small active' : 'ghost small'} title={title} onClick={() => onMaskTool(maskTool === t ? null : t)}>
+      {label}
+    </button>
+  )
   const [text, setText] = useState('')
   const send = () => {
     if (!text.trim() || pin.status === 'thinking' || pin.gen?.status === 'working') return
@@ -100,6 +127,55 @@ export function PinPanel({ pin, index, onReply, onAdjust, onUpdate, onDelete, on
             </button>
           )}
         </div>
+        {canEditMask && (
+          <div className="mask-tools">
+            <div className="row">
+              <span className="section-title" style={{ margin: 0, flex: 1 }}>
+                Selection
+              </span>
+              {maskBusy && <span className="spinner" />}
+            </div>
+            <div className="row">
+              {tool('add', '+ Add', 'Click something on the photo to add it to the selection')}
+              {tool('subtract', '− Subtract', 'Click something on the photo to take it out of the selection')}
+              {tool('brush', 'Brush', 'Paint the selection on by hand')}
+              {tool('erase', 'Erase', 'Paint the selection away by hand')}
+            </div>
+            <div className="row">
+              <button className="ghost small" disabled={maskBusy} onClick={() => props.onMaskOp('expand')} title="Grow the selection a little all round">
+                Expand
+              </button>
+              <button className="ghost small" disabled={maskBusy} onClick={() => props.onMaskOp('contract')} title="Shrink the selection a little all round">
+                Contract
+              </button>
+              <button className="ghost small" disabled={maskBusy} onClick={() => props.onMaskOp('invert')} title="Select everything that isn't selected now">
+                Invert
+              </button>
+              <button className="ghost small" disabled={maskBusy} onClick={() => props.onMaskOp('refine')} title="Snap the edge to the photo's edges (hair, branches)">
+                Refine edge
+              </button>
+            </div>
+            {(maskTool === 'brush' || maskTool === 'erase') && (
+              <>
+                <label className="slider-row">
+                  <span className="slider-label">Size</span>
+                  <input type="range" min={0.004} max={0.12} step={0.001} value={props.brushSize} onChange={(e) => props.onBrushSize(Number(e.target.value))} />
+                  <span className="slider-value">{Math.round(props.brushSize * 1000) / 10}%</span>
+                </label>
+                <label className="check" title="Only paint over colours like the one under the brush centre, so the brush stops at edges">
+                  <input type="checkbox" checked={props.autoMask} onChange={(e) => props.onAutoMask(e.target.checked)} />
+                  Auto mask (stop at edges)
+                </label>
+              </>
+            )}
+            {maskTool && <div className="mask-note">{TOOL_HELP[maskTool]} Esc when done.</div>}
+            {!maskTool && (
+              <div className="mask-note">
+                Wrong area? Fix it here, or just say so below (“include her hair”, “not the trees”).
+              </div>
+            )}
+          </div>
+        )}
         {pin.scope === 'local' && (
           <label className="slider-row">
             <span className="slider-label" title="How far the edit fades out into the area around it">Blend</span>
