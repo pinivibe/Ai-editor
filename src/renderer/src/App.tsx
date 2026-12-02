@@ -22,6 +22,7 @@ import { renderRegion } from './detail'
 import { analyzeImage, blurryFlags, burstBatches, groupBursts, type PhotoStats } from './cullAnalysis'
 import { HEAL_BAKED, RETOUCH_LABEL, RETOUCH_NOTE, RETOUCH_PRESET, discMask, healSpot, maskSum, smoothSkin, multiplyMasks, skinWeight, teethWeight, type RetouchTool } from './retouch'
 import { PinPanel } from './components/PinPanel'
+import { FixesPanel, type FixesState } from './components/FixesPanel'
 import { Sliders } from './components/Sliders'
 import { SettingsDialog } from './components/SettingsDialog'
 import { CropDialog } from './components/CropDialog'
@@ -1507,6 +1508,207 @@ export default function App() {
     }))
   }
 
+  // ---------- suggested fixes (Claude Sonnet) ----------
+  // Claude lists what it would fix; the photographer unticks what they don't want and applies
+  // the rest in one click. Each fix becomes its own edit: a whole-photo pin, a pin at a spot
+  // (run exactly like a typed comment, so removals keep every person untouched), or the crop.
+  const [fixesByPath, setFixesByPath] = useState<Record<string, FixesState>>({})
+  const [fixesBusy, setFixesBusy] = useState<string | null>(null)
+  const [fixesApplying, setFixesApplying] = useState<string | null>(null)
+  const setFixes = (path: string, fn: (s: FixesState) => FixesState) =>
+    setFixesByPath((m) => (m[path] ? { ...m, [path]: fn(m[path]) } : m))
+  const suggestFixes = async () => {
+    if (!loaded || fixesBusy) return
+    if (!settings?.hasApiKey) {
+      flash('Add your Anthropic API key in Settings to get suggested fixes.')
+      return
+    }
+    const path = loaded.path
+    setFixesBusy(path)
+    try {
+      // Claude sees the photo as it looks now, so it doesn't suggest what's already done.
+      const W = loaded.canvas.width
+      const H = loaded.canvas.height
+      const e = editsByPath.current.get(path)
+      const pixels = new Uint8ClampedArray(loaded.base.data)
+      if (e) {
+        const layers: PreviewLayer[] = [{ adjustments: e.global }]
+        const raw = masksByPath.current.get(path)
+        for (const p of e.points) {
+          if (!p.enabled) continue
+          if (p.scope === 'global') layers.push({ adjustments: p.adjustments })
+          else {
+            const m = raw?.get(p.id)
+            if (m) layers.push({ adjustments: p.adjustments, mask: blendMask(m, W, H, p.feather) })
+          }
+        }
+        renderPreview(pixels, layers)
+      }
+      const c = document.createElement('canvas')
+      c.width = W
+      c.height = H
+      const g2 = c.getContext('2d')!
+      g2.putImageData(new ImageData(pixels, W, H), 0, 0)
+      // Removals, retouching and other painted patches are layers of their own: lay them on too.
+      for (const p of e?.points ?? []) {
+        const f = p.enabled && p.gen?.status === 'ready' ? p.gen.file : undefined
+        const url = f ? lookedGen[f] ?? genUrls[f] ?? (await api.genUrl(path, f)) : null
+        if (url) g2.drawImage(await loadImage(url), 0, 0, W, H)
+      }
+      // An existing crop: dim what's outside it, and tell Claude, so it judges the finished frame.
+      const geo = e?.geometry && !isIdentity(e.geometry) ? e.geometry : undefined
+      if (geo) {
+        const pts = cropCorners(W, H, geo).map(([u, v]) => [u * W, v * H] as [number, number])
+        g2.save()
+        g2.beginPath()
+        g2.rect(0, 0, W, H)
+        g2.moveTo(pts[0][0], pts[0][1])
+        for (const [x, y] of pts.slice(1)) g2.lineTo(x, y)
+        g2.closePath()
+        g2.fillStyle = 'rgba(0,0,0,0.75)'
+        g2.fill('evenodd')
+        g2.restore()
+      }
+      const fixes = await api.suggestFixes(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), path, geo)
+      setFixesByPath((m) => ({ ...m, [path]: { fixes, checked: fixes.map((f) => f.id), applied: {} } }))
+      setSideTab('edits')
+      setSelectedId(null)
+    } catch (err) {
+      flash(String(err).replace(/^Error: (Error invoking remote method '[\w-]+': )?(Error: )?/, ''))
+    } finally {
+      setFixesBusy(null)
+    }
+  }
+  const applyFixes = async () => {
+    if (!loaded || fixesApplying) return
+    const path = loaded.path
+    const e0 = editsByPath.current.get(path)
+    const state = e0 ? liveFixes(path, e0) : null
+    if (!state) return
+    // Undo or a deleted pin can take fixes back out; forget those so they can be applied again.
+    setFixes(path, (s) => ({ ...s, applied: state.applied }))
+    const chosen = state.fixes.filter((f) => state.checked.includes(f.id) && !state.applied[f.id])
+    if (!chosen.length) return
+    setFixesApplying(path)
+    // Ctrl+Z while spots are still being selected cancels the rest of the batch.
+    const epoch = epochOf(path)
+    setShowOriginal(false)
+    bumpQuality()
+    const applied: Record<string, string> = {}
+    try {
+      // Whole-photo fixes and the crop are instant: one change, so one Ctrl+Z.
+      const wholePins: PointEdit[] = []
+      let geometry: PhotoEdits['geometry']
+      for (const f of chosen) {
+        if (f.apply === 'whole-photo' && f.adjustments) {
+          const id = uid()
+          wholePins.push({
+            id,
+            x: f.x,
+            y: f.y,
+            scope: 'global',
+            thread: [
+              { role: 'user', text: f.title, at: now() },
+              { role: 'assistant', text: f.why || 'Applied.', at: now() }
+            ],
+            adjustments: { ...f.adjustments },
+            feather: DEFAULT_BLEND,
+            enabled: true,
+            status: 'applied',
+            suggested: true
+          })
+          applied[f.id] = id
+        } else if (f.apply === 'crop' && f.geometry) {
+          geometry = f.geometry
+          applied[f.id] = 'crop'
+        }
+      }
+      if (wholePins.length || geometry) {
+        const cropBefore = geometry ? editsByPath.current.get(path)?.geometry : undefined
+        mutate(path, (e) => ({ ...e, points: [...e.points, ...wholePins], geometry: geometry ?? e.geometry }))
+        setFixes(path, (s) => ({ ...s, applied: { ...s.applied, ...applied }, cropBefore: geometry ? cropBefore : s.cropBefore }))
+      }
+      // Fixes at a spot: select what's there, then run it like a typed comment.
+      const areaFixes = chosen.filter((f) => f.apply === 'area' && f.instruction)
+      const started: string[] = []
+      for (const f of areaFixes) {
+        if (currentPath.current !== path || loadedRef.current?.path !== path) break
+        const canvas = loadedRef.current.canvas
+        const mask = await segmentAt(path, canvas, f.x, f.y)
+          .then((m) => {
+            let sum = 0
+            for (let i = 0; i < m.length; i += 7) sum += m[i]
+            return sum < 3 ? null : m
+          })
+          .catch(() => null)
+        if (epochOf(path) !== epoch || currentPath.current !== path) break
+        const fallback = !mask
+        const sel = mask ?? radialMask(canvas.width, canvas.height, f.x, f.y)
+        const id = uid()
+        masksByPath.current.get(path)?.set(id, sel)
+        const pin: PointEdit = {
+          id,
+          x: f.x,
+          y: f.y,
+          scope: 'local',
+          thread: [{ role: 'user', text: f.instruction!, at: now() }],
+          adjustments: {},
+          maskPng: maskToPng(sel, canvas.width, canvas.height),
+          feather: fallback ? DEFAULT_BLEND * 1.25 : DEFAULT_BLEND,
+          enabled: true,
+          status: 'thinking',
+          suggested: true
+        }
+        mutate(path, (e) => ({ ...e, points: [...e.points, pin] }))
+        setFixes(path, (s) => ({ ...s, applied: { ...s.applied, [f.id]: id } }))
+        started.push(id)
+      }
+      if (started.length) setMaskVersion((v) => v + 1)
+      if (epochOf(path) !== epoch) {
+        // Undone: run only the spot fixes that are still on the photo.
+        const still = new Set(editsByPath.current.get(path)?.points.map((p) => p.id))
+        for (const id of started) if (still.has(id)) runInterpret(path, id)
+        return
+      }
+      if (started.length < areaFixes.length) flash('You moved to another photo, so some fixes weren’t applied. Open it again and press Apply.')
+      // Each runs on its own; the edits list shows its progress, and a failure stays on its pin.
+      for (const id of started) runInterpret(path, id)
+    } catch (err) {
+      flash(String(err).replace(/^Error: /, ''))
+    } finally {
+      setFixesApplying(null)
+    }
+  }
+  /** The fixes as they stand now: a fix counts as applied only while its edit is still there. */
+  const liveFixes = (path: string, e: PhotoEdits): FixesState | null => {
+    const s = fixesByPath[path]
+    if (!s) return null
+    const applied: Record<string, string> = {}
+    for (const [fixId, target] of Object.entries(s.applied)) {
+      const fix = s.fixes.find((f) => f.id === fixId)
+      const live =
+        target === 'crop' ? JSON.stringify(e.geometry ?? null) === JSON.stringify(fix?.geometry ?? null) : e.points.some((p) => p.id === target)
+      if (live) applied[fixId] = target
+    }
+    return { ...s, applied }
+  }
+  const removeFix = (fixId: string) => {
+    if (!loaded) return
+    const path = loaded.path
+    const state = fixesByPath[path]
+    const target = state?.applied[fixId]
+    if (!target) return
+    if (target === 'crop') mutate(path, (e) => ({ ...e, geometry: state.cropBefore }))
+    else {
+      mutate(path, (e) => ({ ...e, points: e.points.filter((p) => p.id !== target) }))
+      masksByPath.current.get(path)?.delete(target)
+      setSelectedId((id) => (id === target ? null : id))
+    }
+    // The applied marker stays: whether a fix counts as applied is read from the edits
+    // (see liveFixes), so Ctrl+Z after Remove shows it as applied again.
+    setFixes(path, (s) => ({ ...s, checked: s.checked.filter((id) => id !== fixId) }))
+  }
+
   // What's in progress on this photo, shown on the photo so a change never seems to do nothing.
   const [slowPreview, setSlowPreview] = useState(false)
   useEffect(() => {
@@ -1523,6 +1725,8 @@ export default function App() {
     if (pts.some((p) => p.status === 'thinking')) return 'Claude is working on your comment…'
     if (autoBusy) return 'Colour correcting…'
     if (suggestBusy) return 'Finding a look…'
+    if (fixesBusy && fixesBusy === loaded?.path) return 'Claude is reviewing this photo…'
+    if (fixesApplying && fixesApplying === loaded?.path) return 'Applying the fixes…'
     return null
   })()
 
@@ -1975,6 +2179,17 @@ export default function App() {
               />
             ) : (
               <div className="global-panel">
+                <FixesPanel
+                  state={liveFixes(loaded.path, edits)}
+                  busy={fixesBusy === loaded.path}
+                  applying={fixesApplying === loaded.path}
+                  onSuggest={suggestFixes}
+                  onToggle={(id) =>
+                    setFixes(loaded.path, (s) => ({ ...s, checked: s.checked.includes(id) ? s.checked.filter((x) => x !== id) : [...s.checked, id] }))
+                  }
+                  onApply={applyFixes}
+                  onRemove={removeFix}
+                />
                 {edits.points.length ? (
                   <div className="pin-list">
                     {edits.points.map((p, i) => (
@@ -1983,6 +2198,7 @@ export default function App() {
                           <span className="pin-badge">{i + 1}</span>
                           <span className="pin-list-text">{p.thread[0]?.text}</span>
                           {p.gen && <span className="pin-kind">AI</span>}
+                          {p.suggested && !p.gen && <span className="pin-kind" title="Added by Suggest fixes">Fix</span>}
                           {(p.status === 'thinking' || p.gen?.status === 'working') && <span className="muted">…</span>}
                         </button>
                         <button

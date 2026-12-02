@@ -9,6 +9,7 @@ import type { Adjustments, CullMark, ExportRequest, InterpretRequest, PaintReque
 import { SUPPORTED_EXTENSIONS } from '../shared/types'
 import { ClaudeInterpreter, type CullInput } from './claude'
 import { recordUsage, usageSummary } from './usage'
+import type { Geometry } from '../shared/geometry'
 import { claudeCost } from '../shared/usage'
 import { realPath, stateStem } from '../shared/photoKey'
 import { listProjects, locateProject, projectForFolder, removeProject, updateProject } from './projects'
@@ -281,6 +282,16 @@ function registerIpc(): void {
     fake
       ? { picks: templates.slice(0, 1).map((t) => ({ templateId: t.id, reason: 'Test pick.' })), custom: { name: 'Test glow', adjustments: { exposure: 0.2, vibrance: 15 }, explanation: 'Test look.' } }
       : interpreter.suggestLook(previewJpeg, templates, photoPath)
+  )
+  ipcMain.handle('suggest-fixes', (_e, previewJpeg: string, photoPath?: string, geometry?: Geometry) =>
+    fake
+      ? [
+          { id: 'fix-a', category: 'colour', title: 'Warm up the white balance', why: 'Test: a slight blue cast.', apply: 'whole-photo', x: 0.5, y: 0.5, adjustments: { temperature: 12 } },
+          { id: 'fix-b', category: 'light', title: 'Open the shadows', why: 'Test: the shadows are heavy.', apply: 'whole-photo', x: 0.3, y: 0.7, adjustments: { shadows: 25 } },
+          { id: 'fix-c', category: 'remove', title: 'Remove the spot', why: 'Test: a distracting spot.', apply: 'area', x: 0.7, y: 0.3, instruction: 'remove this spot' },
+          { id: 'fix-d', category: 'crop', title: 'Straighten the horizon', why: 'Test: tilted 1°.', apply: 'crop', x: 0.5, y: 0.5, geometry: { angle: 1, crop: { left: 0, top: 0, right: 1, bottom: 1 } } }
+        ]
+      : interpreter.suggestFixes(previewJpeg, photoPath, geometry)
   )
   ipcMain.handle('create-virtual-copy', async (_e, key: string, edits: PhotoEdits) => {
     // Generated layers are copied too, so later edits to either version never delete the other's.
