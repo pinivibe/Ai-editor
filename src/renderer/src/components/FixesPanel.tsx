@@ -1,4 +1,5 @@
 import { FIX_CATEGORY_LABEL, type FixSuggestion } from '@shared/fixes'
+import type { Geometry } from '@shared/geometry'
 
 export interface FixesState {
   fixes: FixSuggestion[]
@@ -6,6 +7,8 @@ export interface FixesState {
   checked: string[]
   /** Applied fixes: fix id -> the pin id it became, or "crop". */
   applied: Record<string, string>
+  /** The crop from before a suggested crop was applied, so removing it puts that back. */
+  cropBefore?: Geometry
 }
 
 interface Props {

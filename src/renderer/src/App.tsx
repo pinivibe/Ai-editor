@@ -1564,7 +1564,14 @@ export default function App() {
       const c = document.createElement('canvas')
       c.width = W
       c.height = H
-      c.getContext('2d')!.putImageData(new ImageData(pixels, W, H), 0, 0)
+      const g2 = c.getContext('2d')!
+      g2.putImageData(new ImageData(pixels, W, H), 0, 0)
+      // Removals, retouching and other painted patches are layers of their own: lay them on too.
+      for (const p of e?.points ?? []) {
+        const f = p.enabled && p.gen?.status === 'ready' ? p.gen.file : undefined
+        const url = f ? lookedGen[f] ?? genUrls[f] ?? (await api.genUrl(path, f)) : null
+        if (url) g2.drawImage(await loadImage(url), 0, 0, W, H)
+      }
       const fixes = await api.suggestFixes(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), path)
       setFixesByPath((m) => ({ ...m, [path]: { fixes, checked: fixes.map((f) => f.id), applied: {} } }))
       setSideTab('edits')
@@ -1578,8 +1585,11 @@ export default function App() {
   const applyFixes = async () => {
     if (!loaded || fixesApplying) return
     const path = loaded.path
-    const state = fixesByPath[path]
+    const e0 = editsByPath.current.get(path)
+    const state = e0 ? liveFixes(path, e0) : null
     if (!state) return
+    // Undo or a deleted pin can take fixes back out; forget those so they can be applied again.
+    setFixes(path, (s) => ({ ...s, applied: state.applied }))
     const chosen = state.fixes.filter((f) => state.checked.includes(f.id) && !state.applied[f.id])
     if (!chosen.length) return
     setFixesApplying(path)
@@ -1615,8 +1625,9 @@ export default function App() {
         }
       }
       if (wholePins.length || geometry) {
+        const cropBefore = geometry ? editsByPath.current.get(path)?.geometry : undefined
         mutate(path, (e) => ({ ...e, points: [...e.points, ...wholePins], geometry: geometry ?? e.geometry }))
-        setFixes(path, (s) => ({ ...s, applied: { ...s.applied, ...applied } }))
+        setFixes(path, (s) => ({ ...s, applied: { ...s.applied, ...applied }, cropBefore: geometry ? cropBefore : s.cropBefore }))
       }
       // Fixes at a spot: select what's there, then run it like a typed comment.
       const areaFixes = chosen.filter((f) => f.apply === 'area' && f.instruction)
@@ -1662,22 +1673,34 @@ export default function App() {
       setFixesApplying(null)
     }
   }
+  /** The fixes as they stand now: a fix counts as applied only while its edit is still there. */
+  const liveFixes = (path: string, e: PhotoEdits): FixesState | null => {
+    const s = fixesByPath[path]
+    if (!s) return null
+    const applied: Record<string, string> = {}
+    for (const [fixId, target] of Object.entries(s.applied)) {
+      const fix = s.fixes.find((f) => f.id === fixId)
+      const live =
+        target === 'crop' ? JSON.stringify(e.geometry ?? null) === JSON.stringify(fix?.geometry ?? null) : e.points.some((p) => p.id === target)
+      if (live) applied[fixId] = target
+    }
+    return { ...s, applied }
+  }
   const removeFix = (fixId: string) => {
     if (!loaded) return
     const path = loaded.path
-    const target = fixesByPath[path]?.applied[fixId]
+    const state = fixesByPath[path]
+    const target = state?.applied[fixId]
     if (!target) return
-    if (target === 'crop') mutate(path, (e) => ({ ...e, geometry: undefined }))
+    if (target === 'crop') mutate(path, (e) => ({ ...e, geometry: state.cropBefore }))
     else {
       mutate(path, (e) => ({ ...e, points: e.points.filter((p) => p.id !== target) }))
       masksByPath.current.get(path)?.delete(target)
       setSelectedId((id) => (id === target ? null : id))
     }
-    setFixes(path, (s) => {
-      const applied = { ...s.applied }
-      delete applied[fixId]
-      return { ...s, applied, checked: s.checked.filter((id) => id !== fixId) }
-    })
+    // The applied marker stays: whether a fix counts as applied is read from the edits
+    // (see liveFixes), so Ctrl+Z after Remove shows it as applied again.
+    setFixes(path, (s) => ({ ...s, checked: s.checked.filter((id) => id !== fixId) }))
   }
 
   // What's in progress on this photo, shown on the photo so a change never seems to do nothing.
@@ -2151,7 +2174,7 @@ export default function App() {
             ) : (
               <div className="global-panel">
                 <FixesPanel
-                  state={fixesByPath[loaded.path] ?? null}
+                  state={liveFixes(loaded.path, edits)}
                   busy={fixesBusy === loaded.path}
                   applying={fixesApplying === loaded.path}
                   onSuggest={suggestFixes}
