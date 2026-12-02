@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import { CULL_ISSUE_LABEL, type CullFlag, type PhotoEntry } from '@shared/types'
 import { api, type ExportStatus } from '../api'
+import { busyTitle, type AiBusy } from '../aiJobs'
 
 export type CullFilter = 'all' | 'picks' | 'best' | 'issues' | 'rejected' | 'unflagged' | 'unrated' | '1' | '2' | '3' | '4' | '5'
 
@@ -56,6 +57,10 @@ interface Props {
   onFilter: (f: CullFilter) => void
   cullBusy: string | null
   onAiCull: () => void
+  /** AI jobs still running, by photo. */
+  aiBusy: AiBusy
+  /** Photos with AI results that arrived while another photo was open. */
+  aiFresh: Set<string>
 }
 
 function Thumb({ photo }: { photo: PhotoEntry }) {
@@ -91,7 +96,7 @@ const STATUS_LABEL: Record<ExportStatus['state'], string> = {
   error: 'Export failed'
 }
 
-export function Filmstrip({ photos, visible, index, selected, onSelect, onStars, onFlag, onRemoveCopy, exportStatus, filter, onFilter, cullBusy, onAiCull }: Props) {
+export function Filmstrip({ photos, visible, index, selected, onSelect, onStars, onFlag, onRemoveCopy, exportStatus, filter, onFilter, cullBusy, onAiCull, aiBusy, aiFresh }: Props) {
   const activeRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: 'nearest' })
@@ -120,6 +125,7 @@ export function Filmstrip({ photos, visible, index, selected, onSelect, onStars,
         {visible.map((i) => {
           const p = photos[i]
           const st = exportStatus[p.path]
+          const jobs = aiBusy[p.path]
           const cls = ['thumb', i === index ? 'active' : '', selected.has(p.path) && i !== index ? 'selected' : '', p.flag === 'reject' ? 'rejected' : '']
             .filter(Boolean)
             .join(' ')
@@ -134,6 +140,15 @@ export function Filmstrip({ photos, visible, index, selected, onSelect, onStars,
               title={p.cullReason ? `${p.name}\nAI: ${p.cullReason}` : p.name}
             >
               <Thumb photo={p} />
+              {jobs ? (
+                <span className="ai-badge busy" title={busyTitle(jobs)}>
+                  <span className="spinner" /> AI{jobs.length > 1 ? ` ×${jobs.length}` : ''}
+                </span>
+              ) : aiFresh.has(p.path) ? (
+                <span className="ai-badge fresh" title="AI edits finished here while you were on another photo">
+                  New
+                </span>
+              ) : null}
               <div className="thumb-meta">
                 <span className="thumb-name">{p.name}</span>
                 {p.isRaw && <span className="badge">RAW</span>}
