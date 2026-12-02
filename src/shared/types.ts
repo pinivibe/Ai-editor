@@ -126,6 +126,8 @@ export interface PointEdit {
   error?: string
   /** Adding or removing something (see GenerativeRequest). Stored as its own full-res layer. */
   gen?: GenerativeEdit
+  /** Created by "Suggest fixes". */
+  suggested?: boolean
 }
 
 /**

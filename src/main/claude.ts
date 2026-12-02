@@ -6,6 +6,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
+import { FIX_CATEGORIES, normalizeFixes, type FixSuggestion } from '../shared/fixes'
 import { ADJUSTMENT_RANGES, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
 
 export const DEFAULT_MODEL = 'claude-opus-5-5'
@@ -182,7 +183,46 @@ const CullSchema = z.object({
   )
 })
 
-export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
+const FIXES_SYSTEM = `You are a senior photo editor and retoucher reviewing one photo for a working photographer (families, portraits, events). List what you would fix to make it a finished, professional image, the way a top Lightroom / Photoshop editor would, best first.
+
+Look at everything:
+- Colour: white balance casts, skin tones, muddy or neon colour.
+- Light: exposure, blown highlights, blocked shadows, flat or harsh contrast, haze.
+- Crop: a crooked horizon or verticals, a distracting edge, weak framing.
+- Retouch: tonal retouching of the subject (brighten the eyes, lift the face out of shadow, soften harsh light on skin, even out redness).
+- Remove: distractions (litter, a sign, a pole growing out of a head, a bright spot, sensor dust, a stray object at the edge, a stranger in the background).
+- Detail: sharpening, noise in dark or high-ISO areas.
+
+How each item is applied (field "apply"):
+- "whole-photo": slider values for the whole photo in "adjustments" (Lightroom units: exposure -5..5 stops, everything else -100..100; 0 = no change). Each whole-photo item is its own separate edit stacked on the others, so give only the sliders for THAT item (white balance item: temperature/tint; shadows item: shadows/blacks...). Never repeat the same slider in two items.
+- "area": a fix for one spot or thing. "point" is [x, y] (fractions 0-1 from the top-left) placed squarely ON that thing, and "instruction" is the short comment the photographer would type after clicking there, e.g. "brighten her eyes a little", "remove this bottle", "darken this bright patch of sky". Another AI carries it out on exactly what the click selects.
+- "crop": "crop" holds angle (degrees, positive = clockwise, usually within ±5) and the crop as left/top/right/bottom fractions (0-1) of the straightened photo. At most one crop item. Only suggest it when the photo clearly needs it.
+
+Rules:
+- Only real problems you can see. Natural and professional: no HDR look, no creative grade (that is a separate feature).
+- People are never changed: never suggest adding, removing or reshaping anything on the main subjects (faces, bodies, expressions, hair, clothing). Retouching on people is light and colour only. Removing a whole person is only for a stranger clearly in the background, never someone who is part of the photo.
+- Removals are only for things that are clearly distracting and small enough to fill believably.
+- Usually 3-8 items, fewer when the photo is already good (an empty list is fine for a finished photo).
+- "title": a few plain words ("Warm up the white balance", "Remove the bottle on the table"). "why": one short sentence on what you see.
+- "point" is required for every item; for whole-photo and crop items put it where the problem shows most.
+- Fill unused fields with neutral values: adjustments all 0 when not whole-photo, instruction "" when not area, crop null when not crop.`
+
+const FixSchema = z.object({
+  fixes: z.array(
+    z.object({
+      category: z.enum(FIX_CATEGORIES),
+      title: z.string(),
+      why: z.string(),
+      apply: z.enum(['whole-photo', 'area', 'crop']),
+      point: z.array(z.number()).describe('[x, y], fractions 0-1 from the top-left'),
+      adjustments: AdjustmentSchema,
+      instruction: z.string(),
+      crop: z.object({ angle: z.number(), left: z.number(), top: z.number(), right: z.number(), bottom: z.number() }).nullable()
+    })
+  )
+})
+
+export type UsageHook = (kind: 'comment' | 'auto-colour' | 'preset' | 'culling' | 'fixes', model: string, usage: Anthropic.Beta.BetaUsage, photoPath?: string) => void
 
 export class ClaudeInterpreter {
   private client: Anthropic | null = null
@@ -238,6 +278,36 @@ export class ClaudeInterpreter {
       picks: parsed.picks.filter((p) => ids.has(p.template_id)).slice(0, 3).map((p) => ({ templateId: p.template_id, reason: p.reason })),
       custom: { name: parsed.custom.name, adjustments: clampAdjustments(parsed.custom.adjustments), explanation: parsed.custom.explanation }
     }
+  }
+
+  /** What should be fixed in this photo: colour, light, crop, retouching, distractions to remove (Sonnet). */
+  async suggestFixes(previewJpeg: string, photoPath?: string): Promise<FixSuggestion[]> {
+    const client = this.ensureClient()
+    const response = await client.beta.messages.parse({
+      model: SONNET_MODEL,
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'medium', format: zodOutputFormat(FixSchema) },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: FIXES_SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'The photo as it looks now (any edits already made are applied):' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
+            { type: 'text', text: 'What should be fixed? List the fixes, best first.' }
+          ]
+        }
+      ]
+    })
+    this.onUsage('fixes', response.model ?? SONNET_MODEL, response.usage, photoPath)
+    if (response.stop_reason === 'refusal') throw new Error('Claude declined to review this photo.')
+    const parsed = response.parsed_output
+    if (!parsed) throw new Error('Claude returned an answer the editor could not read. Please try again.')
+    let n = 0
+    return normalizeFixes(parsed.fixes, () => `fix-${Date.now().toString(36)}-${n++}`)
   }
 
   /** Rates a batch of photos (small previews, same order as given) with stars, a flag and a short reason (Sonnet). */

@@ -382,3 +382,13 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .cull-chips .chip { font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 999px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.7); }
 .cull-chips .chip.burst.best { background: rgba(111,209,138,0.18); color: #8fe0a6; }
 .cull-chips .chip.issue { background: rgba(255,122,112,0.16); color: #ff9a90; }
+
+/* Suggested fixes */
+.fixes-box .suggest-list { margin-top: 4px; }
+.fix-item { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; }
+.fix-item input[type='checkbox'] { margin-top: 2px; }
+.fix-item .fix-text { flex: 1; min-width: 0; }
+.fix-item .muted { font-size: 11px; margin-top: 2px; }
+.fix-item.done .fix-text { opacity: 0.7; }
+.fix-check { width: 13px; text-align: center; color: var(--accent, #0a84ff); }
+.fix-apply { width: 100%; margin-top: 10px; }
