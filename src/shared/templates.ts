@@ -3,7 +3,7 @@
 // (an AI Photo Editor template file or a Lightroom / Camera Raw .xmp preset).
 
 import { ADJUSTMENT_KEYS, ADJUSTMENT_RANGES, clampAdjustments, type Adjustments } from './types'
-import { COLOR_CRS, effectiveGlobal, parseCrs } from './xmp'
+import { COLOR_CRS, GRADE_ZONES, effectiveGlobal, gradeFromVector, gradeVector, parseCrs } from './xmp'
 
 export interface StyleTemplate {
   id: string
@@ -57,11 +57,24 @@ export function applyTemplate(
   const out = { ...edits.global }
   const unreachable: Array<keyof Adjustments> = []
   for (const k of Object.keys(target) as Array<keyof Adjustments>) {
+    // Grading wheels are handled below as vectors.
+    if (GRADE_ZONES.some(([h, sat]) => h === k || sat === k)) continue
     const fromPins = (effective[k] ?? 0) - (edits.global[k] ?? 0)
     out[k] = (target[k] ?? 0) - fromPins
     const r = ADJUSTMENT_RANGES[k]
     // A whole-photo pin pulling hard the other way can need more than the slider allows.
     if (out[k] < r.min - 1e-6 || out[k] > r.max + 1e-6) unreachable.push(k)
+  }
+  // Grading: the template's wheel minus what whole-photo pins add (wheels add as vectors).
+  for (const [h, sat] of GRADE_ZONES) {
+    if (target[h] === undefined && target[sat] === undefined) continue
+    const [tx, ty] = gradeVector(target[h] ?? effective[h] ?? 0, target[sat] ?? effective[sat] ?? 0)
+    const [ex, ey] = gradeVector(effective[h] ?? 0, effective[sat] ?? 0)
+    const [gx, gy] = gradeVector(edits.global[h] ?? 0, edits.global[sat] ?? 0)
+    const g = gradeFromVector(tx - (ex - gx), ty - (ey - gy))
+    out[h] = g.hue
+    out[sat] = g.sat
+    if (g.sat > ADJUSTMENT_RANGES[sat].max + 1e-6) unreachable.push(sat)
   }
   return { global: { ...out, ...clampAdjustments(out) }, unreachable }
 }
@@ -195,8 +208,10 @@ export function parseTemplateFile(
   const trimmed = text.trim()
   if (trimmed.startsWith('{')) {
     const j = JSON.parse(trimmed) as Partial<TemplateFile>
-    const adjustments = clampAdjustments(j.adjustments ?? {})
-    const crs = j.crs && typeof j.crs === 'object' ? lookExtras(j.crs) : undefined
+    // Files from older versions keep colour mixer / grading in `crs`; they are sliders now.
+    const lifted = liftColorSettings({ crs: j.crs && typeof j.crs === 'object' ? j.crs : undefined }, j.adjustments ?? {})
+    const adjustments = clampAdjustments(lifted.adjustments)
+    const crs = lifted.item.crs ? lookExtras(lifted.item.crs) : undefined
     if (!Object.keys(adjustments).length && !crs) throw new Error('This template has no settings.')
     return { name: typeof j.name === 'string' && j.name.trim() ? j.name.trim().slice(0, 80) : base, adjustments, crs }
   }

@@ -971,7 +971,7 @@ export default function App() {
             const epoch = epochOf(path)
             const before = editsByPath.current.get(path)?.global
             const out = await autoColorPhoto(base, path, !!settings?.hasApiKey)
-            // Changed while Claude was looking (undo, a slider, a look): keep the photographer's version.
+            // Changes made to this photo while it was being corrected win.
             if (epochOf(path) !== epoch || editsByPath.current.get(path)?.global !== before) continue
             mutate(path, (e) => ({ ...e, global: { ...emptyEdits().global, ...out.adjustments } }))
             if (out.refined) refined++
