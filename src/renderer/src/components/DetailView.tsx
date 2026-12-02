@@ -256,7 +256,7 @@ export function DetailView({ fullW, fullH, view, onView, render, renderKey, plac
     const fit = fitZoom(f)
     const z = wheelZoom(t.z, dy, fit)
     const p = photoPointAt(c, fx, fy, f)
-    const isFit = z <= fit * 1.001 && fit <= 1
+    const isFit = z <= fit * 1.001
     goTo(isFit ? fitCam() : anchoredCam(z, { fx, fy, ...p }, f), isFit, isFit ? null : { fx, fy, ...p })
   }
 
