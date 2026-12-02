@@ -126,6 +126,8 @@ export interface PointEdit {
   error?: string
   /** Adding or removing something (see GenerativeRequest). Stored as its own full-res layer. */
   gen?: GenerativeEdit
+  /** Set on a local edit pasted from another photo ("<photo>#<pin id>"), so pasting again replaces it. */
+  copiedFrom?: string
 }
 
 /**

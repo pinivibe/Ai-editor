@@ -11,6 +11,20 @@ A Windows photo editor where you click a spot on a photo, say what should change
 3. **Refine:** reply on the pin ("a bit less", "warmer too"), drag the sliders it set, change the feather, or toggle the edit on and off. The right panel also has global sliders.
 4. **Move on:** use ← → to go through the photos. Use `\` to toggle before and after.
 
+### Copying edits between photos
+
+Click **Copy edits ▾** in the toolbar and pick where this photo's look goes: the **next photo**, the **selected photos**, or **all photos** (all photos shown, if a filter is on). By default only the whole-photo look travels: light, colour, presence, tone curve, detail, the look/preset with its grading, and lens corrections. Local masked edits and crop can be ticked on; AI additions and removals always stay on their own photo. Your choice is remembered.
+
+| Shortcut | Does |
+| --- | --- |
+| Ctrl+Shift+C / Ctrl+Shift+V | Copy this photo's edits / paste them on the selection |
+| Ctrl+Alt+V | Give this photo the look of the one before it |
+| Ctrl+Shift+→ | Copy to the next photo and move to it |
+| Ctrl+Shift+S | Copy to the selected photos |
+| Ctrl+Shift+A | Copy to every photo |
+
+Every copy can be undone in one click (**Undo** on the message, or in the popover), and each photo can also undo it with Ctrl+Z.
+
 ### Saving and output
 
 - **Autosave:** every change is saved the moment you make it. There's no save button.
