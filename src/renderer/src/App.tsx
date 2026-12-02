@@ -1156,7 +1156,8 @@ export default function App() {
       thread: [{ role: 'user', text, at: now() }],
       adjustments: {},
       maskPng,
-      feather: fallback ? DEFAULT_BLEND * 1.25 : DEFAULT_BLEND,
+      // A painted selection already has soft brush edges: no blending out past what was painted.
+      feather: painted ? 0 : fallback ? DEFAULT_BLEND * 1.25 : DEFAULT_BLEND,
       ...(painted ? { painted: true, maskEdited: true } : {}),
       enabled: true,
       status: 'thinking'
@@ -1363,11 +1364,20 @@ export default function App() {
     setMaskTool(null)
     setLiveMask(null)
     stroke.current = null
-    paintStroke.current = null
   }, [selectedId, loaded?.path])
+  // Painting is separate: deselecting a pin must not cancel the stroke that just began.
   useEffect(() => {
+    paintStroke.current = null
     setDraft((d) => (d?.painted ? null : d))
   }, [loaded?.path])
+  // Only one tool at a time: picking a retouch or selection tool ends Paint to edit.
+  useEffect(() => {
+    if (retouch || maskTool) {
+      setPaintSel(false)
+      paintStroke.current = null
+      setLiveMask(null)
+    }
+  }, [retouch, maskTool])
 
   // ---------- style templates ----------
 

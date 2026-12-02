@@ -146,9 +146,11 @@ export function Viewer(props: Props) {
     return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, rw: r.width, rh: r.height }
   }
 
+  // A new draft starts with an empty box; extending a painted selection keeps what was typed.
+  const draftKey = draft ? (draft.painted ? 'painted' : `${draft.x},${draft.y}`) : ''
   useEffect(() => {
     setText('')
-  }, [draft?.x, draft?.y])
+  }, [draftKey])
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (painting) return
