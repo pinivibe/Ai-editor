@@ -16,7 +16,6 @@ import {
   STUDIO_DEFAULT_URL,
   fileUrlFor,
   photoKeyOf,
-  pickedKeys,
   storageName,
   type ClientNote,
   type StudioClient,
@@ -345,7 +344,20 @@ export async function syncProject(
     `gallery_photos?gallery_id=eq.${link.galleryId}&select=id,original_filename,sort_order,file_url,edited_file_url,edited_thumbnail_url&order=sort_order.asc`
   )
   const rowByKey = new Map<string, Row>()
-  for (const r of rows) if (r.original_filename) rowByKey.set(photoKeyOf(r.original_filename), r)
+  const rowByName = new Map<string, Row>()
+  for (const r of rows) {
+    if (!r.original_filename) continue
+    rowByKey.set(photoKeyOf(r.original_filename), r)
+    rowByName.set(r.original_filename.toLowerCase(), r)
+  }
+  // RAW+JPEG pairs share a stem; the exporter then names the finished files IMG_0001_CR3.jpg and
+  // IMG_0001_JPG.jpg (see outputName), so they must be told apart by extension, not by stem.
+  const stemCount = new Map<string, number>()
+  for (const e of entries) stemCount.set(photoKeyOf(e.name), (stemCount.get(photoKeyOf(e.name)) ?? 0) + 1)
+  const clashes = (e: PhotoEntry): boolean => (stemCount.get(photoKeyOf(e.name)) ?? 0) > 1
+  const rowFor = (e: PhotoEntry): Row | undefined => rowByName.get(e.name.toLowerCase()) ?? (clashes(e) ? undefined : rowByKey.get(photoKeyOf(e.name)))
+  const renderKey = (e: PhotoEntry): string => photoKeyOf(clashes(e) ? `${e.name.replace(/\.[^.]+$/, '')}_${e.name.split('.').pop()}` : e.name)
+  const entryByRender = new Map(entries.map((e) => [renderKey(e), e]))
 
   // Finished JPEGs the editor rendered into `edited/`, by photo.
   const editedDir = editedDirFor(path.join(folder, 'x'))
@@ -363,15 +375,19 @@ export async function syncProject(
     /* no edited folder yet */
   }
 
+  const rowOfRender = (key: string): Row | undefined => {
+    const e = entryByRender.get(key)
+    return e ? rowFor(e) : rowByKey.get(key)
+  }
   const wantProof = (e: PhotoEntry): boolean => {
     if (e.flag === 'reject') return false
     if (opts.proofs === 'all') return true
     if (opts.proofs === 'picks') return e.flag === 'pick'
     return false
   }
-  const proofs = entries.filter((e) => !rowByKey.has(photoKeyOf(e.name)) && wantProof(e))
+  const proofs = entries.filter((e) => !rowFor(e) && wantProof(e))
   const edits = [...rendered].filter(([key, r]) => {
-    const row = rowByKey.get(key)
+    const row = rowOfRender(key)
     const sent = link.sentEdits[key]
     // Send what is new or changed, and anything whose finished version was taken off the site.
     return !row?.edited_file_url || sent !== r.sig
@@ -394,6 +410,7 @@ export async function syncProject(
         body: { gallery_id: link.galleryId, file_url: fileUrl, thumbnail_url: thumbUrl, original_filename: e.name, file_size: v.size, sort_order: order++ }
       })
       rowByKey.set(photoKeyOf(e.name), made[0])
+      rowByName.set(e.name.toLowerCase(), made[0])
       result.proofsAdded++
     } catch (err) {
       result.failed.push({ name: e.name, reason: err instanceof Error ? err.message : String(err) })
@@ -411,7 +428,7 @@ export async function syncProject(
       const thumb = await sharp(data, { limitInputPixels: false }).rotate().resize(480, 480, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 75 }).toBuffer()
       const fileUrl = await up.put(data, name, 'image/jpeg')
       const thumbUrl = await up.put(thumb, 'thumb_' + name, 'image/jpeg')
-      const row = rowByKey.get(key)
+      const row = rowOfRender(key)
       const now = new Date().toISOString()
       if (row) {
         await rest(`gallery_photos?id=eq.${row.id}`, { method: 'PATCH', body: { edited_file_url: fileUrl, edited_thumbnail_url: thumbUrl, edited_at: now } })
@@ -451,7 +468,7 @@ export async function syncProject(
     hearts.push(...f.map((h) => ({ photoId: h.photo_id, confirmed: !!h.confirmed_at })))
     noteRows.push(...c)
   }
-  const picked = pickedKeys(rows, hearts)
+  const heartIds = new Set(hearts.map((h) => h.photoId))
   const nameById = new Map(rows.map((r) => [r.id, r.original_filename ?? '']))
   const notes: ClientNote[] = noteRows.map((n) => ({ photoName: nameById.get(n.photo_id) ?? '', comment: n.comment, at: n.created_at }))
 
@@ -460,7 +477,7 @@ export async function syncProject(
   for (const e of entries) {
     const key = photoKeyOf(e.name)
     const keep: CullMark = { stars: e.stars, flag: e.flag, reason: e.cullReason, issues: e.cullIssues, burst: e.burst, best: e.bestOfBurst }
-    if (picked.has(key)) {
+    if (rowFor(e) && heartIds.has(rowFor(e)!.id)) {
       clientPicked.push(key)
       if (e.flag !== 'pick') marks.push({ key: e.path, mark: { ...keep, flag: 'pick', reason: 'Picked by the client' } })
       result.picks++
@@ -477,7 +494,11 @@ export async function syncProject(
 
   const now = new Date().toISOString()
   const next: StudioLink = { ...link, lastSyncAt: now, sentEdits, clientPicked, notes }
+  // Unlinking or choosing another gallery while this ran must win over what the sync learned.
   const s = await load()
-  await save({ links: { ...s.links, [projectId]: next } })
-  return { link: next, result }
+  const now2 = s.links[projectId]
+  if (now2 && now2.galleryId === link.galleryId && now2.linkedAt === link.linkedAt) {
+    await save({ links: { ...s.links, [projectId]: next } })
+  }
+  return { link: now2 && now2.galleryId === link.galleryId ? next : (now2 as StudioLink), result }
 }

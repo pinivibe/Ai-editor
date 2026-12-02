@@ -91,7 +91,7 @@ export function StudioDialog({ project, onClose }: Props) {
       setResult(null)
       setProgress(null)
       const r = await api.studioSync(project.id, project.folder, { proofs })
-      setLink(r.link)
+      setLink(await api.studioGetLink(project.id))
       setResult(r.result)
       setProgress(null)
     })
@@ -174,7 +174,7 @@ export function StudioDialog({ project, onClose }: Props) {
                   </>
                 )}
                 <p>
-                  <button className="linklike" onClick={() => run(async () => { setLink(await api.studioSetLink(project.id, null)); setResult(null) })}>
+                  <button className="linklike" disabled={busy} onClick={() => run(async () => { setLink(await api.studioSetLink(project.id, null)); setResult(null) })}>
                     Unlink this gallery
                   </button>
                 </p>

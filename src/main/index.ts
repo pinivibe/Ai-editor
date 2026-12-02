@@ -49,6 +49,8 @@ protocol.registerSchemesAsPrivileged([
 
 let win: BrowserWindow | null = null
 let watcher: FSWatcher | null = null
+/** The folder the window is showing now. */
+let connectedFolder: string | null = null
 /** Set by "Restart to update": after the window has saved and closed, install and relaunch. */
 let installOnClose = false
 const { autoUpdater } = electronUpdater
@@ -218,6 +220,7 @@ function registerIpc(): void {
   ipcMain.handle('connect-folder', async (_e, folder: string | null) => {
     watcher?.close()
     watcher = null
+    connectedFolder = folder
     if (!folder) return true
     await updateSettings({ lastFolder: folder })
     watcher = watchFolder(folder, async () => send('library-changed', await listPaths([folder])))
@@ -368,7 +371,10 @@ function registerIpc(): void {
   ipcMain.handle('studio-get-link', (_e, projectId: string) => getLink(projectId))
   ipcMain.handle('studio-set-link', (_e, projectId: string, g: StudioGallery | null) => setLink(projectId, g))
   ipcMain.handle('studio-sync', async (_e, projectId: string, folder: string, opts: SyncOptions) =>
-    syncProject(projectId, folder, opts, (p) => send('studio-progress', p), async () => send('library-changed', await listPaths([folder])))
+    syncProject(projectId, folder, opts, (p) => send('studio-progress', p), async () => {
+      // The studio dialog may outlive the project it was opened for.
+      if (connectedFolder && path.resolve(connectedFolder) === path.resolve(folder)) send('library-changed', await listPaths([folder]))
+    })
   )
   ipcMain.handle('show-in-folder', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('open-path', (_e, p: string) => shell.openPath(p))
