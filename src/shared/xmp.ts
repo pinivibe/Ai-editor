@@ -148,25 +148,40 @@ export function mergeXmp(existing: string, settings: Record<string, string>, rem
   return existing.slice(0, descMatch.index) + tag + existing.slice(descMatch.index + descMatch[0].length)
 }
 
-const HUE_SAT: Partial<Record<keyof Adjustments, keyof Adjustments>> = {
-  gradeShadowHue: 'gradeShadowSat',
-  gradeMidHue: 'gradeMidSat',
-  gradeHighHue: 'gradeHighSat',
-  gradeGlobalHue: 'gradeGlobalSat'
+/** Colour grading zones: hue and saturation slider keys. */
+export const GRADE_ZONES: Array<[keyof Adjustments, keyof Adjustments]> = [
+  ['gradeShadowHue', 'gradeShadowSat'],
+  ['gradeMidHue', 'gradeMidSat'],
+  ['gradeHighHue', 'gradeHighSat'],
+  ['gradeGlobalHue', 'gradeGlobalSat']
+]
+
+/** A grading wheel position as a vector (hue angle, saturation length). */
+export const gradeVector = (hue: number, sat: number): [number, number] => [sat * Math.cos((hue * Math.PI) / 180), sat * Math.sin((hue * Math.PI) / 180)]
+/** Back from a vector to hue (0..360) and saturation. */
+export function gradeFromVector(x: number, y: number): { hue: number; sat: number } {
+  const sat = Math.hypot(x, y)
+  return { hue: sat < 1e-6 ? 0 : Math.round(((Math.atan2(y, x) * 180) / Math.PI + 360) % 360), sat: Math.round(sat * 100) / 100 }
 }
 
 /**
  * Combine global adjustments with a pin's local adjustments (local adds on top). Colour grading
- * hues are angles: the pin's hue wins when the pin grades that zone, otherwise the base hue stays.
+ * wheels add as vectors (hue = direction, saturation = length), the way two grades applied one
+ * after the other look in the preview; a missing hue is 0 (red).
  */
 export function stackAdjustments(base: Adjustments, extra: Partial<Adjustments>): Adjustments {
   const out = { ...base }
   for (const [k, v] of Object.entries(extra) as Array<[keyof Adjustments, number]>) {
-    if (HUE_ANGLE_KEYS.includes(k)) {
-      if (extra[HUE_SAT[k]!]) out[k] = v
-      continue
-    }
+    if (HUE_ANGLE_KEYS.includes(k) || GRADE_ZONES.some(([, s]) => s === k)) continue
     out[k] = (out[k] ?? 0) + v
+  }
+  for (const [h, s] of GRADE_ZONES) {
+    if (!extra[s]) continue
+    const [x1, y1] = gradeVector(base[h] ?? 0, base[s] ?? 0)
+    const [x2, y2] = gradeVector(extra[h] ?? 0, extra[s] ?? 0)
+    const g = gradeFromVector(x1 + x2, y1 + y2)
+    out[h] = g.hue
+    out[s] = g.sat
   }
   return out
 }
