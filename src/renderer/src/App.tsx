@@ -1572,7 +1572,21 @@ export default function App() {
         const url = f ? lookedGen[f] ?? genUrls[f] ?? (await api.genUrl(path, f)) : null
         if (url) g2.drawImage(await loadImage(url), 0, 0, W, H)
       }
-      const fixes = await api.suggestFixes(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), path)
+      // An existing crop: dim what's outside it, and tell Claude, so it judges the finished frame.
+      const geo = e?.geometry && !isIdentity(e.geometry) ? e.geometry : undefined
+      if (geo) {
+        const pts = cropCorners(W, H, geo)
+        g2.save()
+        g2.beginPath()
+        g2.rect(0, 0, W, H)
+        g2.moveTo(pts[0][0], pts[0][1])
+        for (const [x, y] of pts.slice(1)) g2.lineTo(x, y)
+        g2.closePath()
+        g2.fillStyle = 'rgba(0,0,0,0.75)'
+        g2.fill('evenodd')
+        g2.restore()
+      }
+      const fixes = await api.suggestFixes(toCanvas(c, 1568).toDataURL('image/jpeg', 0.9), path, geo)
       setFixesByPath((m) => ({ ...m, [path]: { fixes, checked: fixes.map((f) => f.id), applied: {} } }))
       setSideTab('edits')
       setSelectedId(null)

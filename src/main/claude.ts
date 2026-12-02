@@ -6,6 +6,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
+import type { Geometry } from '../shared/geometry'
 import { FIX_CATEGORIES, normalizeFixes, type FixSuggestion } from '../shared/fixes'
 import { ADJUSTMENT_RANGES, CULL_ISSUES, clampAdjustments, type CullIssue, type Adjustments, type InterpretRequest, type InterpretResult } from '../shared/types'
 
@@ -281,7 +282,7 @@ export class ClaudeInterpreter {
   }
 
   /** What should be fixed in this photo: colour, light, crop, retouching, distractions to remove (Sonnet). */
-  async suggestFixes(previewJpeg: string, photoPath?: string): Promise<FixSuggestion[]> {
+  async suggestFixes(previewJpeg: string, photoPath?: string, geometry?: Geometry): Promise<FixSuggestion[]> {
     const client = this.ensureClient()
     const response = await client.beta.messages.parse({
       model: SONNET_MODEL,
@@ -297,7 +298,14 @@ export class ClaudeInterpreter {
           content: [
             { type: 'text', text: 'The photo as it looks now (any edits already made are applied):' },
             { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: previewJpeg.replace(/^data:image\/\w+;base64,/, '') } },
-            { type: 'text', text: 'What should be fixed? List the fixes, best first.' }
+            {
+              type: 'text',
+              text: `${
+                geometry
+                  ? `The photographer already cropped${Math.abs(geometry.angle) >= 0.05 ? ` and straightened it by ${geometry.angle.toFixed(1)}°` : ''}: the dark area outside the frame is cut off, and the horizon is judged after that rotation. Ignore anything in the dark area. Only suggest a crop if the current one clearly needs changing; a crop you suggest replaces theirs and is given relative to the whole photo (left ${geometry.crop.left.toFixed(3)}, top ${geometry.crop.top.toFixed(3)}, right ${geometry.crop.right.toFixed(3)}, bottom ${geometry.crop.bottom.toFixed(3)}, angle ${geometry.angle.toFixed(1)} now). `
+                  : ''
+              }What should be fixed? List the fixes, best first.`
+            }
           ]
         }
       ]

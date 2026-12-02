@@ -3,6 +3,7 @@ import type { StyleTemplate } from '../shared/templates'
 import type { Project } from '../shared/projects'
 import type { UsageSummary } from '../shared/usage'
 import type { FixSuggestion } from '../shared/fixes'
+import type { Geometry } from '../shared/geometry'
 import type { Adjustments, CullIssue, CullMark, ExportRequest, ExportResult, InterpretRequest, PaintRequest, PaintResult, InterpretResult, PhotoEdits, PhotoEntry, PreviewInfo, PointEdit } from '../shared/types'
 
 export interface AppSettings {
@@ -57,7 +58,8 @@ const api = {
     photoPath?: string
   ): Promise<{ picks: Array<{ templateId: string; reason: string }>; custom: { name: string; adjustments: Partial<Adjustments>; explanation: string } }> =>
     ipcRenderer.invoke('suggest-look', previewJpeg, templates, photoPath),
-  suggestFixes: (previewJpeg: string, photoPath?: string): Promise<FixSuggestion[]> => ipcRenderer.invoke('suggest-fixes', previewJpeg, photoPath),
+  suggestFixes: (previewJpeg: string, photoPath?: string, geometry?: Geometry): Promise<FixSuggestion[]> =>
+    ipcRenderer.invoke('suggest-fixes', previewJpeg, photoPath, geometry),
   createVirtualCopy: (key: string, edits: PhotoEdits): Promise<PhotoEntry> => ipcRenderer.invoke('create-virtual-copy', key, edits),
   removeVirtualCopy: (key: string): Promise<void> => ipcRenderer.invoke('remove-virtual-copy', key),
   paint: (req: PaintRequest): Promise<PaintResult> => ipcRenderer.invoke('paint', req),
