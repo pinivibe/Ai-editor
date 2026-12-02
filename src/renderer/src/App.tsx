@@ -1575,7 +1575,7 @@ export default function App() {
       // An existing crop: dim what's outside it, and tell Claude, so it judges the finished frame.
       const geo = e?.geometry && !isIdentity(e.geometry) ? e.geometry : undefined
       if (geo) {
-        const pts = cropCorners(W, H, geo)
+        const pts = cropCorners(W, H, geo).map(([u, v]) => [u * W, v * H] as [number, number])
         g2.save()
         g2.beginPath()
         g2.rect(0, 0, W, H)
@@ -1607,6 +1607,8 @@ export default function App() {
     const chosen = state.fixes.filter((f) => state.checked.includes(f.id) && !state.applied[f.id])
     if (!chosen.length) return
     setFixesApplying(path)
+    // Ctrl+Z while spots are still being selected cancels the rest of the batch.
+    const epoch = epochOf(path)
     setShowOriginal(false)
     bumpQuality()
     const applied: Record<string, string> = {}
@@ -1656,6 +1658,7 @@ export default function App() {
             return sum < 3 ? null : m
           })
           .catch(() => null)
+        if (epochOf(path) !== epoch || currentPath.current !== path) break
         const fallback = !mask
         const sel = mask ?? radialMask(canvas.width, canvas.height, f.x, f.y)
         const id = uid()
@@ -1678,6 +1681,12 @@ export default function App() {
         started.push(id)
       }
       if (started.length) setMaskVersion((v) => v + 1)
+      if (epochOf(path) !== epoch) {
+        // Undone: run only the spot fixes that are still on the photo.
+        const still = new Set(editsByPath.current.get(path)?.points.map((p) => p.id))
+        for (const id of started) if (still.has(id)) runInterpret(path, id)
+        return
+      }
       if (started.length < areaFixes.length) flash('You moved to another photo, so some fixes weren’t applied. Open it again and press Apply.')
       // Each runs on its own; the edits list shows its progress, and a failure stays on its pin.
       for (const id of started) runInterpret(path, id)
