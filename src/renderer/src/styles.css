@@ -464,3 +464,7 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .mask-tools .row { flex-wrap: wrap; gap: 4px; }
 .mask-tools .mask-note { font-size: 11px; color: var(--muted); }
 .mask-tools button.active { background: rgba(255, 90, 110, 0.25); border-color: rgba(255, 90, 110, 0.7); }
+.modal.studio { width: 620px; }
+.studio .error { color: #ff8a80; }
+.studio-notes { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; font-size: 13px; }
+.linklike { background: none; border: none; padding: 0; color: var(--accent, #7aa2ff); cursor: pointer; text-decoration: underline; }

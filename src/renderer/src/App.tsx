@@ -30,6 +30,7 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { CropDialog } from './components/CropDialog'
 import { cropCorners, isIdentity } from '@shared/geometry'
 import { ProjectsDialog } from './components/ProjectsDialog'
+import { StudioDialog } from './components/StudioDialog'
 import type { Project } from '@shared/projects'
 import type { CullFlag, CullMark } from '@shared/types'
 import { emptyHistory, normalizeRestored, record as recordHistory, redo as redoHistory, undo as undoHistory, type EditHistory } from '@shared/history'
@@ -497,6 +498,7 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [project, setProject] = useState<Project | null>(null)
   const [showProjects, setShowProjects] = useState(false)
+  const [showStudio, setShowStudio] = useState(false)
 
   const openProject = useCallback(
     async (p: Project) => {
@@ -2512,6 +2514,11 @@ export default function App() {
           <span className="project-switch-label">{project ? project.name : 'Projects'}</span>
           <span className="chev">▾</span>
         </button>
+        {project && (
+          <button onClick={() => setShowStudio(true)} title="Link this project to a client gallery on your studio site">
+            Client gallery
+          </button>
+        )}
         <div className="spacer" />
         {current && (
           <>
@@ -3108,6 +3115,7 @@ export default function App() {
           onClose={photos.length ? () => setShowProjects(false) : undefined}
         />
       )}
+      {showStudio && project && <StudioDialog project={project} onClose={() => setShowStudio(false)} />}
       {showCrop && loaded && edits && loaded.path === showCrop.path && (
         <CropDialog
           url={showCrop.url}
