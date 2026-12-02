@@ -55,3 +55,15 @@ describe('zoom maths', () => {
     expect([6, 7, 8, 9]).toContain(t[0].ty)
   })
 })
+
+describe('anchored zoom after a resize', () => {
+  it('finishes when the target is recomputed from the anchor for the new size', () => {
+    const a = { fx: 0.8, fy: 0.3, ...photoPointAt({ z: 0.3, cx: 0.5, cy: 0.5 }, 0.8, 0.3, f) }
+    const g = { ...f, w: 1000 }
+    const target = anchoredCam(1, a, g)
+    let cam = clampCam({ z: 0.3, cx: 0.5, cy: 0.5 }, g)
+    let done = false
+    for (let i = 0; i < 200 && !done; i++) ({ cam, done } = stepTowards(cam, target, 16, g, a))
+    expect(done).toBe(true)
+  })
+})

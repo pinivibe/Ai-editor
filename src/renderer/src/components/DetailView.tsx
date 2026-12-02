@@ -308,6 +308,8 @@ export function DetailView({ fullW, fullH, view, onView, render, renderKey, plac
       }
     } else {
       if (targetFit.current) target.current = fitCam()
+      // Mid-zoom around a point: aim for where that point now lands, so the glide still finishes.
+      else if (anchor.current) target.current = anchoredCam(target.current.z, anchor.current, frame.current)
       else target.current = clampCam(target.current, frame.current)
       const wasFit = Math.abs(cur.current.z - target.current.z) < 1e-9 || targetFit.current
       cur.current = wasFit && !anchor.current ? target.current : clampCam(cur.current, frame.current)
