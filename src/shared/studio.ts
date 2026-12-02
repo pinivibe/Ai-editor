@@ -55,6 +55,8 @@ export type ProofChoice = 'all' | 'picks' | 'none'
 export interface SyncOptions {
   /** Which photos get a preview uploaded when the gallery doesn't have them yet. */
   proofs: ProofChoice
+  /** Also bring back the client's picks and notes. */
+  pull: boolean
 }
 
 export interface SyncResult {

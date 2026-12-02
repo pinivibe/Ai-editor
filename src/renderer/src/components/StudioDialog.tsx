@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Project } from '@shared/projects'
-import type { ProofChoice, StudioClient, StudioGallery, StudioLink, StudioStatus, SyncProgress, SyncResult } from '@shared/studio'
+import type { StudioClient, StudioGallery, StudioLink, StudioStatus, SyncProgress, SyncResult } from '@shared/studio'
 import { api } from '../api'
 
 interface Props {
@@ -25,7 +25,7 @@ export function StudioDialog({ project, onClose }: Props) {
   const [clientId, setClientId] = useState('')
   const [newName, setNewName] = useState('')
   const [newEmail, setNewEmail] = useState('')
-  const [proofs, setProofs] = useState<ProofChoice>('all')
+  const [pull, setPull] = useState(false)
   const [progress, setProgress] = useState<SyncProgress | null>(null)
   const [result, setResult] = useState<SyncResult | null>(null)
 
@@ -90,7 +90,7 @@ export function StudioDialog({ project, onClose }: Props) {
     run(async () => {
       setResult(null)
       setProgress(null)
-      const r = await api.studioSync(project.id, project.folder, { proofs })
+      const r = await api.studioSync(project.id, project.folder, { proofs: 'none', pull })
       setLink(await api.studioGetLink(project.id))
       setResult(r.result)
       setProgress(null)
@@ -101,8 +101,7 @@ export function StudioDialog({ project, onClose }: Props) {
       <div className="modal studio" onClick={(e) => e.stopPropagation()}>
         <h2>Client gallery</h2>
         <p className="muted">
-          Link “{project.name}” to a gallery on your studio site. Previews and finished photos go up; what the client picks and writes comes back
-          here. Nothing is emailed to the client from this window; use “Send to client” on the site.
+          Link “{project.name}” to a gallery on your studio site. Push your finished photos (the ones in the project's “edited” folder) into it. Nothing is emailed to the client from this window; use “Send to client” on the site.
         </p>
         {error && <p className="error">{error}</p>}
 
@@ -130,18 +129,15 @@ export function StudioDialog({ project, onClose }: Props) {
               <div className="studio-link">
                 <h3>{link.galleryTitle}</h3>
                 <p className="muted">
-                  {link.clientName ? `For ${link.clientName}. ` : 'No customer yet. '}Last synced {when(link.lastSyncAt)}.
+                  {link.clientName ? `For ${link.clientName}. ` : 'No customer yet. '}Last pushed {when(link.lastSyncAt)}.
                 </p>
                 <div className="field">
-                  <label>Send previews of</label>
-                  <select value={proofs} onChange={(e) => setProofs(e.target.value as ProofChoice)}>
-                    <option value="all">All photos (not rejected)</option>
-                    <option value="picks">Only photos I flagged as picks</option>
-                    <option value="none">Nothing new, just finished edits</option>
-                  </select>
                   <button className="primary" disabled={busy} onClick={sync}>
-                    {busy ? 'Syncing…' : 'Sync now'}
+                    {busy ? 'Pushing…' : 'Push to gallery'}
                   </button>
+                  <label className="muted">
+                    <input type="checkbox" checked={pull} onChange={(e) => setPull(e.target.checked)} /> Also bring back the client's picks and notes
+                  </label>
                 </div>
                 {progress && progress.total > 0 && (
                   <p className="muted">
@@ -151,8 +147,10 @@ export function StudioDialog({ project, onClose }: Props) {
                 {result && (
                   <div className="studio-result">
                     <p>
-                      Sent {result.proofsAdded} preview{result.proofsAdded === 1 ? '' : 's'} and {result.editsSent} finished edit{result.editsSent === 1 ? '' : 's'}. The client
-                      has picked {result.picks} photo{result.picks === 1 ? '' : 's'} (flagged as picks here).
+                      {result.editsSent === 0 && result.failed.length === 0
+                        ? 'Everything finished is already in the gallery.'
+                        : `Pushed ${result.editsSent} finished photo${result.editsSent === 1 ? '' : 's'} to the gallery.`}
+                      {pull && ` The client has picked ${result.picks} photo${result.picks === 1 ? '' : 's'} (flagged as picks here).`}
                     </p>
                     {result.failed.length > 0 && (
                       <p className="error">

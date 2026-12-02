@@ -455,42 +455,46 @@ export async function syncProject(
     tick(name)
   }
 
-  // 3. Pull: what the client picked and wrote.
-  rows = [...rowByKey.values()]
-  const ids = rows.map((r) => r.id)
-  const hearts: Array<{ photoId: string; confirmed: boolean }> = []
-  const noteRows: Array<{ photo_id: string; comment: string; created_at: string }> = []
-  for (const part of chunks(ids, 80)) {
-    const [f, c] = await Promise.all([
-      rest<Array<{ photo_id: string; confirmed_at: string | null }>>(`photo_favorites?select=photo_id,confirmed_at&photo_id=${inList(part)}&limit=1000`),
-      rest<Array<{ photo_id: string; comment: string; created_at: string }>>(`photo_comments?select=photo_id,comment,created_at&photo_id=${inList(part)}&order=created_at.asc&limit=1000`)
-    ])
-    hearts.push(...f.map((h) => ({ photoId: h.photo_id, confirmed: !!h.confirmed_at })))
-    noteRows.push(...c)
-  }
-  const heartIds = new Set(hearts.map((h) => h.photoId))
-  const nameById = new Map(rows.map((r) => [r.id, r.original_filename ?? '']))
-  const notes: ClientNote[] = noteRows.map((n) => ({ photoName: nameById.get(n.photo_id) ?? '', comment: n.comment, at: n.created_at }))
-
-  const marks: Array<{ key: string; mark: CullMark | null }> = []
-  const clientPicked: string[] = []
-  for (const e of entries) {
-    const key = photoKeyOf(e.name)
-    const keep: CullMark = { stars: e.stars, flag: e.flag, reason: e.cullReason, issues: e.cullIssues, burst: e.burst, best: e.bestOfBurst }
-    if (rowFor(e) && heartIds.has(rowFor(e)!.id)) {
-      clientPicked.push(key)
-      if (e.flag !== 'pick') marks.push({ key: e.path, mark: { ...keep, flag: 'pick', reason: 'Picked by the client' } })
-      result.picks++
-    } else if (link.clientPicked.includes(key) && e.flag === 'pick' && e.cullReason === 'Picked by the client') {
-      // The client took their heart off again.
-      marks.push({ key: e.path, mark: { ...keep, flag: undefined, reason: undefined } })
+  // 3. Pull: what the client picked and wrote (only when asked for).
+  let notes = link.notes
+  let clientPicked = link.clientPicked
+  if (opts.pull) {
+    rows = [...rowByKey.values()]
+    const ids = rows.map((r) => r.id)
+    const hearts: Array<{ photoId: string; confirmed: boolean }> = []
+    const noteRows: Array<{ photo_id: string; comment: string; created_at: string }> = []
+    for (const part of chunks(ids, 80)) {
+      const [f, c] = await Promise.all([
+        rest<Array<{ photo_id: string; confirmed_at: string | null }>>(`photo_favorites?select=photo_id,confirmed_at&photo_id=${inList(part)}&limit=1000`),
+        rest<Array<{ photo_id: string; comment: string; created_at: string }>>(`photo_comments?select=photo_id,comment,created_at&photo_id=${inList(part)}&order=created_at.asc&limit=1000`)
+      ])
+      hearts.push(...f.map((h) => ({ photoId: h.photo_id, confirmed: !!h.confirmed_at })))
+      noteRows.push(...c)
     }
+    const heartIds = new Set(hearts.map((h) => h.photoId))
+    const nameById = new Map(rows.map((r) => [r.id, r.original_filename ?? '']))
+    notes = noteRows.map((n) => ({ photoName: nameById.get(n.photo_id) ?? '', comment: n.comment, at: n.created_at }))
+
+    const marks: Array<{ key: string; mark: CullMark | null }> = []
+    clientPicked = []
+    for (const e of entries) {
+      const key = photoKeyOf(e.name)
+      const keep: CullMark = { stars: e.stars, flag: e.flag, reason: e.cullReason, issues: e.cullIssues, burst: e.burst, best: e.bestOfBurst }
+      if (rowFor(e) && heartIds.has(rowFor(e)!.id)) {
+        clientPicked.push(key)
+        if (e.flag !== 'pick') marks.push({ key: e.path, mark: { ...keep, flag: 'pick', reason: 'Picked by the client' } })
+        result.picks++
+      } else if (link.clientPicked.includes(key) && e.flag === 'pick' && e.cullReason === 'Picked by the client') {
+        // The client took their heart off again.
+        marks.push({ key: e.path, mark: { ...keep, flag: undefined, reason: undefined } })
+      }
+    }
+    if (marks.length) {
+      await setCulling(marks)
+      await onPicks()
+    }
+    result.notes = notes.length
   }
-  if (marks.length) {
-    await setCulling(marks)
-    await onPicks()
-  }
-  result.notes = notes.length
 
   const now = new Date().toISOString()
   const next: StudioLink = { ...link, lastSyncAt: now, sentEdits, clientPicked, notes }
