@@ -344,20 +344,31 @@ export async function syncProject(
     `gallery_photos?gallery_id=eq.${link.galleryId}&select=id,original_filename,sort_order,file_url,edited_file_url,edited_thumbnail_url&order=sort_order.asc`
   )
   const allRows: Row[] = [...rows]
-  const rowByKey = new Map<string, Row>()
   const rowByName = new Map<string, Row>()
+  // Looser lookup by photo identity, for galleries made from converted previews ("IMG_1.jpg" for
+  // IMG_1.CR3). Only where it is unambiguous: a virtual copy's row ("IMG_1_copy1.jpg") never counts,
+  // and neither does a key shared by several rows.
+  const keyCount = new Map<string, number>()
+  const rowByKey = new Map<string, Row>()
   for (const r of rows) {
     if (!r.original_filename) continue
-    rowByKey.set(photoKeyOf(r.original_filename), r)
     rowByName.set(r.original_filename.toLowerCase(), r)
+    if (/_copy\d+\.[a-z0-9]+$/i.test(r.original_filename)) continue
+    const k = photoKeyOf(r.original_filename)
+    keyCount.set(k, (keyCount.get(k) ?? 0) + 1)
+    rowByKey.set(k, r)
   }
+  for (const [k, n] of keyCount) if (n > 1) rowByKey.delete(k)
   // RAW+JPEG pairs share a stem; the exporter then names the finished files IMG_0001_CR3.jpg and
   // IMG_0001_JPG.jpg (see outputName), so they are told apart by extension, not by stem.
   const stemCount = new Map<string, number>()
   for (const e of entries) stemCount.set(photoKeyOf(e.name), (stemCount.get(photoKeyOf(e.name)) ?? 0) + 1)
   const clashes = (e: PhotoEntry): boolean => (stemCount.get(photoKeyOf(e.name)) ?? 0) > 1
-  const rowFor = (e: PhotoEntry): Row | undefined => rowByName.get(e.name.toLowerCase()) ?? (clashes(e) ? undefined : rowByKey.get(photoKeyOf(e.name)))
   const exporterBase = (e: PhotoEntry): string => (clashes(e) ? `${e.name.replace(/\.[^.]+$/, '')}_${e.name.split('.').pop()}` : e.name.replace(/\.[^.]+$/, '')).toLowerCase()
+  // A photo's row: its own name, else the finished-only row an earlier push made under the
+  // exporter's name, else (not for a RAW+JPEG pair) the unambiguous photo-identity match.
+  const rowFor = (e: PhotoEntry): Row | undefined =>
+    rowByName.get(e.name.toLowerCase()) ?? rowByName.get(exporterBase(e) + '.jpg') ?? rowByName.get(exporterBase(e) + '.jpeg') ?? (clashes(e) ? undefined : rowByKey.get(photoKeyOf(e.name)))
   /** The photo a rendered file is the finished version of. Virtual copies stay separate photos. */
   const entryForRender = (fileName: string): PhotoEntry | undefined => {
     const base = fileName.replace(/\.[^.]+$/, '').toLowerCase()
