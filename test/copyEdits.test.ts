@@ -78,6 +78,7 @@ describe('copy edits', () => {
     expect(twice.points).toHaveLength(1)
     expect(twice.points[0].maskPng).toBe('data:image/png;base64,AAAA')
     expect(twice.points[0].id).not.toBe('sky')
+    expect(twice.points[0].id).toBe(once.points[0].id)
     expect(twice.geometry).toEqual({ angle: 2, crop: { left: 0, top: 0, right: 1, bottom: 1 } })
     expect(describeCopy(c)).toBe('the whole look plus local edits and crop and straighten')
   })

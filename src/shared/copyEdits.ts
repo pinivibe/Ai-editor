@@ -150,7 +150,13 @@ export function pasteEdits(
     // Pasted back onto the source itself: the copied pins replace their originals.
     const originals = dest.path === c.fromPath ? new Set(c.locals.map((p) => `${c.fromPath}#${p.id}`)) : new Set<string>()
     const kept = next.points.filter((p) => !p.copiedFrom?.startsWith(fromSource) && !originals.has(`${c.fromPath}#${p.id}`))
-    const pasted = c.locals.map((p) => ({ ...p, id: newId(), thread: [...p.thread], adjustments: { ...p.adjustments } }))
+    // A replaced pin keeps its id, so AI patches that baked it in (gen.bakedLocal) still match.
+    const earlier = new Map(next.points.filter((p) => p.copiedFrom).map((p) => [p.copiedFrom!, p.id]))
+    const pasted = c.locals.map((p) => {
+      const original = originals.has(`${c.fromPath}#${p.id}`) ? p.id : undefined
+      const id = original ?? earlier.get(p.copiedFrom!) ?? newId()
+      return { ...p, id, ...(original ? { copiedFrom: undefined } : {}), thread: [...p.thread], adjustments: { ...p.adjustments } }
+    })
     next = { ...next, points: [...kept, ...pasted] }
   }
   return next
