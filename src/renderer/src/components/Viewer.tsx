@@ -19,6 +19,8 @@ interface Props {
   onSelectPin: (id: string) => void
   onSubmitDraft: (text: string) => void
   onCancelDraft: () => void
+  /** Pinch (or Ctrl+wheel) to zoom in at a spot, given as a fraction (0-1) of the viewer's size. */
+  onZoomGesture?: (fx: number, fy: number, deltaY: number) => void
 }
 
 export function Viewer(props: Props) {
@@ -78,6 +80,23 @@ export function Viewer(props: Props) {
     }
     ctx.putImageData(id, 0, 0)
   }, [overlayMask, width, height])
+
+  // A native listener, so a laptop touchpad pinch zooms the photo instead of the window.
+  const zoomGesture = useRef(props.onZoomGesture)
+  zoomGesture.current = props.onZoomGesture
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || !zoomGesture.current) return
+      e.preventDefault()
+      if (e.deltaY >= 0) return
+      const r = el.getBoundingClientRect()
+      zoomGesture.current((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
 
   useEffect(() => {
     setText('')

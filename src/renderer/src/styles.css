@@ -357,7 +357,6 @@ input[type='range']:active::-webkit-slider-thumb { transform: scale(1.1); }
 .detail-view.dragging { cursor: grabbing; }
 .detail-view .empty { height: 100%; }
 .detail-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; image-rendering: auto; }
-.detail-view.zoomed .detail-canvas { image-rendering: pixelated; }
 .detail-label { position: absolute; left: 10px; top: 10px; max-width: calc(100% - 110px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: rgba(20,20,24,0.75); backdrop-filter: blur(10px); pointer-events: none; }
 .detail-zoom { position: absolute; right: 10px; bottom: 10px; display: inline-flex; gap: 6px; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-variant-numeric: tabular-nums; background: rgba(20,20,24,0.75); backdrop-filter: blur(10px); pointer-events: none; }
 .detail-stars { color: #ffcc4d; }

@@ -357,10 +357,23 @@ export default function App() {
   // nearest one if it was removed.
   const reconcileRef = useRef<(entries: PhotoEntry[]) => void>(() => undefined)
 
+  /** Size of each photo's full-resolution preview, once loaded. */
+  const [fullDims, setFullDims] = useState<Record<string, { w: number; h: number }>>({})
+  const fullImages = useRef(new Map<string, Promise<HTMLImageElement>>())
+  /** Keep a full-resolution preview for the close-up view (only the last few: they're large). */
+  const keepFullImage = (key: string, p: Promise<HTMLImageElement>) => {
+    fullImages.current.delete(key)
+    fullImages.current.set(key, p)
+    while (fullImages.current.size > 8) fullImages.current.delete(fullImages.current.keys().next().value!)
+  }
+
   /** Load a photo's preview, edits and masks into memory (used to open it, or to work on it in the background). */
   const prepare = useCallback(async (path: string) => {
     const info = await api.getPreview(path)
     const img = await loadImage(info.url)
+    // The close-up view uses this same full-size image, so zooming in never waits to load it again.
+    keepFullImage(path, Promise.resolve(img))
+    setFullDims((d) => (d[path]?.w === img.naturalWidth && d[path]?.h === img.naturalHeight ? d : { ...d, [path]: { w: img.naturalWidth, h: img.naturalHeight } }))
     const canvas = toCanvas(img, WORKING_EDGE)
     const base = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
     const full = {
@@ -1015,21 +1028,31 @@ export default function App() {
 
   /** Null: the normal editing view. Otherwise the close-up view, at `zoom` (null = fit). */
   const [zoom, setZoom] = useState<ZoomState | null>(null)
+  /** The pinch that opened the close-up view, so it carries on zooming from there. */
+  const [zoomGesture, setZoomGesture] = useState<{ fx: number; fy: number; deltaY: number } | null>(null)
+  const zoomWasOpen = useRef(false)
+  useEffect(() => {
+    zoomWasOpen.current = !!zoom
+    if (!zoom) setZoomGesture(null)
+  }, [zoom])
+  // Ctrl+wheel and touchpad pinches zoom photos, never the whole window.
+  useEffect(() => {
+    const stop = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) e.preventDefault()
+    }
+    window.addEventListener('wheel', stop, { passive: false })
+    return () => window.removeEventListener('wheel', stop)
+  }, [])
   /** Photos shown side by side (2 to 4), or null. */
   const [compare, setCompare] = useState<string[] | null>(null)
   const [comparePane, setComparePane] = useState(0)
   const [compareTick, setCompareTick] = useState(0)
-  /** Size of each photo's full-resolution preview, once loaded. */
-  const [fullDims, setFullDims] = useState<Record<string, { w: number; h: number }>>({})
-  const fullImages = useRef(new Map<string, Promise<HTMLImageElement>>())
   const fullImage = useCallback((key: string, url: string) => {
     let p = fullImages.current.get(key)
     if (!p) {
       p = loadImage(url)
-      fullImages.current.set(key, p)
+      keepFullImage(key, p)
       p.catch(() => fullImages.current.delete(key))
-      // Full-size previews are large: keep only the last few.
-      while (fullImages.current.size > 8) fullImages.current.delete(fullImages.current.keys().next().value!)
     }
     return p
   }, [])
@@ -2191,12 +2214,20 @@ export default function App() {
           )}
           {!compare && zoom && current && loaded && edits && loaded.path === current.path && fullDims[current.path] && (
             <DetailView
+              key={current.path}
               fullW={fullDims[current.path].w}
               fullH={fullDims[current.path].h}
               view={zoom}
-              onView={setZoom}
+              onView={(v) => {
+                setZoomGesture(null)
+                setZoom(v)
+              }}
               render={(u0, v0, u1, v1, w, h) => renderDetail(current.path, showOriginal, u0, v0, u1, v1, w, h)}
               renderKey={`${editKey(current.path)}:${showOriginal}:${compareTick}`}
+              placeholder={showOriginal ? loaded.base : edits.points.some((p) => p.enabled && p.gen?.status === 'ready') ? null : rendered}
+              animateIn={!zoomWasOpen.current}
+              startGesture={zoomGesture}
+              onPinchOutAtFit={() => setZoom(null)}
               label="Click to zoom in or out · drag to move · Ctrl+scroll to zoom · Z to go back"
             />
           )}
@@ -2222,6 +2253,11 @@ export default function App() {
               }}
               onSubmitDraft={onSubmitDraft}
               onCancelDraft={() => setDraft(null)}
+              onZoomGesture={(fx, fy, deltaY) => {
+                setDraft(null)
+                setZoomGesture({ fx, fy, deltaY })
+                setZoom({ zoom: null, cx: 0.5, cy: 0.5 })
+              }}
             />
           )}
           {!compare && current && (!loaded || loaded.path !== current.path || (zoom && !fullDims[current.path])) && !loadError && (
