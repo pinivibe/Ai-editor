@@ -45,6 +45,7 @@ import { addJob, createLimiter, quoteComment, removeJob, type AiBusy, type AiJob
 import { buildSelection, describeSelection, refine } from './selection'
 import { brushStroke, coverage, invertMask, subtractMask, unionMasks } from '@shared/maskOps'
 import { distanceFrom } from '@shared/blend'
+import { AUTO_EXPORT_SETTLE_MS, keyedDebounce } from '@shared/settle'
 import { Icon } from './components/Icons'
 
 const WORKING_EDGE = 2048
@@ -136,6 +137,9 @@ export default function App() {
   const draftMask = useRef<Promise<{ masks: Float32Array[]; pick: number; fallback: boolean }> | null>(null)
   const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
   const dirty = useRef(new Set<string>())
+  // Automatic export: once a photo's edits have been still for a few seconds, its PSD and JPEG
+  // are rendered into the edited folder, without waiting for a move to another photo.
+  const autoExportTimer = useRef<ReturnType<typeof keyedDebounce> | null>(null)
   const currentPath = useRef<string | null>(null)
   const worker = useRef<Worker | null>(null)
   const jobId = useRef(0)
@@ -225,6 +229,7 @@ export default function App() {
       if (!e) return
       try {
         await api.saveEdits(path, e, infoByPath.current.get(path)?.asShotKelvin)
+        autoExportTimer.current?.schedule(path)
         setPhotos((ps) => ps.map((p) => (p.path === path && !p.edited ? { ...p, edited: true } : p)))
         if (!saveTimers.current.size) setSaveState('saved')
       } catch (err) {
@@ -362,12 +367,16 @@ export default function App() {
   }, [])
 
   const exportSeq = useRef(new Map<string, number>())
+  // A PSD asked for on Export survives a newer export of the same photo (e.g. the automatic one)
+  // that takes over while masks are still being prepared.
+  const psdWanted = useRef(new Set<string>())
   const exportPhoto = useCallback(
-    async (path: string, quiet = false) => {
+    async (path: string, quiet = false, withPsd = false) => {
       // Mask preparation is async: a newer export for the same photo must win even if this
       // one finishes preparing later.
       const seq = (exportSeq.current.get(path) ?? 0) + 1
       exportSeq.current.set(path, seq)
+      if (withPsd) psdWanted.current.add(path)
       const e = editsByPath.current.get(path)
       const info = infoByPath.current.get(path)
       if (!e || !info) return
@@ -395,8 +404,10 @@ export default function App() {
         }
         genLayers.push({ file, name: `${i + 1}. ${p.gen.description}`.slice(0, 60) })
       }
-      await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin })
-      if (!quiet) flash('Rendering a full-quality copy into the edited folder…')
+      if (exportSeq.current.get(path) !== seq) return
+      const psd = psdWanted.current.delete(path)
+      await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin, withPsd: psd })
+      if (!quiet) flash(psd ? 'Rendering the full-quality JPEG and PSD into the edited folder…' : 'Rendering a full-quality JPEG into the edited folder…')
     },
     [flash, buildLayers]
   )
@@ -405,6 +416,13 @@ export default function App() {
   autoExportRef.current = !!settings?.autoExport
   const exportPhotoRef = useRef(exportPhoto)
   exportPhotoRef.current = exportPhoto
+  if (!autoExportTimer.current) {
+    autoExportTimer.current = keyedDebounce(AUTO_EXPORT_SETTLE_MS, (path) => {
+      // Already rendered (moved away, or a background job exported it) or turned off: nothing to do.
+      if (!autoExportRef.current || !dirty.current.has(path)) return
+      exportPhotoRef.current(path, true).catch(() => undefined)
+    })
+  }
 
   // ---------- loading photos ----------
 
@@ -2308,6 +2326,7 @@ export default function App() {
     // Forget everything held in memory for it, so a later copy that reuses its number starts clean.
     clearTimeout(saveTimers.current.get(p.path))
     saveTimers.current.delete(p.path)
+    autoExportTimer.current?.cancel(p.path)
     dirty.current.delete(p.path)
     editsByPath.current.delete(p.path)
     infoByPath.current.delete(p.path)
@@ -2320,13 +2339,16 @@ export default function App() {
     else setIndex(next.findIndex((q) => q.path === currentPath.current))
   }
   const [photoMenu, setPhotoMenu] = useState(false)
+  // Export with Settings › "Ask me if I also want a PSD" on: a small choice under the button.
+  const [exportPop, setExportPop] = useState(false)
   useEffect(() => {
-    if (!photoMenu && !copyPop) return
+    if (!photoMenu && !copyPop && !exportPop) return
     const close = (e: Event) => {
       if (e instanceof KeyboardEvent && e.key !== 'Escape') return
       if (e.type === 'pointerdown' && (e.target as HTMLElement).closest('.menu-anchor')) return
       setPhotoMenu(false)
       setCopyPop(false)
+      setExportPop(false)
     }
     window.addEventListener('pointerdown', close)
     window.addEventListener('keydown', close)
@@ -2334,7 +2356,7 @@ export default function App() {
       window.removeEventListener('pointerdown', close)
       window.removeEventListener('keydown', close)
     }
-  }, [photoMenu, copyPop])
+  }, [photoMenu, copyPop, exportPop])
 
   // ---------- crop, straighten, lens ----------
   const [showCrop, setShowCrop] = useState<{ path: string; url: string } | null>(null)
@@ -3030,15 +3052,63 @@ export default function App() {
                   <Icon name="check" />
                 </button>
               )}
-              <button
-                className="primary tb-export"
-                onClick={() => exportPhoto(current.path)}
-                disabled={!ready}
-                title="Export through Photoshop to the edited folder next to your originals (PSD and JPEG)"
-              >
-                <Icon name="share" />
-                {status?.state === 'rendering' ? 'Exporting…' : 'Export'}
-              </button>
+              <span className="menu-anchor">
+                <button
+                  className="primary tb-export"
+                  onClick={() => {
+                    if (!settings?.askPsd) return void exportPhoto(current.path)
+                    setPhotoMenu(false)
+                    setCopyPop(false)
+                    setExportPop((v) => !v)
+                  }}
+                  disabled={!ready}
+                  title={
+                    settings?.askPsd
+                      ? 'Export through Photoshop to the edited folder: a full-quality JPEG, and a layered PSD if you want one'
+                      : 'Export a full-quality JPEG through Photoshop to the edited folder next to your originals'
+                  }
+                >
+                  <Icon name="share" />
+                  {status?.state === 'rendering' ? 'Exporting…' : 'Export'}
+                </button>
+                {exportPop && (
+                  <div className="copy-pop export-pop" role="dialog" aria-label="Export" onPointerDown={(e) => e.stopPropagation()}>
+                    <div className="copy-pop-head">
+                      <div className="copy-pop-title">Also save a PSD?</div>
+                      <div className="copy-pop-sub">Goes to the edited folder next to {current.name}</div>
+                    </div>
+                    <div className="copy-targets">
+                      <button
+                        className="copy-target primary-target"
+                        autoFocus
+                        onClick={() => {
+                          setExportPop(false)
+                          exportPhoto(current.path)
+                        }}
+                      >
+                        <span className="copy-target-icon">J</span>
+                        <span className="copy-target-text">
+                          <span className="copy-target-name">JPEG only</span>
+                          <span className="copy-target-meta">Full resolution, max quality</span>
+                        </span>
+                      </button>
+                      <button
+                        className="copy-target"
+                        onClick={() => {
+                          setExportPop(false)
+                          exportPhoto(current.path, false, true)
+                        }}
+                      >
+                        <span className="copy-target-icon">P</span>
+                        <span className="copy-target-text">
+                          <span className="copy-target-name">JPEG + layered PSD</span>
+                          <span className="copy-target-meta">16-bit, each edit on its own layer</span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </span>
             </>
           )}
         </div>
