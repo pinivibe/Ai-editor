@@ -45,8 +45,10 @@ let cache: StoredSettings | null = null
 export function loadSettings(): StoredSettings {
   if (cache) return cache
   try {
-    cache = { ...DEFAULTS, ...JSON.parse(readFileSync(file(), 'utf8')) }
-    if ((cache!.formatsVersion ?? 1) < 2) {
+    const saved = JSON.parse(readFileSync(file(), 'utf8')) as Partial<StoredSettings>
+    cache = { ...DEFAULTS, ...saved }
+    // Read the version from the saved file: DEFAULTS already says 2.
+    if ((saved.formatsVersion ?? 1) < 2) {
       // Exports used to write a PSD every time; now they are JPEG only unless you ask for one.
       const rest = cache!.formats.filter((f) => f !== 'psd')
       cache = { ...cache!, formats: rest.length ? rest : ['jpeg'], formatsVersion: 2 }

@@ -367,12 +367,16 @@ export default function App() {
   }, [])
 
   const exportSeq = useRef(new Map<string, number>())
+  // A PSD asked for on Export survives a newer export of the same photo (e.g. the automatic one)
+  // that takes over while masks are still being prepared.
+  const psdWanted = useRef(new Set<string>())
   const exportPhoto = useCallback(
     async (path: string, quiet = false, withPsd = false) => {
       // Mask preparation is async: a newer export for the same photo must win even if this
       // one finishes preparing later.
       const seq = (exportSeq.current.get(path) ?? 0) + 1
       exportSeq.current.set(path, seq)
+      if (withPsd) psdWanted.current.add(path)
       const e = editsByPath.current.get(path)
       const info = infoByPath.current.get(path)
       if (!e || !info) return
@@ -400,8 +404,10 @@ export default function App() {
         }
         genLayers.push({ file, name: `${i + 1}. ${p.gen.description}`.slice(0, 60) })
       }
-      await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin, withPsd })
-      if (!quiet) flash(withPsd ? 'Rendering the full-quality JPEG and PSD into the edited folder…' : 'Rendering a full-quality JPEG into the edited folder…')
+      if (exportSeq.current.get(path) !== seq) return
+      const psd = psdWanted.current.delete(path)
+      await api.exportPhoto({ photoPath: path, edits: e, layers, genLayers, asShotKelvin: info.asShotKelvin, withPsd: psd })
+      if (!quiet) flash(psd ? 'Rendering the full-quality JPEG and PSD into the edited folder…' : 'Rendering a full-quality JPEG into the edited folder…')
     },
     [flash, buildLayers]
   )
