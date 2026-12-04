@@ -44,6 +44,7 @@ import {
   type NewGallery
 } from './studio'
 import type { StudioGallery, SyncOptions } from '../shared/studio'
+import { exportFormats, mergeFormats } from '../shared/exportFormats'
 import { deleteTemplate, exportTemplate, importTemplates, listTemplates, saveTemplate } from './templates'
 import { promises as fsp } from 'node:fs'
 import { getApiKey, getOpenAiKey, loadSettings, setApiKey, setOpenAiKey, updateSettings, type StoredSettings } from './settings'
@@ -184,7 +185,8 @@ function enqueueExport(req: ExportRequest & { asShotKelvin?: number }): void {
   const replaced = pending.get(req.photoPath)
   holdGen(req)
   if (replaced) releaseGen(replaced)
-  pending.set(req.photoPath, req) // newest edits win if the photo is already waiting
+  // Newest edits win if the photo is already waiting, but a PSD asked for is still made.
+  pending.set(req.photoPath, replaced ? { ...req, formats: mergeFormats(replaced.formats, req.formats) } : req)
   send('export-status', { photoPath: req.photoPath, state: 'queued' })
   if (already) return
   psSchedule(async () => {
@@ -470,9 +472,11 @@ function registerIpc(): void {
     allowedFiles.add(path.resolve(file))
     return 'aiphoto://file/' + encodeURIComponent(file)
   })
-  ipcMain.handle('export', (_e, req: Omit<ExportRequest, 'outputDir' | 'formats'> & { asShotKelvin?: number }) => {
-    const genLayers = (req.genLayers ?? []).filter((g) => isInside(g.file, genDirFor(req.photoPath)))
-    enqueueExport({ ...req, genLayers, outputDir: editedDirFor(req.photoPath), formats: loadSettings().formats })
+  ipcMain.handle('export', (_e, req: Omit<ExportRequest, 'outputDir' | 'formats'> & { asShotKelvin?: number; withPsd?: boolean }) => {
+    const { withPsd, ...rest } = req
+    const genLayers = (rest.genLayers ?? []).filter((g) => isInside(g.file, genDirFor(rest.photoPath)))
+    const formats = exportFormats(loadSettings().formats, !!withPsd)
+    enqueueExport({ ...rest, genLayers, outputDir: editedDirFor(rest.photoPath), formats })
     return true
   })
   ipcMain.handle(

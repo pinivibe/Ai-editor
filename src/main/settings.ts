@@ -16,7 +16,12 @@ export interface StoredSettings {
   autoExport: boolean
   /** Merge global edits into Lightroom .xmp sidecars next to raw files. */
   syncLightroom: boolean
+  /** Formats every export writes (JPEG and/or TIFF). The PSD is only made when asked for. */
   formats: Array<'psd' | 'tiff' | 'jpeg'>
+  /** Ask on Export whether to also save a layered PSD. Off: exports are JPEG only. */
+  askPsd: boolean
+  /** 2 once old settings that always wrote a PSD were moved to JPEG only (Pini, 2026-12-04). */
+  formatsVersion?: number
   lastFolder?: string
   /** Estimated US dollars per image AI edit (OpenAI bills these per image, not per token). */
   imageEditCost: number
@@ -27,7 +32,9 @@ const DEFAULTS: StoredSettings = {
   imageModel: 'gpt-image-2.6-sunburst',
   autoExport: true,
   syncLightroom: true,
-  formats: ['psd', 'jpeg'],
+  formats: ['jpeg'],
+  askPsd: false,
+  formatsVersion: 2,
   imageEditCost: 0.2
 }
 
@@ -39,6 +46,11 @@ export function loadSettings(): StoredSettings {
   if (cache) return cache
   try {
     cache = { ...DEFAULTS, ...JSON.parse(readFileSync(file(), 'utf8')) }
+    if ((cache!.formatsVersion ?? 1) < 2) {
+      // Exports used to write a PSD every time; now they are JPEG only unless you ask for one.
+      const rest = cache!.formats.filter((f) => f !== 'psd')
+      cache = { ...cache!, formats: rest.length ? rest : ['jpeg'], formatsVersion: 2 }
+    }
   } catch {
     cache = { ...DEFAULTS }
   }
