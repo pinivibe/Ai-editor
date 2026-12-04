@@ -31,7 +31,7 @@ Every copy can be undone in one click (**Undo** on the message, or in the popove
 
 - **Autosave:** every change is saved the moment you make it. There's no save button.
 - **Originals are never modified.** Edit history is stored in `edited/.aiedit/` next to your photos.
-- **`edited` folder:** finished files are rendered into an `edited` folder next to the originals. By default this happens automatically when you move to another photo; there's also an *Export to edited* button. Output is a layered 16-bit PSD (each point edit is its own layer with an editable mask) plus a max-quality JPEG. You can switch formats, including TIFF, in Settings.
+- **`edited` folder:** finished files are rendered into an `edited` folder next to the originals. By default this happens automatically a few seconds after you stop editing a photo (and right away when you move to another photo or close the app); there's also an *Export* button. Output is a layered 16-bit PSD (each point edit is its own layer with an editable mask) plus a max-quality JPEG. You can switch formats, including TIFF, in Settings.
 - **Lightroom sync (optional, on by default):** for RAW files, whole-photo edits are merged into the `.xmp` sidecar so Lightroom Classic shows them (use *Metadata → Read Metadata from Files*). Your existing Lightroom settings are kept, and the original sidecar is backed up to `edited/.aiedit/` the first time.
 
 ### Style templates

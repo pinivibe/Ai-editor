@@ -45,6 +45,7 @@ import { addJob, createLimiter, quoteComment, removeJob, type AiBusy, type AiJob
 import { buildSelection, describeSelection, refine } from './selection'
 import { brushStroke, coverage, invertMask, subtractMask, unionMasks } from '@shared/maskOps'
 import { distanceFrom } from '@shared/blend'
+import { AUTO_EXPORT_SETTLE_MS, keyedDebounce } from '@shared/settle'
 import { Icon } from './components/Icons'
 
 const WORKING_EDGE = 2048
@@ -136,6 +137,9 @@ export default function App() {
   const draftMask = useRef<Promise<{ masks: Float32Array[]; pick: number; fallback: boolean }> | null>(null)
   const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
   const dirty = useRef(new Set<string>())
+  // Automatic export: once a photo's edits have been still for a few seconds, its PSD and JPEG
+  // are rendered into the edited folder, without waiting for a move to another photo.
+  const autoExportTimer = useRef<ReturnType<typeof keyedDebounce> | null>(null)
   const currentPath = useRef<string | null>(null)
   const worker = useRef<Worker | null>(null)
   const jobId = useRef(0)
@@ -225,6 +229,7 @@ export default function App() {
       if (!e) return
       try {
         await api.saveEdits(path, e, infoByPath.current.get(path)?.asShotKelvin)
+        autoExportTimer.current?.schedule(path)
         setPhotos((ps) => ps.map((p) => (p.path === path && !p.edited ? { ...p, edited: true } : p)))
         if (!saveTimers.current.size) setSaveState('saved')
       } catch (err) {
@@ -405,6 +410,13 @@ export default function App() {
   autoExportRef.current = !!settings?.autoExport
   const exportPhotoRef = useRef(exportPhoto)
   exportPhotoRef.current = exportPhoto
+  if (!autoExportTimer.current) {
+    autoExportTimer.current = keyedDebounce(AUTO_EXPORT_SETTLE_MS, (path) => {
+      // Already rendered (moved away, or a background job exported it) or turned off: nothing to do.
+      if (!autoExportRef.current || !dirty.current.has(path)) return
+      exportPhotoRef.current(path, true).catch(() => undefined)
+    })
+  }
 
   // ---------- loading photos ----------
 
@@ -2308,6 +2320,7 @@ export default function App() {
     // Forget everything held in memory for it, so a later copy that reuses its number starts clean.
     clearTimeout(saveTimers.current.get(p.path))
     saveTimers.current.delete(p.path)
+    autoExportTimer.current?.cancel(p.path)
     dirty.current.delete(p.path)
     editsByPath.current.delete(p.path)
     infoByPath.current.delete(p.path)

@@ -120,7 +120,7 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
           </p>
           <label className="check">
             <input type="checkbox" checked={settings.autoExport} onChange={(e) => patch({ autoExport: e.target.checked })} />
-            Render to the edited folder automatically when I move to another photo
+            Export the PSD and JPEG to the edited folder automatically a few seconds after I stop editing
           </label>
           <label className="check">
             <input type="checkbox" checked={settings.syncLightroom} onChange={(e) => patch({ syncLightroom: e.target.checked })} />
