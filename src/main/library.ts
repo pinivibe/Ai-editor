@@ -22,7 +22,7 @@ import {
   type PhotoEntry,
   type PreviewInfo
 } from '../shared/types'
-import { buildXmp, effectiveGlobal, mergeXmp, parseCrs, toCrsSettings } from '../shared/xmp'
+import { alreadyApplied, buildXmp, effectiveGlobal, mergeXmp, parseCrs, toCrsSettings } from '../shared/xmp'
 
 export const EDITED_DIR = 'edited'
 const STATE_DIR = '.aiedit'
@@ -273,7 +273,9 @@ export async function loadEdits(photoPath: string, asShotKelvin?: number): Promi
     Object.assign(edits.global, parseCrs(xml, { isRaw: true, asShotKelvin }))
   } else if (!isRaw(photoPath) || ext(photoPath) === 'dng') {
     // Lightroom keeps DNG, JPEG and TIFF edits inside the file rather than in a sidecar.
-    Object.assign(edits.global, parseCrs(await embeddedXmp(photoPath), { isRaw: isRaw(photoPath), asShotKelvin }))
+    // A JPEG or TIFF that Lightroom or Photoshop saved already has its settings in the pixels.
+    const xml = await embeddedXmp(photoPath)
+    if (!alreadyApplied(xml)) Object.assign(edits.global, parseCrs(xml, { isRaw: isRaw(photoPath), asShotKelvin }))
   }
   return edits
 }

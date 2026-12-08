@@ -20,7 +20,7 @@ import { exiftool } from 'exiftool-vendored'
 import type { ExportRequest, ExportResult, PhotoEdits, PointEdit } from '../shared/types'
 import { ZERO_ADJUSTMENTS } from '../shared/types'
 import { lookExtras } from '../shared/templates'
-import { buildXmp, effectiveGlobal, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
+import { alreadyApplied, buildXmp, effectiveGlobal, expectedApplied, mergeXmp, stackAdjustments, toCrsSettings } from '../shared/xmp'
 import { embeddedXmp, isRaw, isSupported } from './library'
 
 interface JsxLayer {
@@ -48,6 +48,11 @@ export interface JsxJob {
   formats: Array<'psd' | 'tiff' | 'jpeg'>
   resultFile: string
   /**
+   * Main slider values Camera Raw must report back for the base image once it has opened it. If it
+   * reports something else, it skipped the settings and the render looks like the original.
+   */
+  expect?: Record<string, number>
+  /**
    * Preview render for the editor instead of an export: the full frame (no crop, so it lines up
    * with the editor's image and masks), converted to sRGB, resized to exactly width x height and
    * saved as one JPEG. 8-bit, since it is only for the screen.
@@ -74,7 +79,12 @@ export function readCrop(xml: string): { crop?: JsxCrop; warning?: string } {
   return { crop }
 }
 
-async function prepareVariant(original: string, dir: string, settings: Record<string, string>): Promise<string> {
+/**
+ * Make a copy of the photo that carries `settings` for Camera Raw.
+ * `baked`: the original is a JPEG/TIFF whose old settings are already in its pixels (see
+ * alreadyApplied). Its old settings are cleared from the copy so Camera Raw applies ours, once.
+ */
+async function prepareVariant(original: string, dir: string, settings: Record<string, string>, baked = false): Promise<string> {
   // Render the full frame: masks were drawn on the uncropped preview. The crop is applied in
   // Photoshop after the layers are stacked.
   settings = { ...settings, HasCrop: 'False' }
@@ -88,9 +98,14 @@ async function prepareVariant(original: string, dir: string, settings: Record<st
     await fs.writeFile(copy.slice(0, -path.extname(copy).length) + '.xmp', xml, 'utf8')
   } else {
     await fs.copyFile(original, copy)
+    // A JPEG or TIFF saved by Lightroom or Photoshop says crs:AlreadyApplied="True", and Camera
+    // Raw then opens it as it is, ignoring every setting: the export looked like the original.
+    settings = { ...settings, AlreadyApplied: 'False' }
     const xmpFile = path.join(dir, 'settings.xmp')
     await fs.writeFile(xmpFile, buildXmp(settings), 'utf8')
-    await exiftool.write(copy, {}, { writeArgs: ['-tagsFromFile', xmpFile, '-XMP-crs:all', '-overwrite_original'] })
+    await exiftool.write(copy, {}, {
+      writeArgs: [...(baked ? ['-XMP-crs:all='] : []), '-tagsFromFile', xmpFile, '-XMP-crs:all', '-overwrite_original']
+    })
   }
   return copy
 }
@@ -120,6 +135,24 @@ function openRaw(path) {
     log.push('Camera Raw delivered 8-bit; set Camera Raw workflow options to 16 bits/channel for best quality');
   }
   return doc;
+}
+/**
+ * After Camera Raw opens the base image, its settings are in the document's metadata. If our main
+ * sliders are not there, Camera Raw skipped the settings and the export will look unedited: say so.
+ */
+function checkApplied(doc) {
+  var keys = [];
+  for (var k in JOB.expect || {}) keys.push(k);
+  if (!keys.length) return;
+  var xmp = '';
+  try { xmp = doc.xmpMetadata.rawData; } catch (e) { return; }
+  for (var i = 0; i < keys.length; i++) {
+    var m = new RegExp('crs:' + keys[i] + '="([^"]*)"').exec(xmp) || new RegExp('<crs:' + keys[i] + '>([^<]*)</crs:' + keys[i] + '>').exec(xmp);
+    if (!m || Math.abs(Number(m[1]) - JOB.expect[keys[i]]) > 0.011) {
+      log.push('Camera Raw did not apply your edits to this export, so it may look like the original. In Photoshop, open Camera Raw preferences: set Save image settings in to Sidecar .xmp files, and JPEG/TIFF handling to open files with settings automatically. Then export again.');
+      return;
+    }
+  }
 }
 /** Load a grayscale mask file as the active selection (white = selected). Returns the temp channel. */
 function loadSelectionFromFile(doc, maskPath) {
@@ -168,6 +201,7 @@ try {
   var oldUnits = app.preferences.rulerUnits;
   app.preferences.rulerUnits = Units.PIXELS;
   var base = openRaw(JOB.base);
+  checkApplied(base);
   base.activeLayer.isBackgroundLayer = false;
   base.activeLayer.name = 'Global edits';
   log.push('Base ' + base.width.as('px') + 'x' + base.height.as('px') + ' @ ' + (base.bitsPerChannel == BitsPerChannelType.SIXTEEN ? '16' : '8') + '-bit');
@@ -316,15 +350,18 @@ async function prepareJob(req: ExportRequest, asShotKelvin: number | undefined, 
   // with the image the masks were drawn on; colour and vignetting corrections still apply.
   const lens = lensSettings(req.edits.lens, !!preview || req.layers.length > 0 || (req.genLayers?.length ?? 0) > 0)
   const raw = isRaw(req.photoPath)
+  const sidecarFile = raw && ext(req.photoPath) !== 'dng'
+  const baked = !sidecarFile && alreadyApplied(await embeddedXmp(req.photoPath))
   const global = effectiveGlobal(req.edits)
-  const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) })
+  const baseSettings = { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(global, { isRaw: raw, asShotKelvin }) }
+  const base = await prepareVariant(req.photoPath, path.join(jobDir, 'base'), baseSettings, baked)
   const layers: JsxLayer[] = []
   for (let i = 0; i < req.layers.length; i++) {
     const L = req.layers[i]
     const pins = L.pinIds.map((id) => req.edits.points.find((p) => p.id === id)).filter((p): p is PointEdit => !!p)
     if (!pins.length) continue
     const adj = pins.reduce((acc, p) => stackAdjustments(acc, p.adjustments), global)
-    const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) })
+    const file = await prepareVariant(req.photoPath, path.join(jobDir, `layer${i}`), { ...lookExtras(req.edits.crs ?? {}), ...lens, ...toCrsSettings(adj, { isRaw: raw, asShotKelvin }) }, baked)
     const maskFile = path.join(jobDir, `layer${i}-mask.png`)
     await fs.writeFile(maskFile, Buffer.from(L.maskPng.replace(/^data:image\/png;base64,/, ''), 'base64'))
     layers.push({ file, mask: maskFile, name: L.name })
@@ -337,7 +374,7 @@ async function prepareJob(req: ExportRequest, asShotKelvin: number | undefined, 
   await fs.mkdir(req.outputDir, { recursive: true })
   const lrSidecar = lrSidecarFor(req.photoPath)
   // Raw crops live in the Lightroom sidecar; DNG, JPEG and TIFF keep them inside the file.
-  const settingsXml = raw && ext(req.photoPath) !== 'dng' ? (existsSync(lrSidecar) ? await fs.readFile(lrSidecar, 'utf8') : '') : await embeddedXmp(req.photoPath)
+  const settingsXml = sidecarFile ? (existsSync(lrSidecar) ? await fs.readFile(lrSidecar, 'utf8') : '') : await embeddedXmp(req.photoPath)
   const own = req.edits.geometry && !isIdentity(req.edits.geometry) ? req.edits.geometry : undefined
   const { crop, warning } = own ? {} : readCrop(settingsXml)
   return {
@@ -349,7 +386,8 @@ async function prepareJob(req: ExportRequest, asShotKelvin: number | undefined, 
     genLayers: (req.genLayers ?? []).filter((g) => existsSync(g.file)),
     outBase: path.join(req.outputDir, (await outputName(req.photoPath)) + (copyN ? `_copy${copyN}` : '')),
     formats: req.formats,
-    resultFile
+    resultFile,
+    expect: expectedApplied(baseSettings)
   }
 }
 

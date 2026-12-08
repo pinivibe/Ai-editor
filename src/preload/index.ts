@@ -95,6 +95,8 @@ const api = {
     layers: ExportRequest['layers']
     genLayers?: ExportRequest['genLayers']
     asShotKelvin?: number
+    /** Also save a layered PSD (the PSD button next to Export). */
+    withPsd?: boolean
   }): Promise<boolean> =>
     ipcRenderer.invoke('export', req),
   /** Camera Raw's rendering of a raw photo with the editor's sliders at zero (Windows + Photoshop). */
