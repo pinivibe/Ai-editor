@@ -205,7 +205,9 @@ export default function App() {
       setExportStatus((prev) => ({ ...prev, [s.photoPath]: s }))
       if (s.state === 'error') flash(`Export failed: ${s.error ?? 'unknown error'}`)
       // Surface render warnings (rotated Lightroom crop, 8-bit Camera Raw output).
-      const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit|did not apply your edits/.test(l)) : undefined
+      // Edits not applied comes first: it explains an export that looks like the original.
+      const lines = s.state === 'done' ? (s.log?.split(' | ') ?? []) : []
+      const warn = lines.find((l) => /did not apply your edits/.test(l)) ?? lines.find((l) => /rotated|8-bit/.test(l))
       if (warn) flash(warn)
     })
     const offUpd = api.onUpdateStatus((u) =>
