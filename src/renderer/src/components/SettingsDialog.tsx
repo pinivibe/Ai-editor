@@ -9,7 +9,6 @@ interface Props {
 }
 
 const FORMATS: Array<{ id: 'psd' | 'tiff' | 'jpeg'; label: string }> = [
-  { id: 'psd', label: 'Layered PSD (16-bit, masks editable)' },
   { id: 'tiff', label: 'TIFF (16-bit, flattened)' },
   { id: 'jpeg', label: 'JPEG (max quality)' }
 ]
@@ -120,7 +119,7 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
           </p>
           <label className="check">
             <input type="checkbox" checked={settings.autoExport} onChange={(e) => patch({ autoExport: e.target.checked })} />
-            Render to the edited folder automatically when I move to another photo
+            Export the JPEG to the edited folder automatically a few seconds after I stop editing
           </label>
           <label className="check">
             <input type="checkbox" checked={settings.syncLightroom} onChange={(e) => patch({ syncLightroom: e.target.checked })} />
@@ -133,7 +132,7 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
                   type="checkbox"
                   checked={settings.formats.includes(f.id)}
                   onChange={(e) => {
-                    const next = e.target.checked ? [...settings.formats, f.id] : settings.formats.filter((x) => x !== f.id)
+                    const next = (e.target.checked ? [...settings.formats, f.id] : settings.formats.filter((x) => x !== f.id)).filter((x) => x !== 'psd')
                     if (next.length) patch({ formats: next })
                   }}
                 />
@@ -141,6 +140,7 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
               </label>
             ))}
           </div>
+          <p className="muted">Exports are JPEG only. Click PSD next to Export when you also want a layered PSD.</p>
         </section>
 
         <section>

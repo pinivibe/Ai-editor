@@ -247,6 +247,44 @@ export function parseCrs(xml: string, opts: CrsOptions): Partial<Adjustments> {
   return out
 }
 
+/**
+ * True when a file's Camera Raw settings are already baked into its pixels: a JPEG or TIFF that
+ * Lightroom or Photoshop saved marks itself crs:AlreadyApplied="True". Camera Raw then ignores
+ * every setting in the file and opens the pixels as they are, and its old settings must not be
+ * read as slider values (they are already in the picture).
+ */
+export function alreadyApplied(xml: string): boolean {
+  return /crs:AlreadyApplied\s*=\s*["']True["']|<crs:AlreadyApplied>\s*True\s*<\/crs:AlreadyApplied>/i.test(xml)
+}
+
+/** Main sliders checked after Camera Raw opens an export, with the range Camera Raw clamps them to. */
+const CHECKED: Array<[string, number]> = [
+  ['Exposure2012', 5],
+  ['Contrast2012', 100],
+  ['Highlights2012', 100],
+  ['Shadows2012', 100],
+  ['Whites2012', 100],
+  ['Blacks2012', 100],
+  ['Clarity2012', 100],
+  ['Dehaze', 100],
+  ['Texture', 100],
+  ['Vibrance', 100],
+  ['Saturation', 100]
+]
+
+/**
+ * The non-zero main sliders of a render's settings, as Camera Raw should report them back once it
+ * has applied them. Empty when nothing is changed (then there is nothing to check).
+ */
+export function expectedApplied(settings: Record<string, string>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [k, max] of CHECKED) {
+    const v = Number(settings[k])
+    if (Number.isFinite(v) && v !== 0) out[k] = Math.max(-max, Math.min(max, v))
+  }
+  return out
+}
+
 /** Global sliders plus every enabled "whole photo" pin: what Camera Raw should apply everywhere. */
 export function effectiveGlobal(edits: { global: Adjustments; points: Array<{ enabled: boolean; scope: string; adjustments: Partial<Adjustments> }> }): Adjustments {
   return edits.points
