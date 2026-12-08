@@ -139,3 +139,20 @@ describe('colour mixer and colour grading in Camera Raw', () => {
     expect(stackAdjustments(base, { exposure: 0.3 }).gradeShadowHue).toBe(220)
   })
 })
+
+describe('already-applied settings (JPEG/TIFF saved by Lightroom or Photoshop)', () => {
+  it('detects the flag in attribute and element form', async () => {
+    const { alreadyApplied } = await import('../src/shared/xmp')
+    expect(alreadyApplied('<rdf:Description crs:AlreadyApplied="True" crs:Exposure2012="+1.00"/>')).toBe(true)
+    expect(alreadyApplied('<crs:AlreadyApplied>True</crs:AlreadyApplied>')).toBe(true)
+    expect(alreadyApplied('<rdf:Description crs:AlreadyApplied="False"/>')).toBe(false)
+    expect(alreadyApplied('')).toBe(false)
+  })
+
+  it('lists the non-zero main sliders to check after Camera Raw opens the export, clamped to range', async () => {
+    const { expectedApplied } = await import('../src/shared/xmp')
+    const s = toCrsSettings({ ...ZERO_ADJUSTMENTS, exposure: 0.5, contrast: 130, saturation: -20 }, { isRaw: true })
+    expect(expectedApplied(s)).toEqual({ Exposure2012: 0.5, Contrast2012: 100, Saturation: -20 })
+    expect(expectedApplied(toCrsSettings({ ...ZERO_ADJUSTMENTS }, { isRaw: true }))).toEqual({})
+  })
+})

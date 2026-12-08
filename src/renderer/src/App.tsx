@@ -205,7 +205,7 @@ export default function App() {
       setExportStatus((prev) => ({ ...prev, [s.photoPath]: s }))
       if (s.state === 'error') flash(`Export failed: ${s.error ?? 'unknown error'}`)
       // Surface render warnings (rotated Lightroom crop, 8-bit Camera Raw output).
-      const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit/.test(l)) : undefined
+      const warn = s.state === 'done' ? s.log?.split(' | ').find((l) => /rotated|8-bit|did not apply your edits/.test(l)) : undefined
       if (warn) flash(warn)
     })
     const offUpd = api.onUpdateStatus((u) =>
@@ -2339,16 +2339,13 @@ export default function App() {
     else setIndex(next.findIndex((q) => q.path === currentPath.current))
   }
   const [photoMenu, setPhotoMenu] = useState(false)
-  // Export with Settings › "Ask me if I also want a PSD" on: a small choice under the button.
-  const [exportPop, setExportPop] = useState(false)
   useEffect(() => {
-    if (!photoMenu && !copyPop && !exportPop) return
+    if (!photoMenu && !copyPop) return
     const close = (e: Event) => {
       if (e instanceof KeyboardEvent && e.key !== 'Escape') return
       if (e.type === 'pointerdown' && (e.target as HTMLElement).closest('.menu-anchor')) return
       setPhotoMenu(false)
       setCopyPop(false)
-      setExportPop(false)
     }
     window.addEventListener('pointerdown', close)
     window.addEventListener('keydown', close)
@@ -2356,7 +2353,7 @@ export default function App() {
       window.removeEventListener('pointerdown', close)
       window.removeEventListener('keydown', close)
     }
-  }, [photoMenu, copyPop, exportPop])
+  }, [photoMenu, copyPop])
 
   // ---------- crop, straighten, lens ----------
   const [showCrop, setShowCrop] = useState<{ path: string; url: string } | null>(null)
@@ -3052,63 +3049,23 @@ export default function App() {
                   <Icon name="check" />
                 </button>
               )}
-              <span className="menu-anchor">
-                <button
-                  className="primary tb-export"
-                  onClick={() => {
-                    if (!settings?.askPsd) return void exportPhoto(current.path)
-                    setPhotoMenu(false)
-                    setCopyPop(false)
-                    setExportPop((v) => !v)
-                  }}
-                  disabled={!ready}
-                  title={
-                    settings?.askPsd
-                      ? 'Export through Photoshop to the edited folder: a full-quality JPEG, and a layered PSD if you want one'
-                      : 'Export a full-quality JPEG through Photoshop to the edited folder next to your originals'
-                  }
-                >
-                  <Icon name="share" />
-                  {status?.state === 'rendering' ? 'Exporting…' : 'Export'}
-                </button>
-                {exportPop && (
-                  <div className="copy-pop export-pop" role="dialog" aria-label="Export" onPointerDown={(e) => e.stopPropagation()}>
-                    <div className="copy-pop-head">
-                      <div className="copy-pop-title">Also save a PSD?</div>
-                      <div className="copy-pop-sub">Goes to the edited folder next to {current.name}</div>
-                    </div>
-                    <div className="copy-targets">
-                      <button
-                        className="copy-target primary-target"
-                        autoFocus
-                        onClick={() => {
-                          setExportPop(false)
-                          exportPhoto(current.path)
-                        }}
-                      >
-                        <span className="copy-target-icon">J</span>
-                        <span className="copy-target-text">
-                          <span className="copy-target-name">JPEG only</span>
-                          <span className="copy-target-meta">Full resolution, max quality</span>
-                        </span>
-                      </button>
-                      <button
-                        className="copy-target"
-                        onClick={() => {
-                          setExportPop(false)
-                          exportPhoto(current.path, false, true)
-                        }}
-                      >
-                        <span className="copy-target-icon">P</span>
-                        <span className="copy-target-text">
-                          <span className="copy-target-name">JPEG + layered PSD</span>
-                          <span className="copy-target-meta">16-bit, each edit on its own layer</span>
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </span>
+              <button
+                className="primary tb-export"
+                onClick={() => exportPhoto(current.path)}
+                disabled={!ready}
+                title="Export a full-quality JPEG through Photoshop to the edited folder next to your originals"
+              >
+                <Icon name="share" />
+                {status?.state === 'rendering' ? 'Exporting…' : 'Export'}
+              </button>
+              <button
+                className="tb-text tb-psd"
+                onClick={() => exportPhoto(current.path, false, true)}
+                disabled={!ready}
+                title="Also save a layered PSD (16-bit, each edit on its own layer) with the JPEG"
+              >
+                PSD
+              </button>
             </>
           )}
         </div>

@@ -2,7 +2,7 @@ export type ExportFormat = 'psd' | 'tiff' | 'jpeg'
 
 /**
  * Formats for one export. The PSD is never part of the saved formats: it is added only when
- * asked for at export time (Settings › "Ask me if I also want a PSD").
+ * asked for at export time (the PSD button next to Export).
  */
 export function exportFormats(saved: ExportFormat[], withPsd: boolean): ExportFormat[] {
   const base = saved.filter((f) => f !== 'psd')

@@ -15,7 +15,6 @@ export interface AppSettings {
   autoExport: boolean
   syncLightroom: boolean
   formats: Array<'psd' | 'tiff' | 'jpeg'>
-  askPsd: boolean
   lastFolder?: string
   imageEditCost: number
 }
@@ -96,7 +95,7 @@ const api = {
     layers: ExportRequest['layers']
     genLayers?: ExportRequest['genLayers']
     asShotKelvin?: number
-    /** Also save a layered PSD (asked on Export when Settings › Ask about PSD is on). */
+    /** Also save a layered PSD (the PSD button next to Export). */
     withPsd?: boolean
   }): Promise<boolean> =>
     ipcRenderer.invoke('export', req),

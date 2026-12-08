@@ -140,10 +140,7 @@ export function SettingsDialog({ settings, onChange, onClose }: Props) {
               </label>
             ))}
           </div>
-          <label className="check">
-            <input type="checkbox" checked={settings.askPsd} onChange={(e) => patch({ askPsd: e.target.checked })} />
-            Ask me when I click Export if I also want a layered PSD (16-bit, masks editable). Automatic exports stay JPEG only.
-          </label>
+          <p className="muted">Exports are JPEG only. Click PSD next to Export when you also want a layered PSD.</p>
         </section>
 
         <section>

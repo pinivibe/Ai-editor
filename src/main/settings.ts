@@ -18,8 +18,6 @@ export interface StoredSettings {
   syncLightroom: boolean
   /** Formats every export writes (JPEG and/or TIFF). The PSD is only made when asked for. */
   formats: Array<'psd' | 'tiff' | 'jpeg'>
-  /** Ask on Export whether to also save a layered PSD. Off: exports are JPEG only. */
-  askPsd: boolean
   /** 2 once old settings that always wrote a PSD were moved to JPEG only (Pini, 2026-12-04). */
   formatsVersion?: number
   lastFolder?: string
@@ -33,7 +31,6 @@ const DEFAULTS: StoredSettings = {
   autoExport: true,
   syncLightroom: true,
   formats: ['jpeg'],
-  askPsd: false,
   formatsVersion: 2,
   imageEditCost: 0.2
 }
